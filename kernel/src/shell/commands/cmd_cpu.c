@@ -5,6 +5,9 @@
 #include "../../libc/string.h"
 #include "../../libc/memory.h"
 #include "../../smp/smp_topology.h"
+#include "../../smp/cpu_topology.h"
+#include "../../acpi/numa_topology.h"
+#include "../../core/preempt.h"
 
 static inline void cpuid_ex(uint32_t leaf, uint32_t subleaf,
                             uint32_t *eax, uint32_t *ebx, uint32_t *ecx, uint32_t *edx)
@@ -31,34 +34,52 @@ static void print_bool_feature(const char *name, bool ok)
     console_write(" ");
 }
 
+typedef struct {
+    cpu_topology_registers_t vendor, basic, extended, ext_features, features, hybrid;
+    char brand[49];
+} cpu_command_local_t;
+
+static void read_local(uint32_t leaf, cpu_topology_registers_t *r)
+{
+    cpuid_ex(leaf, 0, &r->eax, &r->ebx, &r->ecx, &r->edx);
+}
+
+static void capture_local(cpu_command_local_t *out)
+{
+    /* All legacy fields describe one executing CPU. Printing follows the pin. */
+    preempt_disable();
+    read_local(0, &out->vendor);
+    read_local(0x80000000u, &out->extended);
+    if (out->vendor.eax >= 1) read_local(1, &out->basic);
+    if (out->vendor.eax >= 7) read_local(7, &out->features);
+    if (out->vendor.eax >= 0x1a) read_local(0x1a, &out->hybrid);
+    if (out->extended.eax >= 0x80000001u) read_local(0x80000001u, &out->ext_features);
+    if (out->extended.eax >= 0x80000004u) {
+        for (uint32_t i = 0; i < 3; ++i) {
+            cpu_topology_registers_t r;
+            read_local(0x80000002u + i, &r);
+            memcpy(out->brand + i * 16, &r, 16);
+        }
+    }
+    preempt_enable();
+}
+
 int cmd_cpu(int argc, char **argv)
 {
     (void)argc;
     (void)argv;
-
-    uint32_t eax, ebx, ecx, edx;
-
-    cpuid_ex(0, 0, &eax, &ebx, &ecx, &edx);
-    uint32_t max_basic = eax;
+    cpu_command_local_t local = {0};
+    capture_local(&local);
+    uint32_t eax, ecx, edx;
+    uint32_t max_basic = local.vendor.eax;
 
     char vendor[13];
-    ((uint32_t *)vendor)[0] = ebx;
-    ((uint32_t *)vendor)[1] = edx;
-    ((uint32_t *)vendor)[2] = ecx;
+    memcpy(vendor, &local.vendor.ebx, 4);
+    memcpy(vendor + 4, &local.vendor.edx, 4);
+    memcpy(vendor + 8, &local.vendor.ecx, 4);
     vendor[12] = '\0';
-
-    char brand[49];
-    brand[0] = '\0';
-    cpuid_ex(0x80000000u, 0, &eax, &ebx, &ecx, &edx);
-    uint32_t max_ext = eax;
-    if (max_ext >= 0x80000004u)
-    {
-        uint32_t *p = (uint32_t *)brand;
-        cpuid_ex(0x80000002u, 0, &p[0], &p[1], &p[2], &p[3]);
-        cpuid_ex(0x80000003u, 0, &p[4], &p[5], &p[6], &p[7]);
-        cpuid_ex(0x80000004u, 0, &p[8], &p[9], &p[10], &p[11]);
-        brand[48] = '\0';
-    }
+    const char *brand = local.brand;
+    uint32_t max_ext = local.extended.eax;
 
     console_set_color(CONSOLE_COLOR_YELLOW, CONSOLE_COLOR_HOBBYOS_BLUE);
     console_write("CPU / Platform\n");
@@ -81,7 +102,7 @@ int cmd_cpu(int argc, char **argv)
     console_print_hex(max_ext);
     console_write("\n");
 
-    cpuid_ex(1, 0, &eax, &ebx, &ecx, &edx);
+    eax = local.basic.eax; ecx = local.basic.ecx; edx = local.basic.edx;
 
     uint32_t stepping = (eax >> 0) & 0xF;
     uint32_t model = (eax >> 4) & 0xF;
@@ -123,8 +144,7 @@ int cmd_cpu(int argc, char **argv)
     bool f_hybrid = false;
     if (max_basic >= 7)
     {
-        uint32_t a7, b7, c7, d7;
-        cpuid_ex(7, 0, &a7, &b7, &c7, &d7);
+        uint32_t b7 = local.features.ebx, d7 = local.features.edx;
         f_bmi1 = (b7 >> 3) & 1;
         f_avx2 = (b7 >> 5) & 1;
         f_bmi2 = (b7 >> 8) & 1;
@@ -135,8 +155,7 @@ int cmd_cpu(int argc, char **argv)
     bool f_1g_pages = false;
     if (max_ext >= 0x80000001u)
     {
-        uint32_t ae, be, ce, de;
-        cpuid_ex(0x80000001u, 0, &ae, &be, &ce, &de);
+        uint32_t de = local.ext_features.edx;
         f_lm = (de >> 29) & 1;
         f_1g_pages = (de >> 26) & 1;
     }
@@ -162,8 +181,7 @@ int cmd_cpu(int argc, char **argv)
     uint32_t core_type = 0;
     if (max_basic >= 0x1au)
     {
-        uint32_t a1a;
-        cpuid_ex(0x1au, 0, &a1a, NULL, NULL, NULL);
+        uint32_t a1a = local.hybrid.eax;
         core_type = a1a >> 24;
     }
 
@@ -184,5 +202,9 @@ int cmd_cpu(int argc, char **argv)
         return 1;
     }
     serial_write_all(record);
-    return ok ? 0 : 1;
+    bool raw = false;
+#if defined(HOBBYOS_SELFTEST) && HOBBYOS_SELFTEST
+    raw = argc == 2 && strcmp(argv[1], "topology") == 0;
+#endif
+    return ok && cpu_topology_report(raw) && numa_topology_report(raw) ? 0 : 1;
 }

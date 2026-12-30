@@ -907,6 +907,20 @@ def verify(scope: str, *, portable=None) -> None:
         "rendezvous-runtime-rate", "rendezvous-soak24",
         "rendezvous-final-build",
     ]
+    import concurrency_current as functional
+    import numa_integration_current as integration
+    if integration.enabled():
+        functional_stages.remove('rendezvous-final-build')
+        integration.native_role_binary(ARTIFACT,'production',by_stage['rendezvous-final-build']['kernel_sha256'])
+        integration.native_role_binary(ARTIFACT,'selftest',by_stage['rendezvous-up-tcg']['kernel_sha256'])
+    elif functional.enabled():
+        # Runtime diagnostics use SELFTEST. The native final build deliberately
+        # creates production; both roles must match their own retained bytes.
+        functional_stages.remove('rendezvous-final-build')
+        functional.native_role_binary(ARTIFACT, 'production',
+            by_stage['rendezvous-final-build']['kernel_sha256'])
+        functional.native_role_binary(ARTIFACT, 'selftest',
+            by_stage['rendezvous-up-tcg']['kernel_sha256'])
     require(len({by_stage[stage]["kernel_sha256"]
                  for stage in functional_stages}) == 1,
             "functional gates did not use one reproducible kernel")

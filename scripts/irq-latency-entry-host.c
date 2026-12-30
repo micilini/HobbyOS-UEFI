@@ -18,9 +18,9 @@ uint64_t irq_latency_interrupt_enter_checkpoint(uint64_t start,uint64_t vector,u
     assert(early && early<start);early_stamp=early;
     return irq_latency_interrupt_enter(start,vector,flags,rsp);
 }
-void irq_external_dispatch(unsigned vector,unsigned df)
+void irq_external_dispatch(unsigned vector,unsigned df,uint64_t interrupted_flags)
 {
-    assert(vector==255 && df==0);++dispatched;
+    assert(vector==255 && df==0 && interrupted_flags==0x602);++dispatched;
 }
 irq_latency_tail_t irq_latency_interrupt_exit(uint64_t vector,uint64_t flags,uint64_t scoped)
 {

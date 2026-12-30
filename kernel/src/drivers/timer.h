@@ -22,6 +22,7 @@ typedef struct
     uint64_t total_ticks;
     uint64_t early_attempts;
     uint64_t non_bsp_attempts;
+    uint64_t identity_failures;
     uint64_t timestamp_regressions;
     uint64_t last_tick_ns;
     uint64_t software_timer_polls;
@@ -35,8 +36,12 @@ uint64_t timer_get_uptime_ms(void);
 task_wait_result_t timer_sleep_interruptible(uint64_t ms);
 void timer_sleep(uint64_t ms);
 
-void timer_run_deferred(void);
-void timer_run_deferred_at(uint64_t now_ms);
+typedef struct {
+    uint64_t ticks, polls, busy, paused, regressions, last_tick_ns;
+    uint64_t maintenance, services;
+} timer_local_snapshot_t;
+
+bool timer_clockevent_local_snapshot(cpu_slot_t slot, timer_local_snapshot_t *out);
 
 bool timer_clockevent_configure_bsp_lapic(cpu_slot_t bsp_slot,
                                           uint32_t period_us);

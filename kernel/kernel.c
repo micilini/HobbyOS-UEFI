@@ -1,6 +1,9 @@
 #include "../shared/protocol.h"
 #include "src/core/kernel_init.h"
 #include "src/shell/shell.h"
+#include "src/shell/serial_console.h"
+#include "src/shell/measurement_plan.h"
+#include "src/shell/serial_workload_control.h"
 #include "src/graphics/terminal.h"
 #include "src/graphics/graphics.h"
 #include "src/graphics/splash.h"
@@ -170,6 +173,11 @@ void kernel_main_high(BootInfo *boot_info, uint64_t entry_rsp_mod16,
 
     serial_init_from_bootinfo(boot_info);
     debug_serial("[KERNEL] Serial init OK (ports from BootInfo + fallback)\n");
+#if defined(HOBBYOS_IMAGE_SOURCE) && defined(HOBBYOS_MEASUREMENT_PLAN)
+    serial_write_all("[BOOT][IMAGE] schema=2 profile=selftest source=" HOBBYOS_IMAGE_SOURCE " rx=0\n");
+#elif defined(HOBBYOS_IMAGE_SOURCE) && !defined(HOBBYOS_SELFTEST) && !HOBBYOS_DEBUG_ASSERT
+    serial_write_all("[BOOT][IMAGE] schema=2 profile=production source=" HOBBYOS_IMAGE_SOURCE " rx=0\n");
+#endif
 
     debug_serial("\n\n[KERNEL] Alive on Higher Half (0xFFFFFFFF82...)\n");
 
@@ -239,14 +247,16 @@ void kernel_main_high(BootInfo *boot_info, uint64_t entry_rsp_mod16,
         boot_progress("RUNTIME_READY");
     boot_progress("MAIN_LOOP");
     debug_serial("[KERNEL] Entering Main Loop.\n");
+#ifdef HOBBYOS_SERIAL_CONSOLE
+    serial_console_boot_complete();
+#endif
+#ifdef HOBBYOS_MEASUREMENT_PLAN
+    if (runtime_ok && autorun_ok) measurement_plan_release();
+#endif
+#ifdef HOBBYOS_SERIAL_WORKLOAD_CONTROL
+    if (runtime_ok && autorun_ok) serial_workload_control_release();
+#endif
 
     for (;;)
-    {
-        __asm__ volatile("sti; hlt");
-
-        if (interrupts_consume_reschedule())
-        {
-            schedule_voluntary();
-        }
-    }
+        scheduler_idle_wait();
 }

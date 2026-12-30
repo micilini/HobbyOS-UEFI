@@ -1,3 +1,4 @@
+#include "../smp/cpu_local.h"
 #include "guard_probe.h"
 #include "kernel_stack.h"
 #include "paging_private.h"
@@ -17,7 +18,7 @@ bool guard_probe_fixup(InterruptFrame *frame,uint64_t address,uint64_t error)
 {
     cpu_slot_t cpu;uint64_t root;stack_owner_view_t owner;
     __asm__ volatile("mov %%cr3,%0" : "=r"(root));
-    if (!frame || !smp_current_cpu_slot(&cpu) || cpu>=g_cpu_count ||
+    if (!frame || !cpu_local_emergency_slot(&cpu) || cpu>=g_cpu_count ||
         !kernel_stack_guard_owner(address,&owner) ||
         !guard_probe_match(&g_guard_probe,&owner,g_guard_generation,root,cpu,g_cpus[cpu].apic_id,
             frame->rip,address,error,frame->cs,(uintptr_t)guard_probe_site,(uintptr_t)guard_probe_recovery)) return false;
@@ -40,7 +41,7 @@ bool guard_probe_owner(const stack_owner_view_t *expected)
         cpu_slot_t cpu;uint64_t root;stack_owner_view_t owner;
         __asm__ volatile("mov %%cr3,%0" : "=r"(root));
         uint64_t address=edge ? expected->base-1 : expected->guard;
-        ok=smp_current_cpu_slot(&cpu) && cpu<g_cpu_count && root==paging_kernel_root_physical() &&
+        ok=cpu_local_current_slot(&cpu) && cpu<g_cpu_count && root==paging_kernel_root_physical() &&
             kernel_stack_guard_owner(address,&owner) && owner.generation==expected->generation &&
             owner.slot==expected->slot && owner.state==STACK_LIVE;
         if (ok) {

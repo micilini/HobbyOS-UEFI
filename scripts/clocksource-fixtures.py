@@ -213,13 +213,15 @@ def device_adapter(output,verify=False):
     contract=output/'scripts/irq-latency-production-changes.json';original=contract.read_bytes()
     d=json.loads(original);cases=[]
     with patch.object(module,'ROOT',output):
-        expected='DEVICE_DMA_HOST checks=532952 logical_frames=268435456 privileged_operations=SUBSTITUTED status=PASS\n'
+        checks=532970 if __import__('per_cpu_allocator_current').enabled() else 532952
+        expected=f'DEVICE_DMA_HOST checks={checks} logical_frames=268435456 privileged_operations=SUBSTITUTED status=PASS\n'
         assert module.expected_summary('dma')==expected
         for name,change in (
             ('current-as-old-schema',lambda c:c.update(schema=1)),
             ('unknown-schema',lambda c:c.update(schema=3)),
             ('missing-production-clock',lambda c:c['new_units'].pop('kernel/src/core/clocksource.c')),
             ('wrong-production-clock',lambda c:c['new_units']['kernel/src/core/clocksource.c'].update(current_sha256='0'*64)),
+            ('wrong-pause-predecessor',lambda c:c['new_units']['kernel/src/core/pvclock.c'].update(current_sha256='0'*64)),
             ('weakened-PMM-kind',lambda c:c['units']['kernel/src/memory/pmem.c'].update(kind='instrumentation-only'))):
             bad=copy.deepcopy(d);change(bad)
             try:

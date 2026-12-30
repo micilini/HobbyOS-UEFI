@@ -12,15 +12,15 @@ uint64_t physical_allocation_ceiling(void) { return ceiling; }
 void serial_write_all(const char *text) { assert(text); }
 irq_flags_t spin_lock_irqsave(spinlock_t *lock)
 {
-    assert(lock == &g_pmm_lock && !lock->locked);
+    assert(lock == &g_pmm_lock && !lock->word);
     irq_flags_t saved = host_flags;
-    host_flags &= ~UINT64_C(512); lock->locked = 1; ++locks;
+    host_flags &= ~UINT64_C(512); lock->word = SPINLOCK_HELD; ++locks;
     return saved;
 }
 void spin_unlock_irqrestore(spinlock_t *lock, irq_flags_t flags)
 {
-    assert(lock == &g_pmm_lock && lock->locked && !(host_flags & 512));
-    lock->locked = 0; host_flags = flags; ++unlocks;
+    assert(lock == &g_pmm_lock && lock->word && !(host_flags & 512));
+    lock->word = 0; host_flags = flags; ++unlocks;
     if (!injecting && action && unlocks == 3 && (flags & 512)) {
         injecting = true; ++fired;
         if (action == 1) pmm_free_frame((void *)(uintptr_t)(2 * PAGE_SIZE));
@@ -48,7 +48,7 @@ static void setup(size_t bits)
 }
 static void finish(void)
 {
-    assert(locks == unlocks && !g_pmm_lock.locked && host_flags == 0x245);
+    assert(locks == unlocks && !g_pmm_lock.word && host_flags == 0x245);
     free(g_bitmap.buffer); free(g_reserved_bitmap.buffer);
 }
 int main(void)

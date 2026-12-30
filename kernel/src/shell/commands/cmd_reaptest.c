@@ -1,6 +1,7 @@
 #include "cmd_reaptest.h"
 #include "../../core/scheduler.h"
 #include "../../core/task_lifecycle.h"
+#include "../../core/task_observation.h"
 #include "../../core/timers.h"
 #include "../../core/semaphore.h"
 #include "../../drivers/timer.h"
@@ -11,9 +12,12 @@
 #include "../../libc/memory.h"
 
 #define RT_MAX 1000u
+/* A churn population includes retired children and boot tasks, not only one
+ * creator's target. Every published task retains a stack-owner lifetime. */
+#define REAP_SNAPSHOT_CAPACITY STACK_OWNER_COUNT
 static task_id_t g_ids[RT_MAX];
 static task_snapshot_t g_page[32];
-static task_id_t g_snapshot_seen[RT_MAX + 128u];
+static task_id_t g_snapshot_seen[REAP_SNAPSHOT_CAPACITY];
 static volatile uint64_t g_events,g_event_errors,g_cleanup_entered,g_cleanup_calls,g_cleanup_release;
 static volatile uint64_t g_notify_gate_entered,g_notify_gate_release;
 static volatile task_id_t g_mem_id;static volatile uint64_t g_mem_bytes,g_mem_ps,g_mem_taskman;static volatile uint8_t g_mem_auto_release;
@@ -37,6 +41,11 @@ typedef struct {
  volatile uint8_t overlap_observed;
  volatile uint64_t normal_created,killed_created,normal_notified,killed_notified;
  volatile uint64_t snapshots_completed,snapshot_restarts,generation_changes;
+ /* Written by the snapshot worker, published by snapshot_done. The budget is
+  * immutable before release and applies to the entire requested population. */
+ uint64_t snapshot_refusal_budget,snapshot_refusals,snapshot_refusal_retries;
+ task_snapshot_result_t snapshot_first_refusal,snapshot_last_refusal;
+ uint8_t snapshot_refusal_exhausted;
  volatile uint64_t reaps_during_snapshot_phase,duplicates,partial,worker_timeouts;
  volatile uint64_t boundary_generation_before,boundary_generation_after;
  volatile uint64_t forced_generation_changes;
@@ -99,8 +108,26 @@ static bool pred_zombie(const task_snapshot_t*s,void*ctx){(void)ctx;return s->st
 static bool pred_zombie_oncpu(const task_snapshot_t*s,void*ctx){(void)ctx;return s->state==TASK_ZOMBIE&&s->on_cpu;}
 static bool pred_zombie_offcpu(const task_snapshot_t*s,void*ctx){(void)ctx;return s->state==TASK_ZOMBIE&&!s->on_cpu;}
 static bool wait_state(task_id_t id,task_state_t st,uint64_t ms){for(uint64_t i=0;i<ms;i++){task_snapshot_t s;if(snap(id,&s)&&s.state==st)return true;timer_sleep(1);}return false;}
-static bool wait_gone(task_id_t id,uint64_t ms){for(uint64_t i=0;i<ms;i++){scheduler_reap_zombies(0);if(gone(id))return true;timer_sleep(1);}return false;}
-static bool wait_all(uint32_t n,uint64_t ms){for(uint64_t k=0;k<ms;k++){scheduler_reap_zombies(0);uint32_t live=0;for(uint32_t i=0;i<n;i++)if(!gone(g_ids[i]))live++;if(!live)return true;timer_sleep(1);}return false;}
+static bool wait_gone(task_id_t id,uint64_t ms)
+{
+    for (uint64_t i=0;i<ms;i++) {
+        scheduler_reap_zombies(0);
+        if (gone(id) && scheduler_test_retirements_complete()) return true;
+        timer_sleep(1);
+    }
+    return false;
+}
+static bool wait_all(uint32_t n,uint64_t ms)
+{
+    for (uint64_t k=0;k<ms;k++) {
+        scheduler_reap_zombies(0);
+        uint32_t live=0;
+        for (uint32_t i=0;i<n;i++) if (!gone(g_ids[i])) live++;
+        if (!live && scheduler_test_retirements_complete()) return true;
+        timer_sleep(1);
+    }
+    return false;
+}
 static void listener(const task_lifecycle_exit_event_t*e,void*ctx){(void)ctx;task_snapshot_t s;bool ok=snap(e->task_id,&s)&&s.state!=TASK_ZOMBIE&&s.exit_started&&s.cleanup_done&&s.lifecycle_notify_started&&!s.lifecycle_notify_completed&&e->reason!=TASK_EXIT_NONE&&e->cleanup_completed_ns>=e->exit_started_ns&&e->notification_ns>=e->cleanup_completed_ns;if(!ok)__atomic_add_fetch(&g_event_errors,1,__ATOMIC_RELAXED);__atomic_add_fetch(&g_events,1,__ATOMIC_RELAXED);}
 static void gate_listener(const task_lifecycle_exit_event_t*e,void*ctx){(void)e;(void)ctx;__atomic_store_n(&g_notify_gate_entered,1,__ATOMIC_RELEASE);while(!__atomic_load_n(&g_notify_gate_release,__ATOMIC_ACQUIRE))timer_sleep(1);}
 
@@ -133,6 +160,63 @@ static void cc_overlap(reap_concurrent_ctx_t*c){if(__atomic_load_n(&c->normal_ac
 static void cc_listener(const task_lifecycle_exit_event_t*e,void*arg){reap_concurrent_ctx_t*c=arg;if(!strcmp(e->name,"cc-normal")){if(e->reason!=TASK_EXIT_NORMAL)__atomic_store_n(&c->failed,1,__ATOMIC_RELEASE);__atomic_add_fetch(&c->normal_notified,1,__ATOMIC_RELEASE);}else if(!strcmp(e->name,"cc-killed")){if(e->reason!=TASK_EXIT_KILLED)__atomic_store_n(&c->failed,1,__ATOMIC_RELEASE);__atomic_add_fetch(&c->killed_notified,1,__ATOMIC_RELEASE);}}
 static void cc_normal_creator(void*arg){reap_concurrent_ctx_t*c=arg;if(!cc_released(c,&c->normal_ready))return;__atomic_store_n(&c->normal_active,1,__ATOMIC_RELEASE);cc_overlap(c);for(uint32_t i=0;i<c->normal_target&&!__atomic_load_n(&c->stop,__ATOMIC_ACQUIRE);i++){while(i>=__atomic_load_n(&c->normal_notified,__ATOMIC_ACQUIRE)+64&&!__atomic_load_n(&c->stop,__ATOMIC_ACQUIRE))timer_sleep(1);task_handle_t h;if(!thread_create_named_with_class_flags_handle(normal_worker,NULL,TASK_CLASS_NORMAL,"cc-normal",TASK_FLAG_SYSTEM,&h)){__atomic_store_n(&c->failed,1,__ATOMIC_RELEASE);break;}c->normal_handles[i]=h;__atomic_add_fetch(&c->normal_created,1,__ATOMIC_RELEASE);cc_overlap(c);timer_sleep(i&1u);}__atomic_store_n(&c->normal_active,0,__ATOMIC_RELEASE);__atomic_store_n(&c->normal_done,1,__ATOMIC_RELEASE);}
 static void cc_killed_creator(void*arg){reap_concurrent_ctx_t*c=arg;if(!cc_released(c,&c->killed_ready))return;__atomic_store_n(&c->killed_active,1,__ATOMIC_RELEASE);cc_overlap(c);for(uint32_t i=0;i<c->killed_target&&!__atomic_load_n(&c->stop,__ATOMIC_ACQUIRE);i++){while(i>=__atomic_load_n(&c->killed_notified,__ATOMIC_ACQUIRE)+64&&!__atomic_load_n(&c->stop,__ATOMIC_ACQUIRE))timer_sleep(1);task_handle_t h;if(!thread_create_named_with_class_flags_handle(killed_worker,NULL,TASK_CLASS_NORMAL,"cc-killed",TASK_FLAG_SYSTEM|TASK_FLAG_KILLABLE,&h)){__atomic_store_n(&c->failed,1,__ATOMIC_RELEASE);break;}c->killed_handles[i]=h;__atomic_add_fetch(&c->killed_created,1,__ATOMIC_RELEASE);if(scheduler_request_kill(h.id)<0)__atomic_store_n(&c->failed,1,__ATOMIC_RELEASE);cc_overlap(c);timer_sleep(i&1u);}__atomic_store_n(&c->killed_active,0,__ATOMIC_RELEASE);__atomic_store_n(&c->killed_done,1,__ATOMIC_RELEASE);}
+static uint64_t cc_snapshot_refusal_limit(uint32_t normal, uint32_t killed,
+    uint32_t snapshots)
+{
+ /* Finite admission budget fixed from the requested population, never from
+  * observed timing. The command's existing deadline remains independent. */
+ return 2ULL * ((uint64_t)normal + killed) + snapshots;
+}
+
+static bool cc_snapshot_retry(reap_concurrent_ctx_t *c,
+    const task_snapshot_result_t *result, uint32_t offset)
+{
+ if (!c->snapshot_refusals) c->snapshot_first_refusal=*result;
+ c->snapshot_last_refusal=*result;
+ if (c->snapshot_refusals==UINT64_MAX) return false;
+ ++c->snapshot_refusals;
+ bool transient=result->schema==TASK_SNAPSHOT_SCHEMA && result->offset==offset &&
+  result->status==TASK_OBSERVE_EXHAUSTED &&
+  result->attempts==TASK_OBSERVATION_ATTEMPTS &&
+  (result->first_status==TASK_OBSERVE_CHANGED || result->first_status==TASK_OBSERVE_BUSY) &&
+  result->first_stage<=TASK_OBSERVE_RELEASE && !result->written && !result->total &&
+  !result->truncated && !result->registry_generation && !result->sample_time_ns;
+ if (!transient) return false;
+ if (c->snapshot_refusals>=c->snapshot_refusal_budget) {
+  c->snapshot_refusal_exhausted=1;return false;
+ }
+ ++c->snapshot_refusal_retries;
+ return true;
+}
+
+static bool cc_snapshot_report(const reap_concurrent_ctx_t *c)
+{
+ if (!__atomic_load_n(&c->snapshot_done,__ATOMIC_ACQUIRE)) {
+  serial_write_all("[REAPTEST][SNAPSHOT_OBSERVATION] FAIL reason=INCOMPLETE\n");
+  return false;
+ }
+ const task_snapshot_result_t *first=&c->snapshot_first_refusal;
+ const task_snapshot_result_t *last=&c->snapshot_last_refusal;
+ char line[512];
+ int size=ksnprintf(line,sizeof(line),
+  "[REAPTEST][SNAPSHOT_OBSERVATION] schema=1 refused=%llu limit=%llu retries=%llu exhausted=%u "
+  "first=%u cause=%u stage=%u id=%llu lifecycle=%llu attempts=%u "
+  "last=%u last_cause=%u last_stage=%u last_attempts=%u completed=%llu\n",
+  (unsigned long long)c->snapshot_refusals,(unsigned long long)c->snapshot_refusal_budget,
+  (unsigned long long)c->snapshot_refusal_retries,(unsigned)c->snapshot_refusal_exhausted,
+  (unsigned)first->status,(unsigned)first->first_status,(unsigned)first->first_stage,
+  (unsigned long long)first->first_task.id,(unsigned long long)first->first_task.lifecycle_generation,
+  first->attempts,(unsigned)last->status,(unsigned)last->first_status,
+  (unsigned)last->first_stage,last->attempts,
+  (unsigned long long)__atomic_load_n(&c->snapshots_completed,__ATOMIC_ACQUIRE));
+ if (size<=0 || (size_t)size>=sizeof(line)) {
+  serial_write_all("[REAPTEST][SNAPSHOT_OBSERVATION] FAIL reason=FORMAT\n");
+  return false;
+ }
+ serial_write_all(line);
+ return true;
+}
+
 static void cc_snapshot_worker(void *arg)
 {
  reap_concurrent_ctx_t *c=arg;if(!cc_released(c,&c->snapshot_ready))return;
@@ -141,6 +225,26 @@ static void cc_snapshot_worker(void *arg)
   uint32_t off=0,seen=0;uint64_t gen=0;bool restart=false;
   for(;;){
    task_snapshot_result_t x=scheduler_snapshot_tasks(g_page,4,off);
+   if(x.status!=TASK_OBSERVE_OK){
+    /* A rejected page contributes no row or completed snapshot. Restart the
+     * whole pagination only for a verified transient refusal, outside every
+     * snapshot lock and through the existing outer-loop progress boundary. */
+    restart=true;
+    if(cc_snapshot_retry(c,&x,off))break;
+    __atomic_store_n(&c->failed,1,__ATOMIC_RELEASE);
+    __atomic_store_n(&c->stop,1,__ATOMIC_RELEASE);break;
+   }
+   /* A transient refusal may restart pagination after the reaper has already
+    * removed the boundary target. Corroborate that pending event against the
+    * retained first-page generation before initializing another pagination. */
+   if(__atomic_load_n(&c->boundary_state,__ATOMIC_ACQUIRE)==CC_BOUNDARY_TARGET_REMOVED){
+    __atomic_store_n(&c->boundary_generation_after,x.registry_generation,__ATOMIC_RELEASE);
+    task_snapshot_t target={0};bool gone_after=!cc_handle_snapshot(c->boundary_target.handle,&target);
+    __atomic_store_n(&c->boundary_target_gone_after,gone_after,__ATOMIC_RELEASE);
+    bool changed=gone_after&&x.registry_generation!=__atomic_load_n(&c->boundary_generation_before,__ATOMIC_ACQUIRE);
+    if(changed){__atomic_add_fetch(&c->forced_generation_changes,1,__ATOMIC_RELAXED);__atomic_add_fetch(&c->generation_changes,1,__ATOMIC_RELAXED);__atomic_add_fetch(&c->snapshot_restarts,1,__ATOMIC_RELAXED);}else __atomic_store_n(&c->failed,1,__ATOMIC_RELEASE);
+    __atomic_store_n(&c->boundary_state,changed?CC_BOUNDARY_PAGE_VERIFIED:CC_BOUNDARY_FAILED,__ATOMIC_RELEASE);restart=true;break;
+   }
    if(!gen){
     gen=x.registry_generation;
     if(x.truncated&&!__atomic_load_n(&c->forced_generation_changes,__ATOMIC_ACQUIRE)){
@@ -155,16 +259,9 @@ static void cc_snapshot_worker(void *arg)
      while(__atomic_load_n(&c->boundary_state,__ATOMIC_ACQUIRE)!=CC_BOUNDARY_TARGET_REMOVED&&timer_get_uptime_ms()<end)timer_sleep(1);
      if(__atomic_load_n(&c->boundary_state,__ATOMIC_ACQUIRE)!=CC_BOUNDARY_TARGET_REMOVED){__atomic_add_fetch(&c->worker_timeouts,1,__ATOMIC_RELAXED);__atomic_store_n(&c->boundary_state,CC_BOUNDARY_FAILED,__ATOMIC_RELEASE);__atomic_store_n(&c->failed,1,__ATOMIC_RELEASE);break;}
     }
-   }else if(__atomic_load_n(&c->boundary_state,__ATOMIC_ACQUIRE)==CC_BOUNDARY_TARGET_REMOVED){
-    __atomic_store_n(&c->boundary_generation_after,x.registry_generation,__ATOMIC_RELEASE);
-    task_snapshot_t target={0};bool gone_after=!cc_handle_snapshot(c->boundary_target.handle,&target);
-    __atomic_store_n(&c->boundary_target_gone_after,gone_after,__ATOMIC_RELEASE);
-    bool changed=gone_after&&x.registry_generation!=__atomic_load_n(&c->boundary_generation_before,__ATOMIC_ACQUIRE);
-    if(changed){__atomic_add_fetch(&c->forced_generation_changes,1,__ATOMIC_RELAXED);__atomic_add_fetch(&c->generation_changes,1,__ATOMIC_RELAXED);__atomic_add_fetch(&c->snapshot_restarts,1,__ATOMIC_RELAXED);}else __atomic_store_n(&c->failed,1,__ATOMIC_RELEASE);
-    __atomic_store_n(&c->boundary_state,changed?CC_BOUNDARY_PAGE_VERIFIED:CC_BOUNDARY_FAILED,__ATOMIC_RELEASE);restart=true;break;
    }else if(gen!=x.registry_generation){__atomic_add_fetch(&c->generation_changes,1,__ATOMIC_RELAXED);__atomic_add_fetch(&c->snapshot_restarts,1,__ATOMIC_RELAXED);restart=true;break;}
-   if(x.offset!=off||x.written>4){__atomic_add_fetch(&c->partial,1,__ATOMIC_RELAXED);break;}
-   for(uint32_t i=0;i<x.written;i++){for(uint32_t j=0;j<seen;j++)if(g_page[i].id==g_snapshot_seen[j])__atomic_add_fetch(&c->duplicates,1,__ATOMIC_RELAXED);if(seen<RT_MAX+128u)g_snapshot_seen[seen]=g_page[i].id;else __atomic_add_fetch(&c->partial,1,__ATOMIC_RELAXED);seen++;}
+   if(x.offset!=off||x.written>4||x.total>REAP_SNAPSHOT_CAPACITY){__atomic_add_fetch(&c->partial,1,__ATOMIC_RELAXED);break;}
+   for(uint32_t i=0;i<x.written;i++){if(seen>=REAP_SNAPSHOT_CAPACITY){__atomic_add_fetch(&c->partial,1,__ATOMIC_RELAXED);break;}for(uint32_t j=0;j<seen;j++)if(g_page[i].id==g_snapshot_seen[j])__atomic_add_fetch(&c->duplicates,1,__ATOMIC_RELAXED);g_snapshot_seen[seen++]=g_page[i].id;}
    off+=x.written;if(!x.truncated||!x.written){if(seen!=x.total)__atomic_add_fetch(&c->partial,1,__ATOMIC_RELAXED);break;}
   }
   if(!restart&&__atomic_load_n(&c->snapshots_completed,__ATOMIC_ACQUIRE)<c->snapshot_target)__atomic_add_fetch(&c->snapshots_completed,1,__ATOMIC_RELAXED);
@@ -181,7 +278,7 @@ static void cc_reaper_driver(void *arg)
   if(__atomic_load_n(&c->boundary_state,__ATOMIC_ACQUIRE)==CC_BOUNDARY_REAP_REQUESTED){
    bool released=scheduler_test_hold_reap(c->boundary_target.handle.id,false);uint64_t end=deadline_ms(10000);task_snapshot_t target={0};task_reaper_stats_t now={0};
    while(released&&timer_get_uptime_ms()<end){n=scheduler_reap_zombies(0);__atomic_add_fetch(&c->boundary_reap_calls,1,__ATOMIC_RELAXED);if(n){__atomic_add_fetch(&c->active_reaped,n,__ATOMIC_RELAXED);__atomic_add_fetch(&c->reaps_during_snapshot_phase,n,__ATOMIC_RELAXED);}if(!cc_handle_snapshot(c->boundary_target.handle,&target))break;timer_sleep(1);}
-   task_snapshot_result_t meta=scheduler_snapshot_tasks(NULL,0,0);scheduler_reaper_stats_snapshot(&now);bool removed=!cc_handle_snapshot(c->boundary_target.handle,&target)&&meta.registry_generation!=__atomic_load_n(&c->boundary_generation_before,__ATOMIC_ACQUIRE);
+   task_snapshot_result_t meta=scheduler_snapshot_tasks(NULL,0,0);scheduler_reaper_stats_snapshot(&now);bool removed=meta.status==TASK_OBSERVE_OK&&!cc_handle_snapshot(c->boundary_target.handle,&target)&&meta.registry_generation!=__atomic_load_n(&c->boundary_generation_before,__ATOMIC_ACQUIRE);
    while(removed&&now.free_inflight&&timer_get_uptime_ms()<end){scheduler_reaper_stats_snapshot(&now);timer_sleep(1);}
    __atomic_store_n(&c->boundary_reap_claimed,removed?1:0,__ATOMIC_RELEASE);__atomic_store_n(&c->boundary_target_gone_after,removed,__ATOMIC_RELEASE);__atomic_store_n(&c->boundary_generation_after,meta.registry_generation,__ATOMIC_RELEASE);__atomic_store_n(&c->boundary_free_inflight_zero,!now.free_inflight,__ATOMIC_RELEASE);
    __atomic_store_n(&c->boundary_state,released&&removed&&!now.free_inflight?CC_BOUNDARY_TARGET_REMOVED:CC_BOUNDARY_FAILED,__ATOMIC_RELEASE);if(!released||!removed||now.free_inflight)__atomic_store_n(&c->failed,1,__ATOMIC_RELEASE);
@@ -207,7 +304,7 @@ static bool zombie_valid(const task_snapshot_t*t)
 static int check(void)
 {
  scheduler_runtime_stats_t sr;task_reaper_stats_t r;task_lifecycle_stats_t l;timer_stats_t ts;bool ok=scheduler_validate_runtime_invariants(&sr);uint32_t zombies=0,retries=0;
- for(;;){uint32_t off=0;uint64_t gen=0;bool restart=false;for(;;){task_snapshot_result_t x=scheduler_snapshot_tasks(g_page,32,off);if(!gen)gen=x.registry_generation;else if(gen!=x.registry_generation){restart=true;break;}for(uint32_t i=0;i<x.written;i++){task_snapshot_t*t=&g_page[i];if(t->reap_claimed)ok=false;if(t->state==TASK_ZOMBIE){zombies++;if(!zombie_valid(t))ok=false;}}off+=x.written;if(!x.truncated||!x.written)break;}if(!restart)break;if(++retries>32){ok=false;break;}zombies=0;}
+ for(;;){uint32_t off=0;uint64_t gen=0;bool restart=false;for(;;){task_snapshot_result_t x=scheduler_snapshot_tasks(g_page,32,off);if(x.status!=TASK_OBSERVE_OK){ok=false;break;}if(!gen)gen=x.registry_generation;else if(gen!=x.registry_generation){restart=true;break;}for(uint32_t i=0;i<x.written;i++){task_snapshot_t*t=&g_page[i];if(t->reap_claimed)ok=false;if(t->state==TASK_ZOMBIE){zombies++;if(!zombie_valid(t))ok=false;}}off+=x.written;if(!x.truncated||!x.written)break;}if(!restart)break;if(++retries>32){ok=false;break;}zombies=0;}
  scheduler_reaper_stats_snapshot(&r);task_lifecycle_get_stats(&l);timers_get_stats(&ts);if(r.refs_acquired!=r.refs_released+r.refs_current||r.claimed!=r.reaped+r.free_inflight||r.free_inflight||r.invariant_failures||r.structural_faults||r.deferred_structural||r.timer_ref_underflows||ts.task_ref_release_failures||ts.task_ref_duplicate_release||l.callbacks_in_flight||l.publish_failures||__atomic_load_n(&g_event_errors,__ATOMIC_ACQUIRE))ok=false;
  serial_write_all("[REAPTEST][CHECK] ");serial_write_all(ok?"PASS":"FAIL");serial_write_all(" zombies=");u64(zombies);serial_write_all(" refs=");u64(r.refs_current);serial_write_all(" inflight=");u64(r.free_inflight);serial_write_all(" backlog=");u64(r.current_zombies);serial_write_all(" structural=");u64(r.structural_faults);serial_write_all(" violations=");u64(ok?0:1);serial_write_all("\n");return ok?0:1;
 }
@@ -294,9 +391,16 @@ static bool pred_timer_zombie(const task_snapshot_t*s,void*x){(void)x;return pre
 static task_id_t g_stale_id;static uint64_t g_stale_lifecycle,g_stale_wait;
 static bool timer_ref_wait_handle_gone(task_handle_t handle,uint64_t timeout)
 {
- uint64_t end=deadline_ms(timeout);task_snapshot_t snapshot;
- do{(void)scheduler_reap_zombies(0);if(!scheduler_snapshot_task_by_handle(handle,&snapshot))return true;timer_sleep(1);}while(timer_get_uptime_ms()<end);
- return !scheduler_snapshot_task_by_handle(handle,&snapshot);
+    uint64_t end=deadline_ms(timeout);
+    task_snapshot_t snapshot;
+    do {
+        (void)scheduler_reap_zombies(0);
+        if (!scheduler_snapshot_task_by_handle(handle,&snapshot) &&
+            scheduler_test_retirements_complete()) return true;
+        timer_sleep(1);
+    } while (timer_get_uptime_ms()<end);
+    return !scheduler_snapshot_task_by_handle(handle,&snapshot) &&
+           scheduler_test_retirements_complete();
 }
 
 static bool timer_ref_competing_zombie(task_handle_t target,
@@ -410,7 +514,7 @@ static int oncpu_test(void)
 static int snapshot_test(void)
 {
  uint32_t made=0;for(;made<64;made++){task_handle_t h;if(!thread_create_named_with_class_flags_handle(killed_worker,NULL,TASK_CLASS_NORMAL,"snap-churn",TASK_FLAG_SYSTEM|TASK_FLAG_KILLABLE,&h))break;g_ids[made]=h.id;}uint32_t restarts=0,dups=0,partial=0;bool ok=made==64;
- uint32_t completed=0;while(completed<1000&&ok){uint32_t off=0,seen=0;uint64_t gen=0;bool restart=false;for(;;){task_snapshot_result_t x=scheduler_snapshot_tasks(g_page,8,off);if(!gen)gen=x.registry_generation;if(gen!=x.registry_generation){restarts++;restart=true;break;}if(x.offset!=off||x.written>8){partial++;break;}for(uint32_t i=0;i<x.written;i++){for(uint32_t j=0;j<seen;j++)if(g_page[i].id==g_snapshot_seen[j])dups++;if(seen<RT_MAX+128u)g_snapshot_seen[seen]=g_page[i].id;else partial++;if(g_page[i].reap_claimed)partial++;seen++;}off+=x.written;if(!x.truncated||!x.written){if(seen!=x.total)partial++;break;}}if(!restart)completed++;timer_sleep(1);}
+ uint32_t completed=0;while(completed<1000&&ok){uint32_t off=0,seen=0;uint64_t gen=0;bool restart=false;for(;;){task_snapshot_result_t x=scheduler_snapshot_tasks(g_page,8,off);if(x.status!=TASK_OBSERVE_OK){partial++;ok=false;break;}if(!gen)gen=x.registry_generation;if(gen!=x.registry_generation){restarts++;restart=true;break;}if(x.offset!=off||x.written>8||x.total>REAP_SNAPSHOT_CAPACITY){partial++;break;}for(uint32_t i=0;i<x.written;i++){if(seen>=REAP_SNAPSHOT_CAPACITY){partial++;break;}for(uint32_t j=0;j<seen;j++)if(g_page[i].id==g_snapshot_seen[j])dups++;g_snapshot_seen[seen++]=g_page[i].id;if(g_page[i].reap_claimed)partial++;}off+=x.written;if(!x.truncated||!x.written){if(seen!=x.total)partial++;break;}}if(!restart&&ok)completed++;timer_sleep(1);}
  for(uint32_t i=0;i<made;i++)scheduler_request_kill(g_ids[i]);
  ok=ok&&wait_all(made,10000)&&completed==1000&&!dups&&!partial;serial_write_all("[REAPTEST][SNAPSHOT] ");serial_write_all(ok?"PASS":"FAIL");serial_write_all(" completed=");u64(completed);serial_write_all(" restarts=");u64(restarts);serial_write_all(" duplicates=");u64(dups);serial_write_all(" partial=");u64(partial);serial_write_all("\n");return ok?0:1;
 }
@@ -419,12 +523,12 @@ static bool snapshot_boundary_round(reap_concurrent_ctx_t*c,const char**stage)
 {
  *c=(reap_concurrent_ctx_t){0};if(!cc_boundary_prepare(c,stage))return cc_boundary_cleanup(c)&&false;
  task_snapshot_result_t first=scheduler_snapshot_tasks(g_page,4,0);task_snapshot_t target={0};scheduler_test_reap_observation_t obs={0};
- bool present=first.truncated&&cc_handle_snapshot(c->boundary_target.handle,&target)&&scheduler_test_reap_observe_now(c->boundary_target.handle.id,0,&obs)&&obs.found&&obs.held;
+ bool present=first.status==TASK_OBSERVE_OK&&first.truncated&&cc_handle_snapshot(c->boundary_target.handle,&target)&&scheduler_test_reap_observe_now(c->boundary_target.handle.id,0,&obs)&&obs.found&&obs.held;
  c->boundary_target_present_before=present;c->boundary_generation_before=first.registry_generation;if(!present){*stage="first-page";c->boundary_state=CC_BOUNDARY_FAILED;return cc_boundary_cleanup(c)&&false;}
  c->boundary_state=CC_BOUNDARY_REAP_REQUESTED;if(!scheduler_test_hold_reap(c->boundary_target.handle.id,false)){*stage="release";c->boundary_state=CC_BOUNDARY_FAILED;return cc_boundary_cleanup(c)&&false;}
  uint64_t end=deadline_ms(10000);task_reaper_stats_t r={0};while(timer_get_uptime_ms()<end){uint32_t n=scheduler_reap_zombies(0);c->boundary_reap_calls++;c->active_reaped+=n;if(!cc_handle_snapshot(c->boundary_target.handle,&target))break;timer_sleep(1);}task_snapshot_result_t second=scheduler_snapshot_tasks(g_page,4,4);scheduler_reaper_stats_snapshot(&r);
  while(r.free_inflight&&timer_get_uptime_ms()<end){scheduler_reaper_stats_snapshot(&r);timer_sleep(1);}c->boundary_generation_after=second.registry_generation;c->boundary_target_gone_after=!cc_handle_snapshot(c->boundary_target.handle,&target);c->boundary_free_inflight_zero=!r.free_inflight;c->boundary_reap_claimed=c->boundary_target_gone_after;
- bool ok=c->boundary_target_gone_after&&c->boundary_free_inflight_zero&&c->boundary_generation_after!=c->boundary_generation_before;if(!ok)*stage="second-page";c->boundary_state=ok?CC_BOUNDARY_PAGE_VERIFIED:CC_BOUNDARY_FAILED;bool clean=cc_boundary_cleanup(c);if(!clean)*stage="cleanup";return ok&&clean;
+ bool ok=second.status==TASK_OBSERVE_OK&&c->boundary_target_gone_after&&c->boundary_free_inflight_zero&&c->boundary_generation_after!=c->boundary_generation_before;if(!ok)*stage="second-page";c->boundary_state=ok?CC_BOUNDARY_PAGE_VERIFIED:CC_BOUNDARY_FAILED;bool clean=cc_boundary_cleanup(c);if(!clean)*stage="cleanup";return ok&&clean;
 }
 static int snapshot_boundary_loop(uint32_t rounds)
 {
@@ -438,6 +542,7 @@ static int concurrent_churn_test(uint32_t n,uint32_t k,uint32_t snapshots)
 {
  reap_concurrent_ctx_t*c=kmalloc(sizeof(*c));if(!c)return 1;*c=(reap_concurrent_ctx_t){0};c->normal_handles=kmalloc(sizeof(task_handle_t)*n);c->killed_handles=kmalloc(sizeof(task_handle_t)*k);
  if(!c->normal_handles||!c->killed_handles){if(c->normal_handles)kfree(c->normal_handles);if(c->killed_handles)kfree(c->killed_handles);kfree(c);return 1;}c->normal_target=n;c->killed_target=k;c->snapshot_target=snapshots;
+ c->snapshot_refusal_budget=cc_snapshot_refusal_limit(n,k,snapshots);
  const char*boundary_stage="prepare";scheduler_reaper_stats_snapshot(&c->reaper_before);bool boundary=cc_boundary_prepare(c,&boundary_stage);
  bool registered=boundary&&task_lifecycle_register_exit_listener(cc_listener,c);scheduler_test_set_lifecycle_log_quiet(true);
  bool normal_task=boundary&&registered&&thread_create_named(cc_normal_creator,c,"cc-normal-creator");
@@ -453,9 +558,21 @@ static int concurrent_churn_test(uint32_t n,uint32_t k,uint32_t snapshots)
  end=deadline_ms(120000);while(barrier&&timer_get_uptime_ms()<end&&(!c->normal_done||!c->killed_done||!c->snapshot_done||!c->reaper_done))timer_sleep(1);if(!c->normal_done||!c->killed_done||!c->snapshot_done||!c->reaper_done){__atomic_add_fetch(&c->worker_timeouts,1,__ATOMIC_RELAXED);__atomic_store_n(&c->stop,1,__ATOMIC_RELEASE);__atomic_store_n(&c->release,1,__ATOMIC_RELEASE);end=deadline_ms(10000);while(timer_get_uptime_ms()<end&&(!c->normal_done||!c->killed_done||!c->snapshot_done||!c->reaper_done))timer_sleep(1);}
  for(uint32_t i=0;i<c->killed_created;i++){task_snapshot_t s;if(cc_handle_snapshot(c->killed_handles[i],&s))(void)scheduler_request_kill(c->killed_handles[i].id);}
  end=deadline_ms(30000);while(timer_get_uptime_ms()<end&&(c->normal_notified<n||c->killed_notified<k))timer_sleep(1);
- bool children_gone=false;for(uint32_t i=0;i<3000&&!children_gone;i++){(void)scheduler_reap_zombies(0);children_gone=true;task_snapshot_t s;for(uint32_t j=0;j<c->normal_created;j++)if(cc_handle_snapshot(c->normal_handles[j],&s)){children_gone=false;break;}if(children_gone)for(uint32_t j=0;j<c->killed_created;j++)if(cc_handle_snapshot(c->killed_handles[j],&s)){children_gone=false;break;}if(!children_gone)timer_sleep(1);}
+ bool children_gone=false;
+ for(uint32_t i=0;i<3000&&!children_gone;i++){
+    (void)scheduler_reap_zombies(0);
+    children_gone=true;
+    task_snapshot_t s;
+    for(uint32_t j=0;j<c->normal_created;j++)
+        if(cc_handle_snapshot(c->normal_handles[j],&s)){children_gone=false;break;}
+    if(children_gone)for(uint32_t j=0;j<c->killed_created;j++)
+        if(cc_handle_snapshot(c->killed_handles[j],&s)){children_gone=false;break;}
+    if(children_gone)children_gone=scheduler_test_retirements_complete();
+    if(!children_gone)timer_sleep(1);
+ }
  bool unregistered=false;for(uint32_t i=0;i<3000&&!unregistered;i++){unregistered=registered&&task_lifecycle_unregister_exit_listener(cc_listener,c);if(!unregistered)timer_sleep(1);}bool boundary_clean=cc_boundary_cleanup(c);scheduler_test_set_lifecycle_log_quiet(false);task_reaper_stats_t final;scheduler_reaper_stats_snapshot(&final);
- bool ok=barrier&&!c->failed&&!c->worker_timeouts&&children_gone&&boundary_clean&&c->normal_created==n&&c->killed_created==k&&c->normal_notified==n&&c->killed_notified==k&&c->snapshots_completed==snapshots&&c->overlap_observed&&c->reaps_during_snapshot_phase&&c->forced_generation_changes==1&&c->generation_changes>=1&&c->snapshot_restarts>=1&&!c->duplicates&&!c->partial&&unregistered&&!scheduler_test_reap_holds();
+ bool observation_report=cc_snapshot_report(c);
+ bool ok=observation_report&&barrier&&!c->failed&&!c->worker_timeouts&&children_gone&&boundary_clean&&c->normal_created==n&&c->killed_created==k&&c->normal_notified==n&&c->killed_notified==k&&c->snapshots_completed==snapshots&&c->overlap_observed&&c->reaps_during_snapshot_phase&&c->forced_generation_changes==1&&c->generation_changes>=1&&c->snapshot_restarts>=1&&!c->duplicates&&!c->partial&&unregistered&&!scheduler_test_reap_holds()&&!c->snapshot_refusal_exhausted&&c->snapshot_refusals==c->snapshot_refusal_retries;
  serial_write_all("[REAPTEST][SNAPSHOT_BOUNDARY] ");serial_write_all(c->boundary_state==CC_BOUNDARY_PAGE_VERIFIED&&boundary_clean?"PASS":"FAIL");if(c->boundary_state!=CC_BOUNDARY_PAGE_VERIFIED||!boundary_clean){serial_write_all(" stage=");serial_write_all(boundary_stage);}serial_write_all(" target_id=");u64(c->boundary_target.handle.id);serial_write_all(" present_before=");u64(c->boundary_target_present_before);serial_write_all(" gone_after=");u64(c->boundary_target_gone_after);serial_write_all(" generation_before=");u64(c->boundary_generation_before);serial_write_all(" generation_after=");u64(c->boundary_generation_after);serial_write_all(" reap_calls=");u64(c->boundary_reap_calls);serial_write_all(" claimed=");u64(c->boundary_reap_claimed);serial_write_all(" free_inflight=");u64(final.free_inflight);serial_write_all("\n");
  serial_write_all("[REAPTEST][CONCURRENT_CHURN] ");serial_write_all(ok?"PASS":"FAIL");serial_write_all(" normal=");u64(c->normal_created);serial_write_all(" killed=");u64(c->killed_created);serial_write_all(" notified=");u64(c->normal_notified+c->killed_notified);serial_write_all(" children_gone=");u64(children_gone?c->normal_created+c->killed_created:0);serial_write_all(" global_reaped_delta=");u64(final.reaped-c->reaper_before.reaped);serial_write_all(" active_reaped=");u64(c->active_reaped);serial_write_all(" boundary_target_gone=");u64(c->boundary_target_gone_after);serial_write_all(" snapshots=");u64(c->snapshots_completed);serial_write_all(" overlap=");u64(c->overlap_observed);serial_write_all(" reaps_during_snapshots=");u64(c->reaps_during_snapshot_phase);serial_write_all(" generation_changes=");u64(c->generation_changes);serial_write_all(" forced_generation_changes=");u64(c->forced_generation_changes);serial_write_all(" restarts=");u64(c->snapshot_restarts);serial_write_all(" duplicates=");u64(c->duplicates);serial_write_all(" partial=");u64(c->partial);serial_write_all(" holds=");u64(scheduler_test_reap_holds());serial_write_all("\n");kfree(c->normal_handles);kfree(c->killed_handles);kfree(c);return ok?0:1;
 }

@@ -19,7 +19,7 @@ def run(interior_raw,output):
         for op in range(1,8):
             active=op==3;start=int(source[0]['tsc']);cycles=V.ceildiv(50001*upper,10**9) if active else 0
             raw['HEAP_STAGE'].append(dict(cpu=str(cpu),operation=str(op),method='continuous-mask-heap-stages',
-                version='1',epoch='1',count=str(int(active)),invalid='0',last_sequence=str(int(active)),
+                version='2',epoch='1',count=str(int(active)),invalid='0',last_sequence=str(int(active)),
                 sequence=str(int(active)),cycles=str(cycles),marks='4' if active else '0',
                 wait_start=str(start-100) if active else '0',acquired=str(start-50) if active else '0',
                 pending_begin='0',pending_end='0',requested_pages='0',frequency_upper=str(upper),

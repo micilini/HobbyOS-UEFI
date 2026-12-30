@@ -9,6 +9,7 @@ typedef struct
     uint8_t bsp_seen;
     uint8_t bsp_rsp_mod16;
     uint8_t bsp_df;
+    uint32_t ap_count, ap_errors;
     uint32_t ap_seen_mask;
     uint32_t ap_bad_rsp_mask;
     uint32_t ap_bad_df_mask;

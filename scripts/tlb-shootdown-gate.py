@@ -63,7 +63,7 @@ def host(evidence):
     subjects=[('primitives',['scripts/tlb-shootdown-host.c','kernel/src/apic/lapic_delivery.c',
         'kernel/src/memory/tlb_interval.c','kernel/src/memory/tlb_deferred.c','kernel/src/smp/cpu_request_state.c'],[]),
         ('runtime',['scripts/tlb-runtime-host.c','kernel/src/apic/lapic_delivery.c','kernel/src/memory/tlb_interval.c',
-         'kernel/src/smp/cpu_request_state.c','kernel/src/smp/cpu_request.c'],['-DHOBBYOS_DEBUG_ASSERT=0']),
+         'kernel/src/smp/cpu_request_state.c','kernel/src/smp/cpu_request.c','kernel/src/smp/cpu_request_pair.c'],['-DHOBBYOS_DEBUG_ASSERT=0']),
         ('deferred-worker',['scripts/tlb-deferred-worker-host.c','kernel/src/memory/kernel_tlb.c',
          'kernel/src/memory/tlb_deferred.c','kernel/src/memory/tlb_interval.c'],['-UHOBBYOS_SELFTEST','-DHOBBYOS_DEBUG_ASSERT=0'])]
     for name,flags in [('normal',[]),('ubsan',['-fsanitize=undefined','-fno-sanitize-recover=all']),
@@ -266,7 +266,7 @@ def verify_host(evidence,current_harness=False):
         'primitives':(['scripts/tlb-shootdown-host.c','kernel/src/apic/lapic_delivery.c','kernel/src/memory/tlb_interval.c',
                       'kernel/src/memory/tlb_deferred.c','kernel/src/smp/cpu_request_state.c'],[]),
         'runtime':(['scripts/tlb-runtime-host.c','kernel/src/apic/lapic_delivery.c','kernel/src/memory/tlb_interval.c',
-                    'kernel/src/smp/cpu_request_state.c','kernel/src/smp/cpu_request.c'],['-DHOBBYOS_DEBUG_ASSERT=0']),
+                    'kernel/src/smp/cpu_request_state.c','kernel/src/smp/cpu_request.c','kernel/src/smp/cpu_request_pair.c'],['-DHOBBYOS_DEBUG_ASSERT=0']),
         'deferred-worker':(['scripts/tlb-deferred-worker-host.c','kernel/src/memory/kernel_tlb.c',
                             'kernel/src/memory/tlb_deferred.c','kernel/src/memory/tlb_interval.c'],
                            ['-UHOBBYOS_SELFTEST','-DHOBBYOS_DEBUG_ASSERT=0'])}

@@ -8,19 +8,19 @@ static void *last_cookie;
 static xhci_port_regs_t ports[16];
 xhci_controller_t xhci_driver;
 #define C(x) do{++checks;assert(x);}while(0)
-void spinlock_init(spinlock_t *p){p->locked=0;}
-irq_flags_t spin_lock_irqsave(spinlock_t *p){C(!p->locked);p->locked=1;return 512;}
-void spin_unlock_irqrestore(spinlock_t *p,irq_flags_t f){C(p->locked&&f==512);p->locked=0;}
+void spinlock_init(spinlock_t *p){p->word=0;}
+irq_flags_t spin_lock_irqsave(spinlock_t *p){C(!p->word);p->word=SPINLOCK_HELD;return 512;}
+void spin_unlock_irqrestore(spinlock_t *p,irq_flags_t f){C(p->word&&f==512);p->word=0;}
 uint64_t clock_monotonic_ns(void){return 1;}
 int timers_add(uint64_t ms,timer_callback_t cb,void *ctx)
-{(void)ms;(void)cb;C(!g_hp_lock.locked);if(fail_schedule)return -1;++scheduled;last_cookie=ctx;return 0;}
+{(void)ms;(void)cb;C(!g_hp_lock.word);if(fail_schedule)return -1;++scheduled;last_cookie=ctx;return 0;}
 int dpc_enqueue(dpc_callback_t cb,void *ctx)
-{(void)cb;C(!g_hp_lock.locked);if(fail_schedule)return -1;++scheduled;last_cookie=ctx;return 0;}
+{(void)cb;C(!g_hp_lock.word);if(fail_schedule)return -1;++scheduled;last_cookie=ctx;return 0;}
 void console_write_debug(const char *s){(void)s;}
-bool xhci_disable_slot(uint8_t slot){C(slot&& !g_hp_lock.locked);++disables;return !fail_disable;}
+bool xhci_disable_slot(uint8_t slot){C(slot&& !g_hp_lock.word);++disables;return !fail_disable;}
 int xhci_configure_owned_root(int port,int speed,uint64_t generation)
-{(void)speed;C(!g_hp_lock.locked);++configurations;return usb_hotplug_root_address(port+1,generation,1)?1:0;}
-void usb_hub_invalidate_by_slot(uint8_t slot){C(slot&&!g_hp_lock.locked);}
+{(void)speed;C(!g_hp_lock.word);++configurations;return usb_hotplug_root_address(port+1,generation,1)?1:0;}
+void usb_hub_invalidate_by_slot(uint8_t slot){C(slot&&!g_hp_lock.word);}
 int usb_hub_get_count(void){return 0;}
 void usb_hub_poll_all(void){}
 int main(void)

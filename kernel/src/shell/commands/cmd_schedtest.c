@@ -1,6 +1,7 @@
 #include "cmd_schedtest.h"
 #include "../../core/clock.h"
 #include "../../core/scheduler.h"
+#include "../../core/numa_scheduler_test.h"
 #include "../../drivers/serial.h"
 #include "../../drivers/timer.h"
 #include "../../graphics/console.h"
@@ -34,6 +35,11 @@ static volatile uint64_t g_async_migrations;
 static volatile uint64_t g_async_mismatches;
 static volatile uint64_t g_async_scheduler_violations;
 static volatile uint64_t g_async_snapshot_sequence;
+/* Each of two load APs hosts a pair. One release publishes all handles. */
+static task_handle_t g_ipi_load_workers[4];
+static uint32_t g_ipi_load_finished[4];
+static uint64_t g_ipi_load_run;
+static uint32_t g_ipi_load_started;
 
 static void negative_stack_worker(void *arg)
 {
@@ -331,7 +337,7 @@ static bool print_stats(const char *kind)
     return ok;
 }
 
-static void yield_worker(void *arg)
+static void run_yield_worker(void *arg, bool paired)
 {
     schedtest_ctx_t *context = (schedtest_ctx_t *)arg;
     volatile uint64_t value;
@@ -344,6 +350,14 @@ static void yield_worker(void *arg)
         schedule_voluntary();
     }
     (void)value;
+    if (paired) {
+        __atomic_store_n(&g_ipi_load_finished[context->worker],1,__ATOMIC_RELEASE);
+        /* Keep a runnable peer after a faster member finishes its prescribed
+         * work. The extra dispatches have the same finite iteration bound. */
+        for (uint32_t i=0; i<context->iterations &&
+             !__atomic_load_n(&g_ipi_load_finished[context->worker ^ 2u],__ATOMIC_ACQUIRE); ++i)
+            schedule_voluntary();
+    }
     if (__atomic_sub_fetch(&g_remaining, 1, __ATOMIC_ACQ_REL) == 0 &&
         __atomic_load_n(&g_async_state, __ATOMIC_ACQUIRE) ==
             SCHEDTEST_ASYNC_RUNNING)
@@ -359,6 +373,9 @@ static void yield_worker(void *arg)
         serial_write_all("\n");
     }
 }
+
+static void yield_worker(void *arg) { run_yield_worker(arg,false); }
+static void ipi_load_worker(void *arg) { run_yield_worker(arg,true); }
 
 static void cpu_pin_worker(void *arg)
 {
@@ -566,10 +583,33 @@ static int start_pin_workload(const char *command, uint32_t iterations)
         }
         created++;
     }
+#ifdef HOBBYOS_SCHED_NEGATIVE_STALE_SLOT_CAPTURE
+    if (kind == SCHEDTEST_ASYNC_ENTRY_WINDOW &&
+        !scheduler_test_stale_slot_start())
+        return 1;
+#endif
     return 0;
 }
 
-static int start_yield_workload(uint32_t workers, uint32_t iterations)
+static cpu_slot_t ipi_load_slot(uint32_t worker)
+{
+    /* BSP sends, the next AP receives. The other two execute real YIELD. */
+    return (smp_bsp_cpu_slot() + 2u + (worker & 1u)) % g_cpu_count;
+}
+
+static bool create_yield_worker(uint32_t index, bool ipi_load)
+{
+    if (!ipi_load)
+        return thread_create_named(yield_worker, &g_contexts[index], "schedtest-yield");
+    task_create_options_t options = {
+        .name = "ipi-yield", .task_class = TASK_CLASS_NORMAL, .flags = TASK_FLAG_SYSTEM,
+        .test_cpu_plus_one = ipi_load_slot(index) + 1u
+    };
+    return thread_create_ex_handle(ipi_load_worker, &g_contexts[index], &options,
+                                   &g_ipi_load_workers[index]);
+}
+
+static int start_yield_workload(uint32_t workers, uint32_t iterations, bool ipi_load)
 {
     uint32_t created = 0;
     uint64_t run;
@@ -589,19 +629,46 @@ static int start_yield_workload(uint32_t workers, uint32_t iterations)
         g_contexts[i].worker = i;
         g_contexts[i].mode = SCHEDTEST_ASYNC_YIELD;
         g_contexts[i].run = run;
-        if (!thread_create_named(yield_worker, &g_contexts[i],
-                                 "schedtest-yield"))
+        if (!create_yield_worker(i, ipi_load))
         {
             async_fail_create(run, SCHEDTEST_ASYNC_YIELD, created, workers);
             return 1;
         }
         created++;
     }
+    if (ipi_load) __atomic_store_n(&g_ipi_load_run, run, __ATOMIC_RELEASE);
+    return 0;
+}
+
+static int ipi_load_status(int argc, char **argv)
+{
+    uint64_t run;
+    if (argc != 3 || !parse_u64_exact(argv[2], &run) || !run ||
+        run != __atomic_load_n(&g_ipi_load_run, __ATOMIC_ACQUIRE) ||
+        async_status_command(argc, argv)) return 1;
+    for (uint32_t i = 0; i < 4; ++i) {
+        task_snapshot_t row;
+        task_handle_t handle = g_ipi_load_workers[i];
+        if (!scheduler_snapshot_task_by_handle(handle, &row) || row.id != handle.id ||
+            row.lifecycle_generation != handle.lifecycle_generation || row.exit_started ||
+            (row.state != TASK_RUNNING && row.state != TASK_READY) ||
+            !row.schedule_count || !row.runtime_ns_total) return 1;
+        cpu_slot_t slot = row.on_cpu ? row.current_cpu_slot : row.last_cpu_slot;
+        if (slot != ipi_load_slot(i)) return 1;
+        char line[176];
+        int n = ksnprintf(line,sizeof(line),
+            "[SCHED][IPI_LOAD] run=%llu worker=%u task=%llu life=%llu slot=%u runtime_ns=%llu\n",
+            (unsigned long long)run,i,(unsigned long long)handle.id,
+            (unsigned long long)handle.lifecycle_generation,slot,(unsigned long long)row.runtime_ns_total);
+        if (n <= 0 || (size_t)n >= sizeof(line)) return 1;
+        serial_write_all(line);
+    }
     return 0;
 }
 
 int cmd_schedtest(int argc, char **argv)
 {
+    if (argc==2 && strcmp(argv[1], "numa")==0) return scheduler_numa_test_run();
     if (argc < 2 || strcmp(argv[1], "check") == 0)
     {
         return print_stats("check") ? 0 : 1;
@@ -620,6 +687,15 @@ int cmd_schedtest(int argc, char **argv)
         return async_status_command(argc, argv);
     if (strcmp(argv[1], "async-wait") == 0)
         return async_wait_command(argc, argv);
+    if (strcmp(argv[1], "ipi-load-status") == 0)
+        return ipi_load_status(argc, argv);
+    if (strcmp(argv[1], "ipi-load") == 0) {
+        uint32_t expected = 0;
+        if (argc != 2 || g_cpu_count < 4 ||
+            !__atomic_compare_exchange_n(&g_ipi_load_started, &expected, 1, false,
+                                         __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return 1;
+        return start_yield_workload(4, 4000000, true);
+    }
     if (strcmp(argv[1], "negative-finish") == 0)
     {
         scheduler_test_force_finish_validation_failure(1u << 9);
@@ -659,8 +735,8 @@ int cmd_schedtest(int argc, char **argv)
     {
         uint32_t workers = argc >= 3 ? parse_u32(argv[2], 1) : 1;
         uint32_t iterations = argc >= 4 ? parse_u32(argv[3], 10) : 10;
-        return start_yield_workload(workers, iterations);
+        return start_yield_workload(workers, iterations, false);
     }
-    console_write("usage: schedtest check|stats|stack|async-status [run]|async-wait <run> [timeout_ms]|cpu-pin <iterations>|entry-window <iterations>|yield <workers> <iterations>|reap0\n");
+    console_write("usage: schedtest check|stats|stack|numa|async-status [run]|async-wait <run> [timeout_ms]|cpu-pin <iterations>|entry-window <iterations>|yield <workers> <iterations>|ipi-load|ipi-load-status <run>|reap0\n");
     return 1;
 }

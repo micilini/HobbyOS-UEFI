@@ -4,6 +4,7 @@
 import argparse
 import copy
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -16,6 +17,9 @@ import tempfile
 XHCI_FENCE_COUNT = 48
 XHCI_FENCE_SHA256 = \
     "ffbc1f4c163b7a4b60593b84871aa400fd0a2d1df9282c52bc9fb387403aacc2"
+COHERENT_DMA_CONTRACT = "coherent-pci-dma-v1"
+COHERENT_RETAINED_FENCE_SHA256 = \
+    "b0fdf3d98ff2d3521296816d09def5b0e2e65ddbbfad3c5381f90b7465452544"
 
 
 class ValidationError(Exception):
@@ -58,6 +62,127 @@ def xhci_fences_match_contract(source: bytes) -> bool:
     inventory = xhci_fence_inventory(source)
     return (len(inventory.splitlines()) == XHCI_FENCE_COUNT and
             hashlib.sha256(inventory).hexdigest() == XHCI_FENCE_SHA256)
+
+
+def dma_codegen_module():
+    import memory_evidence
+    path = memory_evidence.ROOT / "scripts/xhci-dma-codegen.py"
+    spec = importlib.util.spec_from_file_location("arch_dma_codegen", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def coherent_driver_sources(root: Path) -> dict:
+    """Keep the old inventory separate from the authorized DMA transition."""
+    import device_cache_current
+    contract = device_cache_current.contract()
+    paths = ("kernel/src/drivers/usb/xhci/xhci.c",
+             "kernel/src/drivers/usb/xhci/xhci_dma.h",
+             "scripts/xhci-dma-codegen.py")
+    hashes = {}
+    for name in paths:
+        path = checked(root, name)
+        hashes[name] = sha256(path)
+        promoted = contract["promoted_sources"].get(name)
+        expected = (promoted["candidate_sha256"] if promoted is not None else
+                    contract["immutable_reviewed_anchors"].get(name))
+        require(hashes[name] == expected,
+                "COHERENT_DMA_SOURCE_CHANGED", name)
+    source = (root / paths[0]).read_bytes()
+    inventory = xhci_fence_inventory(source)
+    require(len(inventory.splitlines()) == 47 and
+            hashlib.sha256(inventory).hexdigest() == COHERENT_RETAINED_FENCE_SHA256,
+            "COHERENT_DMA_RETAINED_FENCE_CHANGED")
+    for name, count in ((b"write", 13), (b"read", 2)):
+        require(len(re.findall(rb"\bxhci_dma_" + name + rb"_barrier\(\);", source)) == count,
+                "COHERENT_DMA_BOUNDARY_CHANGED", name.decode())
+    return hashes
+
+
+def coherent_driver_binary(elf: Path) -> dict:
+    text = subprocess.check_output(
+        ["objdump", "-d", "--no-show-raw-insn", str(elf)], text=True)
+    functions = re.findall(r"^\w+ <(xhci_[\w.]+)>:\n(.*?)(?=^\w+ <|\Z)",
+                           text, re.M | re.S)
+    names = {name for name, _ in functions}
+    require({"xhci_init", "xhci_process_events"} <= names,
+            "COHERENT_DMA_DRIVER_MISSING")
+    rows = []
+    for name, body in functions:
+        require(not re.search(r"\b(?:clflush|clflushopt|clwb|wbinvd|invd)\b", body),
+                "COHERENT_DMA_CACHE_INSTRUCTION", name)
+        rows.append({"function": name,
+                     "mfence": len(re.findall(r"\bmfence\b", body)),
+                     "lfence": len(re.findall(r"\blfence\b", body))})
+    require(sum(row["mfence"] for row in rows) >= 13 and
+            sum(row["lfence"] for row in rows) >= 2,
+            "COHERENT_DMA_DRIVER_FENCE_MISSING")
+    return {"elf_sha256": sha256(elf), "functions": rows, "cache_instructions": 0}
+
+
+def replay_dma_barriers(evidence: Path, proof: dict) -> None:
+    files = proof.get("files")
+    require(isinstance(files, list), "COHERENT_DMA_INPUTS_INVALID")
+    paths = {row["path"]: require_file(evidence, row, "COHERENT_DMA") for row in files}
+    prefix = "static/dma-barriers/"
+    cases = (("positive", None),
+             ("publication-fence-omitted", "DMA native publish fence absent"),
+             ("consumption-fence-omitted", "DMA native consume fence absent"))
+    expected = {prefix + "result.json"}
+    expected.update(prefix + name + "/" + item for name, _ in cases
+                    for item in ("barriers.o", "build.log", "disassembly.txt"))
+    require(set(paths) == expected and len(files) == len(expected),
+            "COHERENT_DMA_INPUTS_INVALID")
+    saved = load_json(paths[prefix + "result.json"])
+    require(saved.get("status") == "PASS" and saved.get("native_mutations") == 2 and
+            len(saved.get("cases", [])) == len(cases), "COHERENT_DMA_CASES_INVALID")
+    module = dma_codegen_module()
+    for (name, rejection), row in zip(cases, saved["cases"]):
+        binary = paths[prefix + name + "/barriers.o"]
+        require(row["name"] == name and row["exit_status"] == 0 and
+                row["binary_sha256"] == sha256(binary), "COHERENT_DMA_OBJECT_MISMATCH")
+        text = subprocess.check_output(
+            ["objdump", "-d", "--no-show-raw-insn", str(binary)], text=True)
+        try:
+            observed = module.inspect(text)
+        except ValueError as error:
+            require(rejection is not None and str(error) == rejection,
+                    "COHERENT_DMA_MUTATION_WRONG_REASON", str(error))
+            observed = {"status": "REJECTED", "reason": str(error)}
+        else:
+            require(rejection is None, "COHERENT_DMA_MUTATION_ACCEPTED", name)
+        require(row["result"] == observed, "COHERENT_DMA_OBJECT_DERIVATION_MISMATCH")
+
+
+def validate_coherent_driver(evidence: Path, proof: dict) -> bool:
+    require(isinstance(proof, dict) and proof.get("name") == COHERENT_DMA_CONTRACT,
+            "DRIVER_FENCE_CONTRACT_UNKNOWN")
+    require(proof.get("sources") == coherent_driver_sources(evidence / "source"),
+            "COHERENT_DMA_SOURCE_BINDING_INVALID")
+    replay_dma_barriers(evidence, proof)
+    expected = {"instrumented", "production"}
+    require(set(proof.get("candidates", {})) == expected,
+            "COHERENT_DMA_CANDIDATES_INVALID")
+    for role in expected:
+        elf = checked(evidence, f"candidates/{role}/kernel.elf")
+        require(proof["candidates"][role] == coherent_driver_binary(elf),
+                "COHERENT_DMA_CANDIDATE_DERIVATION_MISMATCH", role)
+    return True
+
+
+def collect_coherent_driver(root: Path, evidence: Path,
+                            debug_elf: Path, production_elf: Path) -> dict:
+    proof = {"name": COHERENT_DMA_CONTRACT,
+             "sources": coherent_driver_sources(root)}
+    directory = evidence / "static/dma-barriers"
+    dma_codegen_module().host(directory)
+    proof["files"] = [artifact_record(evidence, path) for path in sorted(directory.rglob("*"))
+                      if path.is_file()]
+    proof["candidates"] = {role: coherent_driver_binary(elf) for role, elf in
+                           (("instrumented", debug_elf), ("production", production_elf))}
+    replay_dma_barriers(evidence, proof)
+    return proof
 
 
 def checked(root: Path, value, code: str = "PATH_INVALID") -> Path:
@@ -829,6 +954,15 @@ def validate_static(evidence: Path, record_path: str) -> dict:
                 "STATIC_LAYOUT_RAW_INVALID", role)
     xhci = evidence / "source/kernel/src/drivers/usb/xhci/xhci.c"
     require(xhci.is_file(), "STATIC_SOURCE_MISSING", str(xhci))
+    driver_proof = result.get("driver_fence_contract")
+    import device_cache_current
+    if device_cache_current.enabled():
+        require(isinstance(driver_proof, dict) and
+                driver_proof.get("name") == COHERENT_DMA_CONTRACT,
+                "CURRENT_DRIVER_FENCE_CONTRACT_MISSING")
+    driver_fences = (validate_coherent_driver(evidence, driver_proof)
+                     if driver_proof is not None else
+                     xhci_fences_match_contract(xhci.read_bytes()))
     recomputed = {
         "mmio_ordered_probe": ordered_ok,
         "mmio_relaxed_probe": relaxed_ok,
@@ -847,8 +981,7 @@ def validate_static(evidence: Path, record_path: str) -> dict:
             "INCLUDE_ORDER_STATUS=PASS" in
             raw["port-include-order.log"].read_text(errors="replace")),
         "port_external_symbols_removed": not global_port_names,
-        "driver_fences_preserved": xhci_fences_match_contract(
-            xhci.read_bytes()),
+        "driver_fences_preserved": driver_fences,
         "undefined_helpers_absent": (
             "__atomic_" not in
             raw["debug-mmio-undefined.txt"].read_text(errors="replace")),
@@ -1155,6 +1288,13 @@ def collect_static(args) -> dict:
         xhci_fence_inventory(current_xhci) and
         xhci_fences_match_contract(current_xhci)
     )
+    driver_proof = None
+    import device_cache_current
+    if device_cache_current.enabled():
+        require(xhci_fences_match_contract(baseline.stdout),
+                "HISTORICAL_DRIVER_FENCE_CONTRACT_CHANGED")
+        driver_proof = collect_coherent_driver(root, evidence, debug_elf, production_elf)
+        fence_preserved = True
     debug_disassembly = outputs["debug-disassembly.txt"]
     fixup_probes = {
         "read": fixup_probe_address(
@@ -1196,6 +1336,8 @@ def collect_static(args) -> dict:
         "artifacts": artifacts,
     }
     result_path = static_dir / "result.json"
+    if driver_proof is not None:
+        result["driver_fence_contract"] = driver_proof
     result_path.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")
     require(result["status"] == "PASS", "STATIC_COLLECTION_FAILED",
             ",".join(name for name, value in checks.items() if not value))
@@ -1362,6 +1504,39 @@ def run_fixtures(output: Path, source: Path) -> dict:
         record["sha256"] = sha256(path)
         detached_json(result_path, result)
         return [str(path.relative_to(root)), campaign["static_result"]]
+
+    def modify_dma_source(root: Path, name: str, before: bytes,
+                          after: bytes) -> list[str]:
+        path = root / "source" / name
+        original = path.read_bytes()
+        require(before in original, "FIXTURE_PATTERN_INVALID", name)
+        detached_write(path, original.replace(before, after, 1))
+        relative = str(path.relative_to(root))
+        manifest_path = root / campaign["source_manifest"]
+        manifest = load_json(manifest_path)
+        row = next(item for item in manifest["files"] if item["path"] == relative)
+        row.update(bytes=path.stat().st_size, sha256=sha256(path))
+        detached_json(manifest_path, manifest)
+        return [relative, campaign["source_manifest"]]
+
+    def remove_dma_object_fence(root: Path, opcode: bytes) -> list[str]:
+        binary = root / "static/dma-barriers/positive/barriers.o"
+        original = binary.read_bytes()
+        require(original.count(opcode) == 1, "FIXTURE_PATTERN_INVALID", "DMA opcode")
+        detached_write(binary, original.replace(opcode, b"\x90\x90\x90"))
+        result_path = root / "static/dma-barriers/result.json"
+        result = load_json(result_path)
+        result["cases"][0]["binary_sha256"] = sha256(binary)
+        detached_json(result_path, result)
+        static_path = root / campaign["static_result"]
+        static = load_json(static_path)
+        changed = {str(path.relative_to(root)): path for path in (binary, result_path)}
+        for row in static["driver_fence_contract"]["files"]:
+            if row["path"] in changed:
+                path = changed[row["path"]]
+                row.update(bytes=path.stat().st_size, sha256=sha256(path))
+        detached_json(static_path, static)
+        return [*changed, campaign["static_result"]]
 
     def update_text(pattern: bytes, replacement: bytes):
         def operation(value: bytes) -> bytes:
@@ -1659,6 +1834,28 @@ def run_fixtures(output: Path, source: Path) -> dict:
              lambda value: value.__setitem__(
                  "negative_run", positive_relative))),
     ]
+    if static_result.get("driver_fence_contract", {}).get("name") == COHERENT_DMA_CONTRACT:
+        header = "kernel/src/drivers/usb/xhci/xhci_dma.h"
+        driver = "kernel/src/drivers/usb/xhci/xhci.c"
+        aggregate_cases.extend([
+            ("dma-current-proof-omitted", "CURRENT_DRIVER_FENCE_CONTRACT_MISSING",
+             lambda root: modify_result(root, campaign["static_result"],
+                 lambda value: value.pop("driver_fence_contract"))),
+            ("dma-publication-header-fence-omitted", "COHERENT_DMA_SOURCE_CHANGED",
+             lambda root: modify_dma_source(root, header, b'"mfence"', b'"nop"')),
+            ("dma-consumption-header-fence-omitted", "COHERENT_DMA_SOURCE_CHANGED",
+             lambda root: modify_dma_source(root, header, b'"lfence"', b'"nop"')),
+            ("dma-publication-call-omitted", "COHERENT_DMA_SOURCE_CHANGED",
+             lambda root: modify_dma_source(root, driver,
+                 b"xhci_dma_write_barrier();", b"/* publication barrier omitted */")),
+            ("dma-consumption-call-omitted", "COHERENT_DMA_SOURCE_CHANGED",
+             lambda root: modify_dma_source(root, driver,
+                 b"xhci_dma_read_barrier();", b"/* consumption barrier omitted */")),
+            ("dma-publication-native-fence-omitted", "COHERENT_DMA_MUTATION_WRONG_REASON",
+             lambda root: remove_dma_object_fence(root, b"\x0f\xae\xf0")),
+            ("dma-consumption-native-fence-omitted", "COHERENT_DMA_MUTATION_WRONG_REASON",
+             lambda root: remove_dma_object_fence(root, b"\x0f\xae\xe8")),
+        ])
     for identifier, expected, mutate in aggregate_cases:
         with tempfile.TemporaryDirectory(
                 prefix="hobbyos-arch-fixture-", dir=str(source.parent)) as temp:

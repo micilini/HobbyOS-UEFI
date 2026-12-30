@@ -271,6 +271,11 @@ production_case() {
     echo "panic-gate: FAIL production requires external atomic support"
     return 1
   fi
+  if [[ ${CONCURRENCY_VALIDATION_CONTRACT:-} == functional-regression ]]; then
+    FOUNDATION_EVIDENCE_DIR="$EVIDENCE/production-command-policy" \
+      scripts/test-foundation-regression.sh production-panic-policy
+    return
+  fi
   local run_dir="$EVIDENCE/runtime/production-simple-tcg-smp1"
   record_command production-simple-tcg-smp1 python3 scripts/panic-qemu.py \
     --production --run-dir "$run_dir"
@@ -295,8 +300,13 @@ all_cases() {
   action_cases
   negative_cases
   production_case
-  scripts/verify-panic-evidence.py tree "$EVIDENCE/runtime" | \
-    tee "$EVIDENCE/verification-summary.log"
+  if [[ ${CONCURRENCY_VALIDATION_CONTRACT:-} == functional-regression ]]; then
+    python3 -B scripts/memory-current-regression.py panic-current \
+      --evidence "$EVIDENCE" | tee "$EVIDENCE/verification-summary.log"
+  else
+    scripts/verify-panic-evidence.py tree "$EVIDENCE/runtime" | \
+      tee "$EVIDENCE/verification-summary.log"
+  fi
   git status --short > "$EVIDENCE/status-after.log"
   echo "panic-gate: PASS evidence=$EVIDENCE"
 }

@@ -32,7 +32,8 @@ extern uint32_t g_bsp_apic_id;
 bool smp_topology_init(void);
 void smp_prepare_cpu_structures(void);
 bool smp_cpu_slot_from_apic_id(uint32_t apic_id, cpu_slot_t *out_slot);
-bool smp_current_cpu_slot(cpu_slot_t *out_slot);
+/* Diagnostic oracle only; LAPIC must already be available. */
+bool smp_current_cpu_slot_slow(cpu_slot_t *out_slot);
 SmpCpuInfo *smp_cpu_by_slot(cpu_slot_t slot);
 const SmpCpuInfo *smp_cpu_by_slot_const(cpu_slot_t slot);
 cpu_slot_t smp_bsp_cpu_slot(void);

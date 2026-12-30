@@ -8,7 +8,9 @@ from irq_latency_evidence import records, index, number, require, U64
 STACK_COVERAGE = 'targeted-stack-lifecycle-v1'
 
 
-def stack_coverage(raw, cpus, contract):
+def stack_coverage(raw, cpus, contract, *, max_cpus=32):
+    require(32 <= max_cpus <= 2048, 'targeted stack domain')
+    first_task = 4*max_cpus
     require(contract in (None, STACK_COVERAGE), 'unknown stack coverage contract')
     declarations = raw.get('STACK_COVERAGE_METHOD', [])
     require(len(declarations) == int(contract == STACK_COVERAGE), 'stack coverage source/plan mismatch')
@@ -36,14 +38,14 @@ def stack_coverage(raw, cpus, contract):
         for role in ('worker', 'child'):
             owner = (number(row, role), number(row, role+'_life'))
             stack = (number(row, role+'_slot'), number(row, role+'_generation'))
-            require(all(owner) and owner not in identities and 128 <= stack[0] < 1664 and
+            require(all(owner) and owner not in identities and first_task <= stack[0] < first_task+1536 and
                     stack[1] > 0 and stack not in stacks, 'targeted stack owner reuse')
             identities.add(owner); stacks.add(stack)
     return dict(contract=contract, workers=cpus, children=cpus, retired=2*cpus)
 
 
-def stack_coverage_lifetimes(serial, raw, cpus, contract, services, work_admitted):
-    result = stack_coverage(raw, cpus, contract)
+def stack_coverage_lifetimes(serial, raw, cpus, contract, services, work_admitted, *, max_cpus=32):
+    result = stack_coverage(raw, cpus, contract, max_cpus=max_cpus)
     if result is None:
         return None
     import re, zlib
@@ -82,9 +84,70 @@ def singleton(raw, kind):
     return raw[kind][0]
 
 
-def verify(raw, cpus, *, stack_contract=None):
+def integrity_schedule(raw, workers, *, expected=None):
+    terminal = singleton(raw, 'STRESS')
+    keys = ('integrity_stride','integrity_phases')
+    phased = any(k in terminal for k in keys)
+    require(expected is None or expected == phased, 'integrity schedule differs from kernel')
+    if not phased:
+        require(not any('integrity_count' in row or 'integrity_at' in row for row in raw['WORKER']),
+                'partial integrity schedule')
+        return None
+    require(tuple(terminal.get(k) for k in keys) == ('128','8'), 'integrity stride or phase count')
+    rows = index(raw['WORKER'], ('index',))
+    require(set(rows) == {(w,) for w in range(workers)}, 'integrity worker inventory')
+    for w in range(workers):
+        row = rows[(w,)]
+        operations = range(8+16*(w%8), 1024, 128)
+        require(row.get('integrity_count') == '8' and
+                row.get('integrity_at') == ','.join(map(str, operations)),
+                'incomplete or misplaced worker integrity checks')
+    return dict(stride=128, phases=8, checks=8*workers)
+
+
+def dma_schedule(raw, workers, *, expected=None):
+    terminal = singleton(raw, 'STRESS')
+    keys = ('dma_stride', 'dma_phases')
+    phased = any(k in terminal for k in keys)
+    require(expected is None or expected == phased, 'DMA schedule differs from kernel')
+    if not phased:
+        require(not any(k.startswith('dma_') for r in raw['WORKER_MAPPING'] for k in r),
+                'partial DMA schedule')
+        return None
+    require(tuple(terminal.get(k) for k in keys) == ('64', '4'), 'DMA stride or phase count')
+    require(integrity_schedule(raw, workers) is not None, 'missing companion integrity schedule')
+    rows = index(raw['WORKER_MAPPING'], ('worker',))
+    lifecycle = index(raw['WORKER'], ('index',))
+    maxima = index([r for r in raw['API_ELAPSED'] if number(r, 'kind') == 2], ('worker',))
+    require(set(rows) == set(lifecycle) == set(maxima) == {(w,) for w in range(workers)},
+            'DMA worker inventory')
+    intervals = []
+    for w in range(workers):
+        row, life, sample = rows[(w,)], lifecycle[(w,)], maxima[(w,)]
+        operations = range(16 * (w % 4), 1024, 64)
+        require(row.get('dma_count') == '16' and row.get('dma_at') == ','.join(map(str, operations)),
+                'incomplete or misplaced worker DMA cycles')
+        begin, end = number(row, 'dma_first_begin'), number(row, 'dma_first_end')
+        require(number(life, 'start_ns') <= begin < end <= number(life, 'end_ns'),
+                'first DMA lifetime outside worker')
+        op = number(sample, 'operation')
+        duration = number(sample, 'maximum_ns')
+        require(op in operations and end-begin <= duration, 'DMA maximum operation or duration')
+        if op == operations[0]:
+            require((begin, end) == (number(sample, 'begin_ns'), number(sample, 'end_ns')),
+                    'first DMA maximum endpoints')
+        else:
+            require(end <= number(sample, 'begin_ns') and end-begin < duration,
+                    'inconsistent later DMA maximum')
+        intervals.append((begin, end))
+    overlaps = sum(a < d and c < b for i, (a, b) in enumerate(intervals)
+                   for c, d in intervals[:i])
+    return dict(stride=64, phases=4, cycles=16*workers, overlapping_first_pairs=overlaps)
+
+
+def verify(raw, cpus, *, stack_contract=None, max_cpus=32):
     require(1 <= cpus <= 32, 'workload CPU count')
-    coverage = stack_coverage(raw, cpus, stack_contract)
+    coverage = stack_coverage(raw, cpus, stack_contract, max_cpus=max_cpus)
     workers = 2 * cpus
     expected = {(i,) for i in range(workers)}
     lifecycle = index(raw['WORKER'], ('index',))
@@ -94,6 +157,8 @@ def verify(raw, cpus, *, stack_contract=None):
     elapsed = index(raw['API_ELAPSED'], ('worker', 'kind'))
     require(set(lifecycle) == set(resources) == set(mapping) == expected,
             'worker lifecycle/resource coverage')
+    schedule = integrity_schedule(raw, workers)
+    dma = dma_schedule(raw, workers)
     require(set(participation) == {(w, cpu) for w in range(workers) for cpu in range(cpus)},
             'local payload CPU inventory')
     require(set(elapsed) == {(w, kind) for w in range(workers) for kind in range(3)},
@@ -134,7 +199,7 @@ def verify(raw, cpus, *, stack_contract=None):
             require(start <= begin < finish <= end and finish - begin == number(sample, 'maximum_ns'),
                     'API endpoint/duration identity')
             require(number(sample, 'count') == (16 if kind == 2 else 1024) and operation < 1024 and
-                    (kind != 2 or operation % 64 == 0), 'API operation count/index')
+                    (kind != 2 or dma is not None or operation % 64 == 0), 'API operation count/index')
             require(sample['authority'] == 'MONOTONIC_CLOCK' and
                     number(sample, 'includes_enabled_time') == 1, 'API elapsed authority')
             api_maxima.append(dict(worker=w, kind=kind, maximum_ns=finish-begin))
@@ -167,6 +232,8 @@ def verify(raw, cpus, *, stack_contract=None):
             'pmm_operations': workers*1024, 'dma_lifetimes': workers*16,
             'owned_view_lifetimes': 192+workers*16, 'payload_accesses_by_cpu': touches,
             'mapping_busy_returns': busy, 'api_elapsed_maxima': api_maxima,
+            **({'integrity_schedule': schedule} if schedule else {}),
+            **({'dma_schedule': dma} if dma else {}),
             **({'stack_coverage': coverage} if coverage else {}),
             'limits': ['Ticket contention and TLB audit require separate causal checks.',
                        'Candidate, command transport and host authority are checked by the campaign gate.']}

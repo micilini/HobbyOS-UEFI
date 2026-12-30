@@ -1,0 +1,14 @@
+[
+  {"command":"mem", "contains":["Memory Statistics", "Global free:", " pages | cached: "]},
+  {"command":"ps", "contains":["HobbyOS TASK SNAPSHOT"]},
+  {"command":"cpu topology", "contains":["CPU / Platform","Topology:", "[CPU_TOPOLOGY][CPU]"]},
+  {"command":"irq check", "contains":["[IRQ][CHECK] PASS"]},
+  {"command":"taskdiag check", "contains":["[TASKDIAG][CHECK] PASS"]},
+  {"command":"taskdiag rcu", "contains":["[RCU][STATE]","[RCU][CPU]"]},
+  {"command":"taskdiag rcu", "fault":"duplicate", "reject":"DUPLICATE"},
+  {"command":"mem", "fault":"crc", "reject":"CRC"},
+  {"command":"taskman", "reject":"POLICY"},
+  {"command":"mem", "contains":["Memory Statistics","Global free:"]},
+  {"command":"ps", "contains":["HobbyOS TASK SNAPSHOT"]},
+  {"command":"mem", "contains":["Memory Statistics","Global free:"]}
+]

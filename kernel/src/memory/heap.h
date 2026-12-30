@@ -26,6 +26,21 @@ typedef struct HeapHardeningStats
     uint64_t double_free;
 } HeapHardeningStats;
 
+#include "allocator_stats.h"
+
+typedef struct {
+    HeapStats logical;
+    uint64_t cached_bytes, global_payload_bytes, metadata_bytes;
+    uint32_t cached_blocks, registered_blocks;
+} HeapCensus;
+
+bool heap_cache_census(HeapCensus *out);
+void heap_cache_drain(void);
+#ifdef HOBBYOS_SELFTEST
+uint64_t heap_cache_local_operations(void);
+#endif
+void heap_cache_events(AllocatorEvents *events);
+
 void init_heap(void);
 
 void *kmalloc(size_t size);

@@ -1,11 +1,17 @@
 #include "kernel_init.h"
+#include "rcu_internal.h"
+#include "../smp/cpu_topology.h"
+#include "../acpi/numa_topology.h"
+#include "../smp/cpu_local.h"
 #include "../cpu/control_policy.h"
+#include "../cpu/cache_maintenance.h"
 #include "../cpu/cpu.h"
 #include "../memory/gdt.h"
 #include "idt.h"
 #include "../graphics/console.h"
 #include "../graphics/graphics.h"
 #include "../graphics/splash.h"
+#include "../graphics/boot_activity.h"
 #include "../memory/pmem.h"
 #include "../memory/paging.h"
 #include "../memory/owned_mapping.h"
@@ -26,6 +32,9 @@
 #include "clocksource.h"
 #include "task_metrics.h"
 #include "../drivers/keyboard.h"
+#include "../shell/serial_console.h"
+#include "../shell/measurement_plan.h"
+#include "../shell/serial_workload_control.h"
 #include "../drivers/timer.h"
 #include "../drivers/pci.h"
 #include "../drivers/watchdog/intel_tco.h"
@@ -94,7 +103,7 @@ bool kinit_progress_format_probe(void)
 }
 #endif
 
-static void kinit_progress(const char *stage)
+static uint64_t kinit_progress(const char *stage)
 {
     timer_clockevent_snapshot_t event = {0};
     (void)timer_clockevent_snapshot(&event);
@@ -109,6 +118,7 @@ static void kinit_progress(const char *stage)
         kpanic("Boot progress formatting failed");
     }
     serial_write_all(line);
+    return monotonic_ms;
 }
 
 static uint32_t g_device_initialization_complete;
@@ -179,6 +189,7 @@ void init_system_core(BootInfo *boot_info)
     kinit_debug("[CORE] Init Console...\n");
     console_init(boot_info);
     console_clear(CONSOLE_COLOR_BLACK);
+    boot_activity_begin();
     console_set_debug_enabled(1);
 
     void *test_heap = kmalloc(16);
@@ -210,12 +221,21 @@ void init_system_core(BootInfo *boot_info)
     kinit_debug("[CORE] Init SMP Topology...\n");
     if (!smp_topology_init())
         kpanic("SMP topology validation failed");
+    if (!cpu_local_prepare() || !cpu_local_bind(smp_bsp_cpu_slot()))
+        kpanic("BSP CPU-local binding failed");
+    if (!cpu_topology_prepare_boot())
+        kpanic("CPU topology storage preparation failed");
     smp_prepare_cpu_structures();
 
     uint32_t control_bsp_apic;
     if (!cpu_local_arch_id(&control_bsp_apic) ||
-        !cpu_policy_confirm_local(control_bsp_apic, paging_kernel_root_physical(), "BSP"))
+        !cpu_policy_confirm_local(control_bsp_apic, paging_kernel_root_physical(), "BSP") ||
+        !cpu_cache_prepare_local())
         kpanic("BSP control policy readback failed");
+    if (!cpu_topology_collect_local(smp_bsp_cpu_slot()))
+        kpanic("BSP topology collection context failed");
+    if (!numa_topology_prepare_boot())
+        kpanic("NUMA mandatory input consistency failed");
 
     if (!irq_bootstrap_init() || !irq_bootstrap_controllers_quiescent())
         kpanic("Interrupt controller quiescence failed");
@@ -227,6 +247,7 @@ void init_system_core(BootInfo *boot_info)
         kpanic("Monotonic HPET clock unavailable");
     if (!hpet_validation_selftest())
         kpanic("HPET validation selftest failed");
+    boot_activity_progress();
     if (!task_metrics_sampler_selftest() || !task_metrics_format_selftest() ||
         !task_metrics_long_selftest())
         kpanic("Task metrics selftest failed");
@@ -270,6 +291,7 @@ void init_system_core(BootInfo *boot_info)
 
     if (!scheduler_bootstrap_selftest())
         kpanic("Scheduler post-init guards failed");
+    boot_activity_progress();
 
     owned_mapping_close_bootstrap();
     if (!kernel_stack_close_bootstrap()) kpanic("Stack preparation is not sealed before AP startup");
@@ -278,8 +300,19 @@ void init_system_core(BootInfo *boot_info)
     if (irq_bootstrap_state() != IRQ_BOOTSTRAP_CPUS_PREPARED ||
         smp_online_cpu_count() != g_cpu_count || smp_failed_cpu_count())
         kpanic("AP interrupt preparation barrier failed");
+    if (!cpu_local_publish_runtime())
+        kpanic("CPU-local binding barrier failed");
+    if (!cpu_topology_publish_boot())
+        kpanic("CPU topology publication failed");
+    if (!numa_topology_publish_boot())
+        kpanic("NUMA boot publication consistency failed");
+    if (!scheduler_numa_publish_boot(numa_topology_view()))
+        kpanic("Scheduler NUMA boot publication failed");
+    if (!owned_mapping_seal_cache_history()) kpanic("Device cache history bootstrap barrier failed");
+    boot_activity_progress();
     clocksource_select();
     clocksource_report();
+    boot_activity_progress();
 
     kinit_debug("[CORE] Init Drivers & Scheduler...\n");
     if (!kernel_tlb_runtime_init())
@@ -294,6 +327,15 @@ void init_system_core(BootInfo *boot_info)
 
     thread_create_named_with_class_flags(input_thread_entry, NULL, TASK_CLASS_INTERACTIVE, "input-thread", TASK_FLAG_SYSTEM | TASK_FLAG_KILL_PROTECTED);
 
+#ifdef HOBBYOS_SERIAL_CONSOLE
+    serial_console_boot_init();
+#endif
+#ifdef HOBBYOS_MEASUREMENT_PLAN
+    measurement_plan_init();
+#endif
+#ifdef HOBBYOS_SERIAL_WORKLOAD_CONTROL
+    serial_workload_control_init();
+#endif
     extern void shell_thread_entry(void *arg);
     thread_create_named_with_class_flags(shell_thread_entry, NULL, TASK_CLASS_INTERACTIVE, "shell-thread", TASK_FLAG_SYSTEM | TASK_FLAG_KILL_PROTECTED);
 
@@ -305,10 +347,12 @@ void init_system_core(BootInfo *boot_info)
         kpanic("Architecture runtime task creation failed");
 #endif
 
+    if (!rcu_boot()) kpanic("RCU boot admission failed");
     if (!scheduler_validate_task_identity())
         kpanic("Task identity validation failed");
 
     serial_write_all("[BOOTTRACE][BSP] 1 before-scheduler-start\n");
+    boot_activity_progress();
     if (scheduler_start() != SCHED_BOOT_OK)
         kpanic("Scheduler start readiness validation failed");
     serial_write_all("[BOOTTRACE][BSP] 2 after-scheduler-start\n");
@@ -321,6 +365,7 @@ void init_system_core(BootInfo *boot_info)
     }
 #endif
 
+    boot_activity_progress();
     serial_write_all("[BOOTTRACE][BSP] 3 before-irq-enable\n");
     if (!irq_bootstrap_verify_bsp_lapic(250000u))
         kpanic("BSP LAPIC enter-return probe failed");
@@ -336,7 +381,7 @@ void init_system_core(BootInfo *boot_info)
         kpanic("BSP scheduler bootstrap handoff failed");
     if (!irq_bootstrap_release_cpus())
         kpanic("AP interrupt release failed");
-    kinit_progress("CPU_RELEASE");
+    boot_activity_release(kinit_progress("CPU_RELEASE"));
     irq_enable();
     serial_write_all("[BOOTTRACE][BSP] 4 after-irq-enable\n");
     if (!irq_bootstrap_wait_all_runtime_ready(10000000u))
@@ -353,7 +398,9 @@ void init_system_core(BootInfo *boot_info)
      * owns device acquisition, while this IF-enabled boot wait owns no lock. */
     uint64_t device_deadline = clock_monotonic_ns() + UINT64_C(120000000000);
     while (!__atomic_load_n(&g_device_initialization_complete, __ATOMIC_ACQUIRE)) {
-        if (clock_monotonic_ns() >= device_deadline) kpanic("Device initialization worker deadline");
+        uint64_t now = clock_monotonic_ns();
+        if (now >= device_deadline) kpanic("Device initialization worker deadline");
+        boot_activity_at(now / UINT64_C(1000000));
         __asm__ volatile("hlt" ::: "memory");
     }
     kinit_progress("PCI_SCAN_COMPLETE");

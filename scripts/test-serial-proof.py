@@ -45,11 +45,15 @@ def run(output):
                 result=subprocess.run(command,cwd=ROOT,text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,
                     env={**os.environ,'ASAN_OPTIONS':'detect_leaks=1:abort_on_error=1','UBSAN_OPTIONS':'halt_on_error=1'})
                 (output/(name+'-'+mode+'-'+phase+'.log')).write_text(result.stdout)
+                (output/(name+'-'+mode+'-'+phase+'.json')).write_text(json.dumps(dict(
+                    argv=command,exit=result.returncode,
+                    output_sha256=hashlib.sha256(result.stdout.encode()).hexdigest()))+'\n')
                 if result.returncode:raise RuntimeError(f'{name} {mode} {phase}: {result.stdout}')
             rows.append(dict(subject=name,mode=mode,commands=commands,sha256=hashlib.sha256(binary.read_bytes()).hexdigest()))
     receipt=dict(status='PASS',actual_executions=len(rows),executions=rows,
         source_sha256={str(p.relative_to(ROOT)):hashlib.sha256(p.read_bytes()).hexdigest() for p in
-            [ROOT/'kernel/src/drivers/serial.c',ROOT/'kernel/src/shell/commands/cmd_irqlatency.c',ROOT/'kernel/src/memory/tlb_fixture.c']},
+            [ROOT/'kernel/src/drivers/serial.c',ROOT/'kernel/src/shell/commands/cmd_irqlatency.c',ROOT/'kernel/src/memory/tlb_fixture.c',
+             ROOT/'kernel/src/memory/stack_test.c',ROOT/'scripts/serial-proof-record-host.c']},
         authority='Hosted substituted UART/IRQ effects; no hardware timing or invalidation claim')
     (output/'receipt.json').write_text(json.dumps(receipt,indent=2)+'\n')
     return receipt

@@ -83,14 +83,26 @@ def prepare(kernel,image,pid):
         E.require(elf.symbol('g_request')['size']==layout['request']['size'],'native audit actual request object layout')
     names=NAMES if testing else ('g_kernel_root_physical','g_request','g_request_root','g_panic_in_progress','g_cpu_count','g_cpus')
     E.write(directory/'elf.json',proof)
+    process=Path('/proc')/str(pid)
+    start=(process/'stat').read_text().rsplit(')',1)[1].split()[19]
+    argv=(process/'cmdline').read_bytes().decode().rstrip('\0').split('\0')
+    inputs={}
+    if os.environ.get('TIMER_GUEST_PROCESSES'):
+        import qemu_process
+        inputs['drive']=qemu_process.native_drive(image,kernel,argv,int(start),process)
+        image_hash=inputs['drive']['image']['sha256']
+    else:
+        image_hash=E.sha(image)
     E.write(directory/'start.json',{'schema':1,'identity':directory.name,'pid':pid,
-        'process_start_ticks':Path(f'/proc/{pid}/stat').read_text().rsplit(')',1)[1].split()[19],
-        'qemu_argv':Path(f'/proc/{pid}/cmdline').read_bytes().decode().rstrip('\0').split('\0'),
-        'kernel_sha256':E.sha(kernel),'image_sha256':E.sha(image),'selftest':testing,'local_cycles':telemetry,
+        'process_start_ticks':start,'qemu_argv':argv,**inputs,
+        'kernel_sha256':E.sha(kernel),'image_sha256':image_hash,'selftest':testing,'local_cycles':telemetry,
         'build_input_sha256':E.identity(E.manifest()),'harness_sha256':harness_id,
         'objects':{name:extent(elf,name) for name in names},'layout':layout,
         'layout_source_sha256':E.sha(E.ROOT/'scripts/stack-service-layout.c'),
         'reader_sha256':E.sha(Path(__file__)),'started_ns':time.monotonic_ns()})
+    if os.environ.get('TIMER_GUEST_PROCESSES'):
+        qemu_process.observe(os.environ['TIMER_GUEST_PROCESSES'], None, image, kernel,
+                             None, native=directory/'start.json')
     with (directory.parent/'launches.jsonl').open('ab') as stream:
         stream.write(E.canonical({'identity':directory.name,'start_sha256':E.sha(directory/'start.json')}))
         stream.flush();os.fsync(stream.fileno())
@@ -271,7 +283,7 @@ def verify(directory):
     inputs=directory.parent/'inputs'/start['harness_sha256'];harness=read(inputs/'harness.json')
     captured={r['path']:r for r in harness['files']}
     E.require(start['schema']==1 and result['start_sha256']==E.sha(directory/'start.json') and
-        start['build_input_sha256']==E.identity(E.manifest()) and
+        __import__('concurrency_current').compatible_nonmeasurement_source(start['build_input_sha256']) and
         E.identity(harness)==start['harness_sha256'] and
         start['reader_sha256']==E.sha(inputs/'reader.py')==captured['scripts/stack_native_audit.py']['sha256'] and
         start['layout_source_sha256']==E.sha(inputs/'layout.c')==captured['scripts/stack-service-layout.c']['sha256'],

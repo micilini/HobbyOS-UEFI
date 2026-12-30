@@ -29,6 +29,7 @@ typedef struct {
     uint32_t version, multiplier, retries;
     int8_t shift;
     uint8_t flags;
+    bool stopped;
 } pvclock_sample_t;
 
 typedef struct {
@@ -47,6 +48,14 @@ typedef enum {
     PVCLOCK_OVERFLOW
 } pvclock_status_t;
 
+typedef enum {
+    PVCLOCK_REFERENCE_ACCEPTED = 1,
+    PVCLOCK_REFERENCE_UNCERTAIN,
+    PVCLOCK_REFERENCE_MISMATCH,
+    PVCLOCK_REFERENCE_INVALID,
+    PVCLOCK_REFERENCE_RESUMED
+} pvclock_reference_status_t;
+
 _Static_assert(sizeof(pvclock_page_t) == 32, "KVM system-time ABI size");
 _Static_assert(offsetof(pvclock_page_t, tsc_anchor) == 8, "KVM TSC offset");
 _Static_assert(offsetof(pvclock_page_t, ns_anchor) == 16, "KVM time offset");
@@ -58,7 +67,7 @@ bool pvclock_features(uint32_t maximum, uint32_t ebx, uint32_t ecx,
                       uint32_t edx, uint32_t features);
 pvclock_status_t pvclock_interpolate(const pvclock_page_t *page,
                                      uint64_t tsc, uint64_t *ns);
-pvclock_status_t pvclock_snapshot(const volatile pvclock_page_t *page,
+pvclock_status_t pvclock_snapshot(volatile pvclock_page_t *page,
                                   pvclock_sample_t *out);
 bool pvclock_reference_bounds(const pvclock_reference_t *point,
                                int64_t *lower, int64_t *upper);
@@ -66,6 +75,10 @@ bool pvclock_reference_rate(const pvclock_reference_t *first,
                              const pvclock_reference_t *last);
 bool pvclock_reference_drift(const pvclock_reference_t *first,
                               const pvclock_reference_t *last);
+pvclock_reference_status_t pvclock_reference_classify(
+    const pvclock_reference_t *previous, const pvclock_reference_t *current);
+bool pvclock_reference_resume(const pvclock_reference_t *previous,
+                              const pvclock_reference_t *current);
 bool pvclock_reference_offset_at(const pvclock_reference_t *point,
                                   uint64_t reference_ns, int64_t *lower, int64_t *upper);
 bool pvclock_apply_offset(uint64_t raw, int64_t offset, uint64_t *out);

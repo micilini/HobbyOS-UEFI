@@ -54,7 +54,7 @@ def source_contract():
         'detail_policy=%s' in source and 'mandatory-maxima-only-v1' in source,
         'optional detail contrast must remain explicit and diagnostic')
     heap=(E.ROOT/'kernel/src/memory/heap.c').read_text()
-    E.require('heap_stage_report(cpu)' in source and 'continuous-mask-heap-stages-v1' in source and
+    E.require('heap_stage_report(cpu)' in source and 'continuous-mask-heap-stages-v2' in source and
         'HEAP_BEGIN(IRQ_HEAP_FREE, 0)' in heap and 'HEAP_END();' in heap and
         'irq_latency_heap_record(&g_irq_heap_max' in boundary,'heap diagnostic collector/source binding')
     E.require('heap_operation_report(cpu)' in source and 'heap-metadata-callsite-v1' in source and

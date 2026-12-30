@@ -6,8 +6,8 @@ static unsigned checks;
 static uint64_t root_generation=19;
 static bool attached=true;
 #define C(x) do{++checks;assert(x);}while(0)
-irq_flags_t spin_lock_irqsave(spinlock_t *lock){C(!lock->locked);lock->locked=1;return 512;}
-void spin_unlock_irqrestore(spinlock_t *lock,irq_flags_t flags){C(lock->locked&&flags==512);lock->locked=0;}
+irq_flags_t spin_lock_irqsave(spinlock_t *lock){C(!lock->word);lock->word=SPINLOCK_HELD;return 512;}
+void spin_unlock_irqrestore(spinlock_t *lock,irq_flags_t flags){C(lock->word&&flags==512);lock->word=0;}
 bool usb_hotplug_root_current(uint8_t port,uint64_t generation)
 {return attached&&port==16&&generation==root_generation;}
 int main(void)

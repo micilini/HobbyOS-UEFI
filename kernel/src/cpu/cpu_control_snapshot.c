@@ -1,6 +1,7 @@
 #include "cpu_control_snapshot.h"
 #include "cpu.h"
 #include "../core/idt.h"
+#include "../smp/cpu_local.h"
 
 #ifndef HOBBYOS_CPU_CONTROL_HOST_TEST
 void cpu_control_read_local(cpu_control_sample_t *out)
@@ -11,6 +12,21 @@ void cpu_control_read_local(cpu_control_sample_t *out)
     out->identity_valid = cpu_local_arch_id(&out->apic_id) &&
         smp_cpu_slot_from_apic_id(out->apic_id, &out->slot);
     out->is_bsp = out->identity_valid && out->slot == smp_bsp_cpu_slot();
+#ifdef HOBBYOS_SELFTEST
+    cpu_slot_t local_slot;
+    out->local_valid = cpu_local_validate_current(&local_slot, &out->gs_base);
+    if (out->local_valid) {
+        cpu_local_t *local = cpu_local_self_raw();
+        out->local_self = (uintptr_t)local;
+        out->local_slot = cpu_local_slot_raw();
+        out->local_apic = cpu_local_apic_raw();
+        out->local_count = local->preempt_count;
+        out->local_active = local->preempt_active;
+        out->local_first_switch = local->first_switch_sequence;
+        out->local_valid = local_slot == out->slot && out->local_slot == out->slot &&
+            out->local_apic == out->apic_id && local->self == local;
+    }
+#endif
     __asm__ volatile("mov %%cr0, %0" : "=r"(out->paging.cr0));
     __asm__ volatile("mov %%cr3, %0" : "=r"(out->paging.cr3));
     __asm__ volatile("mov %%cr4, %0" : "=r"(out->paging.cr4));
@@ -105,22 +121,22 @@ const cpu_control_capture_t *cpu_control_snapshot(void)
         const SmpCpuInfo *cpu = smp_cpu_by_slot_const(slot);
         if (!cpu || __atomic_load_n(&cpu->state, __ATOMIC_ACQUIRE) != CPU_STATE_ONLINE)
             continue;
-        g_capture.target_mask |= 1u << slot;
+        smp_add(&g_capture.targets,slot);
         g_capture.apic_ids[slot] = cpu->apic_id;
         if (!g_capture.x2apic && cpu->apic_id > 255)
         { g_capture.reason = "xapic_destination_unrepresentable"; return &g_capture; }
     }
-    if (!g_capture.target_mask)
+    if (smp_empty(&g_capture.targets))
     { g_capture.reason = "empty_online_set"; return &g_capture; }
     for (uint32_t slot = 0; slot < HOBBYOS_MAX_CPUS; slot++)
         __atomic_store_n(&g_slot_publication[slot],
-            (g_capture.target_mask & (1u << slot)) ? (generation << 2) | 1 : 0,
+            smp_has(&g_capture.targets,slot) ? (generation << 2) | 1 : 0,
             __ATOMIC_RELAXED);
     __atomic_store_n(&g_active_generation, generation, __ATOMIC_RELEASE);
     uint64_t started = clock_monotonic_ns();
     for (uint32_t slot = 0; slot < g_cpu_count; slot++)
     {
-        if (!(g_capture.target_mask & (1u << slot))) continue;
+        if (!smp_has(&g_capture.targets,slot)) continue;
         irq_flags_t flags = irq_save();
         uint32_t current;
         if (cpu_local_arch_id(&current))
@@ -128,23 +144,23 @@ const cpu_control_capture_t *cpu_control_snapshot(void)
             if (current == g_capture.apic_ids[slot]) cpu_control_snapshot_irq();
             else if (lapic_send_ipi(g_capture.apic_ids[slot],
                          INT_VECTOR_RUNTIME_RENDEZVOUS_WAKE) != LAPIC_DELIVERY_SUBMITTED)
-                g_capture.error_mask |= 1u << slot;
+                smp_add(&g_capture.errors,slot);
         }
         /* Protect only one xAPIC ICR pair; acknowledgement waits run with IF=1. */
         irq_restore(flags);
     }
     do {
-        g_capture.complete_mask = 0;
+        g_capture.completions=(smp_mask_t){0};
         for (uint32_t slot = 0; slot < HOBBYOS_MAX_CPUS; slot++)
-            if ((g_capture.target_mask & (1u << slot)) &&
+            if (smp_has(&g_capture.targets,slot) &&
                 __atomic_load_n(&g_slot_publication[slot], __ATOMIC_ACQUIRE) ==
                     ((generation << 2) | 3))
-                g_capture.complete_mask |= 1u << slot;
-        if (g_capture.complete_mask == g_capture.target_mask) break;
+                smp_add(&g_capture.completions,slot);
+        if (smp_equal(&g_capture.completions,&g_capture.targets)) break;
         __asm__ volatile("pause" ::: "memory");
     } while (clock_monotonic_ns() - started < CPU_CONTROL_TIMEOUT_NS);
     __atomic_store_n(&g_active_generation, 0, __ATOMIC_RELEASE);
-    if (g_capture.complete_mask != g_capture.target_mask)
+    if (!smp_equal(&g_capture.completions,&g_capture.targets))
     {
         g_quarantined = true;
         g_capture.reason = "missing_cpu_response";
@@ -152,14 +168,14 @@ const cpu_control_capture_t *cpu_control_snapshot(void)
     }
     for (uint32_t slot = 0; slot < HOBBYOS_MAX_CPUS; slot++)
     {
-        if (!(g_capture.target_mask & (1u << slot))) continue;
+        if (!smp_has(&g_capture.targets,slot)) continue;
         const cpu_control_sample_t *cpu = &g_capture.cpus[slot];
         if (!cpu->identity_valid || cpu->slot != slot ||
             cpu->apic_id != g_capture.apic_ids[slot] || !cpu->paging.efer_valid ||
             (cpu->paging.pat_supported && !cpu->paging.pat_valid))
-            g_capture.error_mask |= 1u << slot;
+            smp_add(&g_capture.errors,slot);
     }
-    g_capture.complete = !g_capture.error_mask;
+    g_capture.complete = smp_empty(&g_capture.errors);
     g_capture.reason = g_capture.complete ? "collected" : "invalid_cpu_sample";
     return &g_capture;
 }

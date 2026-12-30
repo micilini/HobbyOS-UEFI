@@ -19,7 +19,7 @@ typedef struct {
     uint8_t slot;
 } callback_copy_t;
 
-static spinlock_t g_lock;
+static spinlock_t g_lock = SPINLOCK_INITIALIZER(LOCK_CLASS_TASK_LIFECYCLE);
 static listener_slot_t g_slots[TASK_LIFECYCLE_LISTENER_MAX];
 static uint64_t g_recent[TASK_LIFECYCLE_RECENT_MAX], g_next_generation;
 static uint32_t g_recent_next;
@@ -33,7 +33,7 @@ static bool reason_valid(task_exit_reason_t r)
 
 void task_lifecycle_init(void)
 {
-    spinlock_init(&g_lock); memset(g_slots,0,sizeof(g_slots));
+    spinlock_init_named(&g_lock, LOCK_CLASS_TASK_LIFECYCLE); memset(g_slots,0,sizeof(g_slots));
     memset(g_recent,0,sizeof(g_recent)); memset(&g_stats,0,sizeof(g_stats));
     g_recent_next=0; g_next_generation=1;
 }

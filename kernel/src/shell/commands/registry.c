@@ -22,12 +22,16 @@
 #include "cmd_schedtest.h"
 #include "cmd_synctest.h"
 #include "cmd_accounttest.h"
+#include "cmd_concurrency.h"
 #include "cmd_killtest.h"
 #include "cmd_reaptest.h"
 #include "cmd_inputtest.h"
 #include "cmd_modaltest.h"
 #include "cmd_taskmantest.h"
 #include "cmd_locktest.h"
+#include "cmd_cpulocal.h"
+#include "cmd_lockdiag.h"
+#include "cmd_clockdiag.h"
 #include "cmd_alloctest.h"
 #include "cmd_profiletest.h"
 #include "cmd_memory_observation.h"
@@ -188,6 +192,11 @@ static const ShellCommand g_commands[] = {
      .desc = "try screen kernel panic",
      .usage = "panic [message]",
      .handler = cmd_panic},
+    {.name = "concurrency",
+     .aliases = NULL,
+     .desc = "run bounded concurrency workloads",
+     .usage = "concurrency wake-churn|cpu-batch|mixed-priority",
+     .handler = cmd_concurrency},
 #endif
     {.name = "shutdown",
      .aliases = g_shutdown_aliases,
@@ -313,6 +322,14 @@ static const ShellCommand g_commands[] = {
      .usage = "rammap [high]", .handler = cmd_rammap},
     {.name = "cpustate", .desc = "Observe controls on every online CPU",
      .usage = "cpustate", .handler = cmd_cpustate},
+#if defined(HOBBYOS_LOCK_VALIDATOR) && HOBBYOS_LOCK_VALIDATOR
+    {.name = "lockdiag", .desc = "Inspect debug lock dependencies and statistics",
+     .usage = "lockdiag check|stats|timing-on|timing-off|cycle|recursive|instance-order|live-reinit|double-unlock|irq-use|irq-enable", .handler = cmd_lockdiag},
+#endif
+    {.name = "clockdiag", .desc = "Inspect native clock qualification and failure",
+     .usage = "clockdiag check|counter-regression|configuration|recursive", .handler = cmd_clockdiag},
+    {.name = "cpulocal", .desc = "Verify CPU-local identity and preemption control",
+     .usage = "cpulocal check|preemption|restore|scheduler-busy|locks|migration|contention|underflow|overflow|late-gdt|bad-gs", .handler = cmd_cpulocal},
     {.name = "memmap", .desc = "Observe the UEFI memory map and local MTRRs",
      .usage = "memmap", .handler = cmd_memmap},
     {.name = "schedtest",

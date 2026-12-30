@@ -20,6 +20,8 @@ def enabled():
 
 
 def contract(root=E.ROOT):
+    import concurrency_current as functional
+    if functional.enabled(): return functional.contract(root)
     import stack_current as C
     import tlb_current as T
     value = json.loads((root/'scripts/irq-latency-scope.json').read_text())
@@ -41,6 +43,8 @@ def contract(root=E.ROOT):
 
 
 def scope(family):
+    import concurrency_current as functional
+    if functional.enabled(): return functional.scope(family)
     value = contract()
     if E.ROOT.name == 'source' and (E.ROOT.parent/'source-manifest.json').is_file():
         import device_current
@@ -58,6 +62,8 @@ def scope(family):
 
 
 def audit_sites(root=E.ROOT):
+    import concurrency_current as functional
+    if functional.enabled(): return functional.audit_sites(root)
     import tlb_current as T
     actual = T.instruction_sites(root)
     E.require(actual == contract(root)['instruction_sites'], 'unauthorized architectural instruction site: observer')
@@ -65,6 +71,8 @@ def audit_sites(root=E.ROOT):
 
 
 def source_guard(root=E.ROOT):
+    import concurrency_current as functional
+    if functional.enabled(): return functional.source_guard(root)
     import device_current
     return device_current.source_guard(root, inventory='irq-latency-conversion-sites.json', base=BASE)
 

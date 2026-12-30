@@ -3,6 +3,8 @@
 
 #include <stdint.h>
 #include "list.h"
+#include "task_affinity.h"
+#include "spinlock.h"
 #include "../memory/stack_domain.h"
 
 typedef uint64_t task_id_t;
@@ -64,6 +66,22 @@ typedef enum
     TASK_WAKE_SPURIOUS, TASK_WAKE_ERROR
 } task_wake_reason_t;
 
+typedef enum {
+    TASK_WAKE_INTENT_NONE, TASK_WAKE_INTENT_DEPARTURE, TASK_WAKE_INTENT_COMPLETION,
+    TASK_WAKE_INTENT_REMOTE
+} task_wake_intent_stage_t;
+
+/* T protects this value. A departure or remote winner already owns one
+ * registry reference. Only its exact cell generation may retire that pin. */
+typedef struct {
+    task_handle_t owner;
+    uint64_t wait_generation, sequence, source_generation;
+    uint64_t cell_generation;
+    uint32_t source_slot, destination_slot, cell, producer_slot;
+    task_wake_reason_t reason;
+    task_wake_intent_stage_t stage;
+} task_wake_intent_t;
+
 typedef enum
 {
     TASK_WAIT_RESULT_OK = 0, TASK_WAIT_RESULT_TIMEOUT, TASK_WAIT_RESULT_CANCELLED,
@@ -119,6 +137,7 @@ typedef struct
     uintptr_t wait_object_key;
     uint64_t wake_count;
     uint64_t duplicate_wake_count;
+    task_wake_intent_t wake_intent;
 
     volatile uint32_t kill_pending;
     task_cleanup_fn cleanup_fn;
@@ -141,8 +160,37 @@ typedef struct
 
     struct list_head list;
     struct list_head registry_list;
+    /* Synchronous registry users; independent of wait-timer references. */
+    uint32_t registry_references;
+    /* IRQ-excluded leaf. Serializes pin conversion, closure and name copies. */
+    uint8_t registry_busy;
+    uint64_t registry_ref_acquires, registry_ref_releases;
 #ifdef HOBBYOS_SELFTEST
     uint32_t test_cpu_plus_one;
+    uint32_t test_drain_slot;
+    uint32_t test_timeout_queue;
+    uint64_t test_timeout_publications;
+    uint64_t test_drain_generation, test_drain_ready, test_drain_received, test_drain_decision;
+#endif
+    /* State exclusion is independent of registry lifetime and CPU accounting. */
+    spinlock_t state_lock;
+    uint64_t state_lock_lifecycle, state_lock_lease;
+    uint32_t state_lock_owner;
+    uint8_t state_lock_ready;
+    /* Execution-domain ownership is independent of on-CPU and list membership.
+     * A zero generation is private/unbound, never an implicit slot-zero owner. */
+    uint32_t runqueue_slot, reservation_slot;
+    uint64_t runqueue_generation, reservation_sequence, reservation_generation;
+    uint64_t state_revision;
+    uint8_t state_lock_read_only;
+    task_affinity_t affinity;
+    /* Private-stack provenance, immutable after publication and bound to this
+     * lifetime. Zero lifecycle means no qualified hint, never node zero. */
+    uint32_t memory_node;
+    uint64_t memory_node_lifecycle;
+#ifdef HOBBYOS_SELFTEST
+    uint8_t test_numa_disable;
+    uint32_t test_numa_initial_slot;
 #endif
 } task_t;
 

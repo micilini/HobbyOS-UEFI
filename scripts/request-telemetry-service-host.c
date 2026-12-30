@@ -61,6 +61,27 @@ irq_flags_t irq_save(void) {uint64_t old=flags;flags&=~UINT64_C(512);return old;
 void irq_restore(irq_flags_t old) {flags=old;if(migrate && (old&512))actor=(actor+1)%g_cpu_count;}
 bool irq_is_enabled(void) {return (flags&512)!=0;}
 bool smp_current_cpu_slot(cpu_slot_t *out) {*out=actor;return true;}
+/* Current accessor boundary; historical lookup fixtures remain explicit. */
+bool cpu_local_current_slot(cpu_slot_t *out) { return smp_current_cpu_slot(out); }
+
+/* This clock/request fixture never asks for cache-range maintenance or a
+ * device-window sample. Keep those linked branches fail-closed; their actual
+ * C and privileged delivery have separate mapping/cache fixtures. */
+bool cpu_cache_execute_local(uint64_t first, uint64_t bytes,
+                             uint32_t slot, uint32_t apic)
+{
+    (void)first; (void)bytes; (void)slot; (void)apic;
+    assert(!"request fixture unexpected cache-range operation");
+    return false;
+}
+
+bool mapping_reuse_load(const tlb_interval_t *interval, cpu_request_sample_t *sample)
+{
+    (void)interval; (void)sample;
+    assert(!"request fixture unexpected device-window sample");
+    return false;
+}
+
 bool smp_cpu_slot_from_apic_id(uint32_t apic,cpu_slot_t *out) {*out=apic-16;return *out<g_cpu_count;}
 uint32_t lapic_get_id(void) {return 16+actor;}
 uint32_t smp_online_cpu_count(void) {return g_cpu_count;}

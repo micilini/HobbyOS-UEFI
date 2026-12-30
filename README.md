@@ -1,9 +1,17 @@
-# HobbyOS — x86_64 Monolithic Kernel
+# HobbyOS 0.4 — x86-64 Monolithic Kernel
 
-> 🚧 **STATUS: ACTIVE DEVELOPMENT** 🚧
+> 🚧 **Active development**
 
-A hobby operating system built from scratch in C and x86_64 Assembly, booting via custom UEFI bootloader.
-Features a preemptive SMP scheduler with priority classes, xHCI USB 3.0 keyboard support, and a fully interactive shell — all running in Ring 0.
+HobbyOS is an original operating system written from scratch in C and x86-64
+assembly. A custom UEFI bootloader starts a preemptive SMP kernel with an
+interactive command line. The kernel, drivers and shell currently share
+Ring 0 and one address space.
+
+The [SMP and NUMA validation](docs/concurrency/c16-executor-closure.md)
+is complete. On an Intel Core i9-12900K, HobbyOS brought up 24 logical CPUs
+across 16 cores. The firmware exposed no SRAT or SLIT, so the kernel used
+one compatibility node. QEMU covered configurations with up to four NUMA
+nodes. Physical multi-node performance remains unmeasured.
 
 If you are looking for the old/stable version (Bootloader/UEFI only), please visit the **[UEFI-Version Branch](https://github.com/micilini/HobbyOS-UEFI/tree/UEFI-Version)**.
 
@@ -50,11 +58,10 @@ If you are looking for the old/stable version (Bootloader/UEFI only), please vis
 * **I/O APIC** — Multi-controller routing by GSI range with firmware entries
   masked before known routes are installed; the HPET Timer0 route stays absent
   or masked.
-* **Clocksource/clockevent split** — Qualified KVM pvclock supplies monotonic
-  time when supported; HPET remains the boot/reference and fallback provider,
-  including on the tested physical machine. HPET Timer0 stays quiescent.
-  Per-CPU LAPIC timers stay at 1000 us, and only the BSP LAPIC drives global
-  software timers and released deferred services.
+* **Clock sources and timers** — The tested i9 used a [qualified native TSC](docs/concurrency/native-tsc-timekeeping.md).
+  Supported guests can use KVM pvclock. HPET provides a reference and fallback.
+  Each ready CPU services its [own software timers](docs/concurrency/per-cpu-timers.md)
+  on a 1 ms LAPIC tick. The bootstrap CPU maintains global time and deferred services.
 
 #### Memory Management
 * **PMM** — Physical Memory Manager with separate allocation/reservation
@@ -76,25 +83,39 @@ If you are looking for the old/stable version (Bootloader/UEFI only), please vis
   with a 32MB initial pool, PMM-backed expansion, checked size arithmetic and
   locked provenance validation for frees. Expansion prepares private storage
   before a locked first-fit recheck and publication.
+* **[Per-CPU allocators](docs/concurrency/per-cpu-allocators.md)** — Local frame and
+  object caches track ownership and return memory under pressure.
+  [NUMA allocation](docs/concurrency/numa-allocation.md) prefers eligible local
+  pages and uses firmware distances for fallback. Contiguous and constrained
+  requests retain their global allocation rules.
 
 #### SMP (Symmetric Multiprocessing)
+* **[CPU and RAM capacity](docs/concurrency/cpu-memory-capacity.md)** — The default
+  kernel admits one to 2048 logical CPUs using firmware discovery. The PMM
+  tracks EFI RAM separately from the address span and holes. The initial
+  4 GiB mapping window also works with smaller memory configurations.
 * **AP Bootstrap** — Real-mode trampoline (`trampoline.S`) boots Application
   Processors via INIT-SIPI-SIPI; the final handoff clears DF and provides a
   SysV-aligned stack before entering C.
 * **Topology Discovery** — MADT-based CPU enumeration, per-CPU structures, BSP APIC ID detection (works when BSP ≠ APIC ID 0).
-* **Per-CPU State** — Each CPU has its own GDT, TSS, IDT, stack, idle task, and `need_resched` flag indexed by APIC ID.
+* **Per-CPU State** — Each CPU has its own GDT, TSS, IDT, stack, idle task, and `need_resched` flag indexed by dense logical slot. The APIC ID identifies the physical destination.
 
 #### Scheduler & Multitasking
+* **[Topology-aware scheduling](docs/concurrency/numa-scheduler.md)** — Placement
+  respects affinity, CPU readiness and cache topology. Private-stack memory
+  proximity breaks ties between otherwise equivalent CPUs.
+* **[Per-CPU run queues](docs/concurrency/per-cpu-runqueue.md)** — Each CPU owns
+  its queue. [Remote wakeups](docs/concurrency/remote-wake.md), reschedule
+  interrupts and [load balancing](docs/concurrency/load-balancing.md)
+  coordinate work across CPUs.
 * **Preemptive Scheduler** — Timer IRQ-driven preemption with quantum accounting (no voluntary yield required).
-* **Priority Classes** — Two-queue design: `INTERACTIVE` (5ms quantum, always scheduled first) and `NORMAL` (20ms quantum). Interactive tasks preempt normal tasks immediately.
+* **Priority Classes** — Two-queue design: `INTERACTIVE` (5ms quantum, always scheduled first) and `NORMAL` (20ms quantum). Interactive tasks take priority at safe scheduling points.
 * **Context Switching** — Full register save/restore in assembly (`switch.S`), per-task kernel stacks, cooperative (`schedule_voluntary`) and preemptive paths.
 * **Thread Lifecycle** — `thread_create`, `thread_create_with_class`, `thread_block`, `thread_wake`, `thread_exit` (ZOMBIE state), and `thread_wrapper` in assembly for clean return.
-* **Synchronization Primitives** — FIFO ticket spinlocks (with
-  `irqsave`/`irqrestore`, non-queuing `trylock`, and zero-filled static
-  initialization), Semaphores (counting, with wait queues), Wait Queues
-  (intrusive linked list).
+* **Synchronization** — [Queued spinlocks](docs/concurrency/queued-spinlock.md),
+  semaphores and intrusive wait queues protect shared state. The task registry
+  uses [non-preemptible RCU](docs/concurrency/rcu.md) for read-side access.
 * **DPC (Deferred Procedure Call)** — Lock-free MPSC queue with dedicated interactive worker thread for bottom-half processing (used by xHCI).
-* **Software Timers** — Sorted deadline list, callback-based, driven from timer IRQ. Supports `timer_sleep()` for blocking delays.
 * **TASKMAN V1** — Paginated `ps`, cooperative `kill`, modal
   `taskman`, development-only `taskdiag`, hardened task identity/lifecycle/reaper,
   windowed CPU accounting, and generation-bound snapshots.
@@ -120,7 +141,7 @@ If you are looking for the old/stable version (Bootloader/UEFI only), please vis
     * Endpoint halt recovery and transfer ring reset.
     * Polling-based event processing via DPC (timer IRQ → `xhci_poll_events` → DPC worker).
 * **USB Hub Support** — Hub enumeration, port power-on, port reset, device configuration behind hubs (route string, TT for USB2 behind USB3 hubs), hub tree display.
-* **USB Hotplug** — State machine for root port connect/disconnect detection with debounce, port reset, and device configuration. *(Hub-level hotplug is a known limitation — see To-Do.)*
+* **USB Hotplug** — State machine for root port connect/disconnect detection with debounce, port reset, and device configuration. *(Hub-level hotplug remains limited.)*
 * **Unified Input Thread** — Single interactive-priority thread processes both PS/2 IRQs and USB HID reports into a shared key queue consumed by the shell.
 
 #### Shell
@@ -145,6 +166,7 @@ If you are looking for the old/stable version (Bootloader/UEFI only), please vis
 
 #### Serial
 * Dynamic serial port discovery from BootInfo (bootloader-detected ports).
+* Production is transmit-only. [Laboratory command reception](docs/serial-console.md) requires an explicit build profile.
 * Multi-port broadcast output (`serial_write_all`).
 * All kernel debug output (`console_write_debug` and friends) is routed exclusively to serial — zero framebuffer pollution.
 
@@ -171,19 +193,28 @@ The foundation architecture and validation boundaries are documented in
 [the architecture notes](docs/foundation/architecture.md) and
 [the validation policy](docs/foundation/validation-policy.md).
 
-On 2026-10-10, William accepted closure of the current memory-hardening and
-latency work with known timing limitations and outstanding validation.
-The physical diagnostic completed its functional workload and proof export,
-but its timing verdict remains FAIL. This decision does not establish a
-50-us guarantee or completion of every planned test. See the
-[closure record](docs/memory/maintenance-closure.md) for evidence and scope.
+### Local validation and Core i9-12900K results
 
-On 2026-10-11, the cleaned production image completed an owner-operated
-physical smoke on the i9-12900K: two boots reached readiness with all 24
-logical CPUs, the 13-command shell was confirmed, memory checks passed,
-and two TASKMAN sessions completed and were reaped. This validates the
-reported production smoke; the deferred campaign and timing limitations
-remain recorded in the closure document.
+The [local matrix](docs/concurrency/c16-a-software.md) covered 19 guest
+boots and 253 successful command returns on the development notebook.
+Six profiles then passed in QEMU/KVM on the i9. The [physical campaign](docs/concurrency/c16-b-i9.md)
+included 10 boots, three interleaved comparisons against the previous SMP
+baseline and six verified returns to GRUB. The final production boot passed
+`mem` and returned all 24 CPU rows through local keyboard input.
+
+| Workload | Median change across three pairs |
+| --- | ---: |
+| Repeated wakeups, time to finish | −27.4% |
+| Repeated wakeups, 99th percentile of remote resume time | −71.6% |
+| Mixed priorities, operations per second | +58.0% |
+| CPU-only, operations per second | −1.8% |
+
+The CPU-only result changed direction across runs. These measurements cover
+the complete kernel changes on one machine. They do not isolate NUMA effects.
+The dedicated IRQ test qualified all 264 CPU and path combinations. Of those,
+241 reached or exceeded the 50 µs reference. The peak was 2.483164 ms.
+See the [measurement limits](docs/concurrency/c16-executor-closure.md)
+and the [earlier memory validation](docs/memory/maintenance-closure.md).
 
 In a `SELFTEST=1` image, interrupt bring-up diagnostics are available through `irq check`,
 `irq controllers`, `irq routes`, and `irq boot`. The complete host/QEMU gate is
@@ -215,24 +246,62 @@ controller acquisition protocol remains documented in
 
 ### 🛠️ To-Do (Planned — in rough priority order)
 
-1. **Interrupt latency and remaining validation** — Continue improving long
-   interrupt-masked windows, particularly required cache maintenance, lock
-   waits and observer entry/return qualification. The latest physical
-   diagnostic recorded a 4.472752-ms enclosing maximum; three CPUs failed
-   observer qualification. The former 50-us target remains a research
-   reference, not a release guarantee. Preserve working short paths and
-   complete the deferred functional/native/production coverage described in
-   the [closure record](docs/memory/maintenance-closure.md).
-2. **TASKMAN V2** — Add real per-task CPU affinity and memory
-   ownership/accounting, then evolve the monitor toward process-aware identity
-   and reusable modal system interfaces.
-3. **Topology-Aware Scheduling** — Use MADT/SRAT/cache topology to make scheduling decisions (prefer same-package CPUs, NUMA awareness, cache-affinity).
-4. **Support for UHD 770 (GPU)** — Create a Driver to support Intel GPU, AMD and for future NVIDIA (model by model).
-5. **Filesystem** — FAT12/FAT16/FAT32 and exFAT read/write support with a VFS abstraction layer.
-6. **Graphical User Interface** — Windowed desktop environment with mouse support, window manager, and file explorer (inspired by Windows Explorer).
-7. **Further isolation** — All tasks still share Ring 0 and one address
-   space. Existing guards and mapping protections do not provide user/kernel
-   isolation; audit this intentional limitation as future functionality grows.
+The next milestone is a machine that can boot, run programs, recover from
+faults and be maintained entirely from the command line.
+
+#### Boot, devices and responsiveness
+
+1. **Verify the UEFI handoff and ACPI tables.** Check the boot information
+   version, memory reservations and serial port origin. The i9 lists two
+   MCFG tables. Compare their PCI ranges and make boot and `pci` use the
+   same device inventory.
+2. **Make drivers recoverable.** Track device ownership, interrupts and
+   DMA buffers from discovery through removal. Test a failed USB controller
+   while a second keyboard and emergency diagnostics remain available.
+3. **Build TASKMAN V2 around observable data.** Show the running CPU,
+   allowed CPUs, wait reason, last progress and memory ownership. Measure
+   the cost of refreshing the monitor under load.
+4. **Reduce worst-case latency.** Trace a keystroke from interrupt to display.
+   Investigate long interrupt-masked intervals, TLB shootdowns and cache
+   maintenance. Check background progress and reclamation during bursts.
+5. **Measure scaling on real hardware.** Compare local and remote memory
+   on a multi-node machine. Measure hybrid core behavior and migration costs
+   before changing scheduling weights.
+
+#### Command line, files and isolation
+
+6. **Separate the terminal, shell and commands.** Define standard streams,
+   cancellation, exit status and ownership of open resources.
+7. **Start the filesystem in RAM.** Implement a VFS with paths, directories,
+   file handles and a RAM-backed root. Load an initial read-only set of tools
+   through UEFI.
+8. **Run isolated x86-64 programs.** Give processes private address spaces,
+   a checked system call interface and a Ring 3 ELF64 loader. Verify that a
+   faulty program exits while the shell stays usable.
+9. **Move utilities into user space.** Add pipes, redirection, sessions,
+   permissions and process controls in TASKMAN V2.
+
+#### Storage, networking and daily use
+
+10. **Add persistent storage.** Test block I/O on a RAM disk and VirtIO,
+    then on physical controllers. Start with GPT and read-only FAT32.
+    Require recovery after interrupted writes before enabling writable
+    filesystems, updates and clean shutdown. Extend FAT and exFAT coverage.
+11. **Bring up networking.** Start with loopback, Ethernet, IP, DHCP, DNS
+    and sockets. Add Wi-Fi once wired applications handle link loss and
+    reconnection reliably.
+12. **Complete input and audio support.** Handle keyboard layouts, mouse
+    events and device hotplug. Check for missed input and audio underruns
+    while CPU, storage and network workloads run together.
+13. **Prove the command-line system under sustained use.** Run a full work
+    session with memory pressure, device removal and failing programs.
+    Keep diagnostics, file recovery and shutdown available from the shell.
+14. **Expand graphics support.** Keep the UEFI framebuffer console usable
+    across vendors. Add native display modes and acceleration incrementally,
+    starting with Intel UHD 770 and extending to AMD and NVIDIA hardware.
+15. **Build the graphical desktop last.** Run the compositor, window manager
+    and file browser as isolated processes. Keep the text console available
+    if the graphical session fails.
 
 ---
 

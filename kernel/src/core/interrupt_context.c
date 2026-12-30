@@ -1,3 +1,4 @@
+#include "../smp/cpu_local.h"
 #include "interrupt_context.h"
 
 #include "../libc/memory.h"
@@ -78,7 +79,7 @@ static void interrupt_journal_exit(interrupt_cpu_journal_t *journal,
 static interrupt_cpu_journal_t *interrupt_current_journal(void)
 {
     cpu_slot_t slot = CPU_SLOT_INVALID;
-    if (!g_interrupt_journals || !smp_current_cpu_slot(&slot) ||
+    if (!g_interrupt_journals || !cpu_local_current_slot(&slot) ||
         slot >= g_interrupt_journal_count)
         return NULL;
     return &g_interrupt_journals[slot];

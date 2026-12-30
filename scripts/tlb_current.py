@@ -26,13 +26,16 @@ def functions(source):
 
 
 def instruction_sites(root=ROOT):
+    import device_cache_current
+    import per_cpu_current
+    ordering = r'\b(mfence|lfence|sfence|clflush|clflushopt)\b' if device_cache_current.enabled() or per_cpu_current.enabled() else r'\b(mfence|lfence)\b'
     result = cpu_current.instruction_sites(root)
     for path in sorted((root/'kernel').rglob('*')):
         if path.suffix not in ('.c', '.h'): continue
         source = re.sub(r'/\*.*?\*/|//[^\n]*', '', path.read_text(), flags=re.S)
         ordinal = {}
         for block in re.findall(r'\b(?:__asm__|__asm|asm)\s*(?:(?:volatile|__volatile__|__volatile)\s*)?\((?:"(?:\\.|[^"\\])*"|[^;])*?\);', source, re.S):
-            if not re.search(r'\b(mfence|lfence)\b', block): continue
+            if not re.search(ordering, block): continue
             if re.search(r'\b(cpuid|wrmsr|rdmsr|wbinvd|invd|invlpg)\b|\bcr[034]\b', block): continue
             text = ' '.join(block.split()); ordinal[text] = ordinal.get(text, 0) + 1
             result.append({'path':path.relative_to(root).as_posix(), 'label':'',

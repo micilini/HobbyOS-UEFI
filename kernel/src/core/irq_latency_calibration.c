@@ -1,5 +1,8 @@
 #include "irq_latency_calibration.h"
 #include "irq_latency.h"
+#if defined(HOBBYOS_IRQ_SMT_DIAGNOSTIC) && HOBBYOS_IRQ_SMT_DIAGNOSTIC
+#include "irq_latency_sibling.h"
+#endif
 #include "irq_latency_tsc.h"
 #include "idt.h"
 #include "../cpu/cpu.h"
@@ -39,9 +42,15 @@ bool irq_latency_reference_point(irq_latency_reference_point_t *out)
     out->identity_valid = irq_latency_identity_sample(&out->cpu, &out->switch_sequence);
     if (!out->identity_valid) return false;
     hpet_counter_sample_t sample = {0};
+#if defined(HOBBYOS_IRQ_SMT_DIAGNOSTIC) && HOBBYOS_IRQ_SMT_DIAGNOSTIC
+    irq_sibling_ticket_t ticket = irq_sibling_open(IRQ_SIBLING_ENDPOINT);
+#endif
     out->tsc_before = irq_latency_read_tsc();
     bool valid = hpet_read_counter_sample(&sample);
     out->tsc_after = irq_latency_read_tsc();
+#if defined(HOBBYOS_IRQ_SMT_DIAGNOSTIC) && HOBBYOS_IRQ_SMT_DIAGNOSTIC
+    irq_sibling_close(ticket);
+#endif
     out->ticks = sample.ticks; out->mode = sample.mode;
     out->retries = sample.retries;
     out->counter_bits = sample.mode == HPET_COUNTER_READ_SPLIT64_STABLE ? 64 :
@@ -68,12 +77,39 @@ uint32_t irq_latency_reference_acquire(irq_latency_calibration_window_t *out)
     if (begin && irq_latency_muldiv(IRQ_LATENCY_REFERENCE_TARGET_NS,UINT64_C(1000000),
                                    out->period_fs,true,&target) && target) {
         outcome = 4;
+#if defined(HOBBYOS_SERIAL_PROOF_DIAGNOSTIC) && HOBBYOS_SERIAL_PROOF_DIAGNOSTIC
+        uint64_t high_water = out->begin.ticks;
+#endif
         for (uint32_t poll=0;poll<IRQ_LATENCY_REFERENCE_POLL_LIMIT;++poll) {
             hpet_counter_sample_t sample;
-            if (!hpet_read_counter_sample(&sample) || !sample.valid || sample.ticks<out->begin.ticks) {
+#if defined(HOBBYOS_SERIAL_PROOF_DIAGNOSTIC) && HOBBYOS_SERIAL_PROOF_DIAGNOSTIC
+            ++out->polls;
+#endif
+#if defined(HOBBYOS_IRQ_SMT_DIAGNOSTIC) && HOBBYOS_IRQ_SMT_DIAGNOSTIC
+            irq_sibling_ticket_t ticket = irq_sibling_open(IRQ_SIBLING_POLL);
+#endif
+            bool acquired = hpet_read_counter_sample(&sample);
+#if defined(HOBBYOS_IRQ_SMT_DIAGNOSTIC) && HOBBYOS_IRQ_SMT_DIAGNOSTIC
+            irq_sibling_close(ticket);
+#endif
+            if (!acquired || !sample.valid || sample.ticks<out->begin.ticks) {
                 outcome=3; break;
             }
             if (sample.ticks-out->begin.ticks>=target) { outcome=1; break; }
+#if defined(HOBBYOS_SERIAL_PROOF_DIAGNOSTIC) && HOBBYOS_SERIAL_PROOF_DIAGNOSTIC
+            /* Concurrent workers otherwise poll the same uncached registers
+             * continuously. Space only the interior polls of the serial proof.
+             * A PAUSE never tells us that time elapsed. HPET must still reach
+             * the original target and a stalled counter gets no extra batches. */
+            if (sample.ticks > high_water &&
+                out->pause_batches < IRQ_LATENCY_REFERENCE_BATCH_LIMIT) {
+                high_water = sample.ticks;
+                ++out->pause_batches;
+                for (unsigned i = 0; i < IRQ_LATENCY_REFERENCE_PAUSES; ++i)
+                    __asm__ volatile("pause" ::: "memory");
+                continue;
+            }
+#endif
             __asm__ volatile("pause" ::: "memory");
         }
     }

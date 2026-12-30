@@ -1,6 +1,6 @@
 #include "stack_domain.h"
 
-_Static_assert(STACK_REGION_SLOTS == 1664, "Stack geometry must cover the admitted CPU and task bounds");
+_Static_assert(STACK_REGION_SLOTS == STACK_TASK_SLOTS + 4u * HOBBYOS_MAX_CPUS, "Stack geometry must cover the admitted CPU and task bounds");
 _Static_assert(STACK_REGION_END < KERNEL_IMAGE_OFFSET, "Stack region must precede the image");
 _Static_assert(STACK_REGION_BASE >= RAM_DIRECT_END, "Stack region must not overlap RAM");
 

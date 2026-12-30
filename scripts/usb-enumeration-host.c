@@ -33,8 +33,8 @@ void *xhci_dma_allocate(size_t bytes,size_t alignment)
 uint64_t xhci_dma_address(const void *p,size_t bytes)
 { assert(p && bytes<=8192);return (uintptr_t)p; }
 void kfree(void *p) { assert(p==descriptor_copy);free(p);descriptor_copy=NULL;++released; }
-irq_flags_t spin_lock_irqsave(spinlock_t *p) { assert(!p->locked);p->locked=1;return 512; }
-void spin_unlock_irqrestore(spinlock_t *p,irq_flags_t f) { assert(p->locked&&f==512);p->locked=0; }
+irq_flags_t spin_lock_irqsave(spinlock_t *p) { assert(!p->word);p->word=SPINLOCK_HELD;return 512; }
+void spin_unlock_irqrestore(spinlock_t *p,irq_flags_t f) { assert(p->word&&f==512);p->word=0; }
 bool usb_hotplug_root_current(uint8_t port,uint64_t generation)
 { return attached && port==1 && generation==19; }
 bool usb_hotplug_root_address(uint8_t port,uint64_t generation,uint8_t slot)
@@ -44,7 +44,7 @@ bool usb_hub_context_current(const usb_device_context_t *ctx)
 int xhci_configure_device(int port,int speed) { (void)port;(void)speed;assert(0);return 0; }
 uint8_t xhci_send_command_wait(uint32_t type,uint64_t param,uint32_t control)
 {
- (void)param;(void)control;assert(!g_ep0_lock.locked);
+ (void)param;(void)control;assert(!g_ep0_lock.word);
  if(type==TRB_TYPE_NOOP)return 1;
  if(type==TRB_TYPE_ENABLE_SLOT){++enables;return 3;}
  assert(type==TRB_TYPE_ADDRESS_DEVICE);return 3;

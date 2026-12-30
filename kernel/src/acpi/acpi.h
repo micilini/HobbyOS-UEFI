@@ -120,6 +120,11 @@ void init_acpi(void *rsdp_address);
 void *acpi_find_table(const char *signature);
 /* No acquisition or table parsing: read only an already retained table. */
 const AcpiSdtHeader *acpi_retained_table(const char *signature, uint64_t *physical);
+/* Count matching retained views and return the first view's actual mapped
+ * extent. Optional consumers can reject ambiguous or truncated inputs without
+ * trusting the table's own length or acquiring a new mapping. */
+unsigned acpi_retained_observe(const char *signature, const void **address,
+                               uint64_t *physical, uint64_t *mapped_bytes);
 
 void acpi_list_tables_debug(void);
 void acpi_list_tables(void);

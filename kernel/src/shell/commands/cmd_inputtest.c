@@ -27,6 +27,8 @@ static uint32_t g_producer_each;
 static volatile uint32_t g_boundary_attempted;
 static volatile uint32_t g_boundary_producer_done, g_boundary_transition_done;
 static volatile uint32_t g_boundary_mode;
+static volatile uint32_t g_boundary_producer_start, g_boundary_producer_cancel;
+static bool g_boundary_quarantined;
 static volatile uint32_t g_drain_waiter_ready, g_drain_waiter_done;
 static volatile uint8_t g_drain_waiter_value;
 static volatile uint32_t g_negative_waiter_done;
@@ -524,6 +526,15 @@ static int test_transitions(uint32_t cycles)
 static void boundary_producer_worker(void *arg)
 {
     (void)arg;
+    /* The router hook may mask the BSP's only global clockevent. Admission
+     * must remain runnable without a timer wake while that hook is held.
+     * The controller releases or cancels this latch at its bounded deadline. */
+    while (!__atomic_load_n(&g_boundary_producer_start, __ATOMIC_ACQUIRE))
+        __asm__ volatile("pause");
+    if (__atomic_load_n(&g_boundary_producer_cancel, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&g_boundary_producer_done, 1, __ATOMIC_RELEASE);
+        return;
+    }
     __atomic_store_n(&g_boundary_attempted, 1, __ATOMIC_RELEASE);
     input_router_dispatch_event(input_event_char(g_boundary_mode == 1 ? 'm' : 'd'));
     __atomic_store_n(&g_boundary_producer_done, 1, __ATOMIC_RELEASE);
@@ -547,7 +558,7 @@ static bool boundary_wait_worker_exit(task_handle_t handle, uint32_t timeout_ms)
     uint64_t deadline = clock_monotonic_ns() + (uint64_t)timeout_ms * 1000000ULL;
     for (;;) {
         task_snapshot_t snapshot;
-        if (!scheduler_snapshot_task_by_id(handle.id, &snapshot) ||
+        if (!scheduler_snapshot_task_by_handle(handle, &snapshot) ||
             snapshot.state == TASK_ZOMBIE)
             return true;
         if (clock_monotonic_ns() >= deadline) return false;
@@ -555,33 +566,63 @@ static bool boundary_wait_worker_exit(task_handle_t handle, uint32_t timeout_ms)
     }
 }
 
+static bool boundary_run_workers(const char *name, input_test_hook_point_t hook)
+{
+    if (g_boundary_quarantined) return false;
+    g_boundary_attempted = 0;
+    g_boundary_producer_done = g_boundary_transition_done = 0;
+    g_boundary_producer_start = g_boundary_producer_cancel = 0;
+    task_handle_t producer = TASK_HANDLE_INVALID, transition = TASK_HANDLE_INVALID;
+    /* Stack installation may require every CPU to handle an IPI. Prepare the
+     * producer before the transition can enter its IRQ-masked router hook. */
+    bool producer_created = thread_create_named_with_class_flags_handle(
+        boundary_producer_worker, NULL, TASK_CLASS_INTERACTIVE,
+        "input-boundary-producer", TASK_FLAG_SYSTEM, &producer);
+    bool transition_created = false;
+    if (producer_created) {
+        input_router_test_hook_arm(hook);
+        transition_created = thread_create_named_with_class_flags_handle(
+            boundary_transition_worker, NULL, TASK_CLASS_INTERACTIVE,
+            name, TASK_FLAG_SYSTEM, &transition);
+    }
+    bool ok = producer_created && transition_created;
+    uint64_t deadline = clock_monotonic_ns() + 1000000000ULL;
+    while (ok && !input_router_test_hook_entered()) {
+        if (clock_monotonic_ns() >= deadline) ok = false;
+        else __asm__ volatile("pause");
+    }
+    __atomic_store_n(&g_boundary_producer_cancel, !ok, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_boundary_producer_start, 1, __ATOMIC_RELEASE);
+    deadline = clock_monotonic_ns() + 1000000000ULL;
+    while (ok && !__atomic_load_n(&g_boundary_attempted, __ATOMIC_ACQUIRE) &&
+           clock_monotonic_ns() < deadline) __asm__ volatile("pause");
+    ok = ok && __atomic_load_n(&g_boundary_attempted, __ATOMIC_ACQUIRE) &&
+         !__atomic_load_n(&g_boundary_producer_done, __ATOMIC_ACQUIRE);
+    input_router_test_hook_release();
+    /* Cleanup must run even when the causal assertion failed. Do not reuse
+     * these static flags while a previous worker could still observe them. */
+    bool transition_done = !transition_created ||
+        boundary_wait_flag(&g_boundary_transition_done, 1000);
+    bool producer_done = !producer_created ||
+        boundary_wait_flag(&g_boundary_producer_done, 1000);
+    bool transition_exited = !transition_created ||
+        boundary_wait_worker_exit(transition, 1000);
+    bool producer_exited = !producer_created ||
+        boundary_wait_worker_exit(producer, 1000);
+    bool quiescent = transition_done && producer_done &&
+                     transition_exited && producer_exited;
+    if (!quiescent) g_boundary_quarantined = true;
+    return ok && quiescent;
+}
+
 static int test_begin_boundary(void)
 {
     input_event_t e; scheduler_runtime_stats_t runtime; input_router_dispatch_event(input_event_char('t'));
     bool ok = scheduler_validate_runtime_invariants(&runtime);
     if (ok && runtime.cpus >= 3) {
-        g_boundary_mode = 1; g_boundary_attempted = 0;
-        g_boundary_producer_done = g_boundary_transition_done = 0;
-        task_handle_t producer, transition;
-        input_router_test_hook_arm(INPUT_TEST_HOOK_BEGIN_BEFORE_ACTIVE);
-        ok = ok && thread_create_named_with_class_flags_handle(
-            boundary_transition_worker, NULL, TASK_CLASS_INTERACTIVE,
-            "input-boundary-begin", TASK_FLAG_SYSTEM, &transition);
-        uint64_t deadline = clock_monotonic_ns() + 1000000000ULL;
-        while (ok && !input_router_test_hook_entered()) {
-            if (clock_monotonic_ns() >= deadline) ok = false;
-            else __asm__ volatile("pause");
-        }
-        ok = ok && thread_create_named_with_class_flags_handle(
-            boundary_producer_worker, NULL, TASK_CLASS_INTERACTIVE,
-            "input-boundary-producer", TASK_FLAG_SYSTEM, &producer);
-        deadline=clock_monotonic_ns()+1000000000ULL;
-        while(!__atomic_load_n(&g_boundary_attempted,__ATOMIC_ACQUIRE)&&clock_monotonic_ns()<deadline)__asm__ volatile("pause");
-        ok = ok && __atomic_load_n(&g_boundary_attempted,__ATOMIC_ACQUIRE) && !__atomic_load_n(&g_boundary_producer_done, __ATOMIC_ACQUIRE);
-        input_router_test_hook_release();
-        ok = ok && boundary_wait_flag(&g_boundary_transition_done, 1000) && boundary_wait_flag(&g_boundary_producer_done, 1000);
-        ok = ok && boundary_wait_worker_exit(transition, 1000) &&
-             boundary_wait_worker_exit(producer, 1000);
+        g_boundary_mode = 1;
+        ok = boundary_run_workers("input-boundary-begin",
+                                  INPUT_TEST_HOOK_BEGIN_BEFORE_ACTIVE);
     } else if (ok) {
         serial_write_all("[INPUTTEST][BEGIN_BOUNDARY] SKIP cpus=");put_u64(runtime.cpus);serial_write_all(" requires=3\n");return 0;
     }
@@ -596,28 +637,9 @@ static int test_end_boundary(void)
     input_event_t e; scheduler_runtime_stats_t runtime; bool ok = modal_session_test_begin("inputtest-boundary") && scheduler_validate_runtime_invariants(&runtime);
     input_router_dispatch_event(input_event_char('x'));
     if (ok && runtime.cpus >= 3) {
-        g_boundary_mode = 2; g_boundary_attempted = 0;
-        g_boundary_producer_done = g_boundary_transition_done = 0;
-        task_handle_t producer, transition;
-        input_router_test_hook_arm(INPUT_TEST_HOOK_END_BEFORE_DEFAULT);
-        ok = ok && thread_create_named_with_class_flags_handle(
-            boundary_transition_worker, NULL, TASK_CLASS_INTERACTIVE,
-            "input-boundary-end", TASK_FLAG_SYSTEM, &transition);
-        uint64_t deadline = clock_monotonic_ns() + 1000000000ULL;
-        while (ok && !input_router_test_hook_entered()) {
-            if (clock_monotonic_ns() >= deadline) ok = false;
-            else __asm__ volatile("pause");
-        }
-        ok = ok && thread_create_named_with_class_flags_handle(
-            boundary_producer_worker, NULL, TASK_CLASS_INTERACTIVE,
-            "input-boundary-producer", TASK_FLAG_SYSTEM, &producer);
-        deadline=clock_monotonic_ns()+1000000000ULL;
-        while(!__atomic_load_n(&g_boundary_attempted,__ATOMIC_ACQUIRE)&&clock_monotonic_ns()<deadline)__asm__ volatile("pause");
-        ok = ok && __atomic_load_n(&g_boundary_attempted,__ATOMIC_ACQUIRE) && !__atomic_load_n(&g_boundary_producer_done, __ATOMIC_ACQUIRE);
-        input_router_test_hook_release();
-        ok = ok && boundary_wait_flag(&g_boundary_transition_done, 1000) && boundary_wait_flag(&g_boundary_producer_done, 1000);
-        ok = ok && boundary_wait_worker_exit(transition, 1000) &&
-             boundary_wait_worker_exit(producer, 1000);
+        g_boundary_mode = 2;
+        ok = boundary_run_workers("input-boundary-end",
+                                  INPUT_TEST_HOOK_END_BEFORE_DEFAULT);
     } else if (ok) { (void)modal_session_test_end();serial_write_all("[INPUTTEST][END_BOUNDARY] SKIP cpus=");put_u64(runtime.cpus);serial_write_all(" requires=3\n");return 0; }
     ok = ok && !input_router_modal_try_pop(&e) && input_router_default_try_pop(&e) && e.value == 'd';
     serial_write_all(ok ? "[INPUTTEST][END_BOUNDARY] PASS modal_tail_drained=1 producer_default=1 modal_leak=0\n" : "[INPUTTEST][END_BOUNDARY] FAIL\n");

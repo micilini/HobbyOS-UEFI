@@ -257,6 +257,12 @@ def verify_all(evidence: Path) -> None:
     require(evidence.is_dir(), "EVIDENCE_MISSING", str(evidence))
     verify_hash_manifest(evidence / "source",
                          evidence / "source" / "SHA256SUMS")
+    command_receipt = evidence.parent / "command-0.json"
+    requested_reuse = (command_receipt.is_file() and
+        "LOCK_PROGRESS_HOST_REFERENCE" in read_json(command_receipt).get("environment", {}))
+    if requested_reuse or (evidence / "host-reference").exists() or (evidence / "host-reuse.json").exists():
+        import lock_progress_dependency
+        lock_progress_dependency.verify(evidence)
     for profile in ("normal", "ubsan"):
         run = evidence / "host" / profile / "run.log"
         require(run.is_file(), "HOST_LOG_MISSING", profile)

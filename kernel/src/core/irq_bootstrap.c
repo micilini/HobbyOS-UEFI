@@ -1,6 +1,9 @@
+#include "lock_validator.h"
+#include "../smp/cpu_local.h"
 #include "irq_bootstrap.h"
 
 #include "clock.h"
+#include "tsc_clocksource.h"
 #include "idt.h"
 #include "interrupt_context.h"
 #include "interrupts.h"
@@ -274,7 +277,7 @@ bool irq_bootstrap_init(void)
     memset(&g_irq_bootstrap, 0, sizeof(g_irq_bootstrap));
     g_irq_bootstrap.cpus = cpus;
     g_irq_bootstrap.cpu_count = g_cpu_count;
-    spinlock_init(&g_irq_bootstrap.runtime_ready_lock);
+    spinlock_init_named(&g_irq_bootstrap.runtime_ready_lock, LOCK_CLASS_IRQ_READY);
     for (cpu_slot_t slot = 0; slot < g_cpu_count; slot++) {
         g_irq_bootstrap.cpus[slot].slot = slot;
         g_irq_bootstrap.cpus[slot].apic_id = g_cpus[slot].apic_id;
@@ -452,6 +455,7 @@ static irq_cpu_ready_result_t irq_bootstrap_cpu_wait_release(
                             __ATOMIC_ACQUIRE) ||
             irq_bootstrap_state() == IRQ_BOOTSTRAP_FAILED)
             return IRQ_CPU_READY_RELEASE_ABORTED;
+        tsc_clocksource_boot_poll(slot);
         __asm__ volatile("pause" ::: "memory");
     }
     if (__atomic_load_n(&g_irq_bootstrap.runtime_ready_abort,
@@ -835,6 +839,7 @@ static irq_cpu_ready_result_t irq_bootstrap_cpu_verify_local_timer(
                 : IRQ_CPU_READY_TIMER_NO_ENTRY;
             return irq_bootstrap_cpu_mark_failure(slot, result);
         }
+        lock_validator_irqs_enabling(512u);
         __asm__ volatile("sti; hlt; cli" ::: "memory");
     }
 }
@@ -856,7 +861,7 @@ static irq_cpu_ready_result_t irq_bootstrap_cpu_publish_runtime(
     irq_bootstrap_cpu_snapshot_t *cpu = &g_irq_bootstrap.cpus[slot];
     scheduler_preemption_snapshot_t scheduler;
     lapic_timer_state_t timer;
-    if (!smp_current_cpu_slot(&current) || current != slot ||
+    if (!cpu_local_current_slot(&current) || current != slot ||
         __atomic_load_n(&cpu->stage, __ATOMIC_ACQUIRE) !=
             IRQ_CPU_RUNTIME_PREEMPTION ||
         !__atomic_load_n(&cpu->interrupt_verified, __ATOMIC_ACQUIRE) ||

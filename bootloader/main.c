@@ -57,7 +57,7 @@ EFI_STATUS efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SysTable)
     serial_write_hex64_all(&boot_info, (uint64_t)fb->BufferSize);
     serial_write_all(&boot_info, "\n");
 
-    Print(L"HobbyOS UEFI (Bootloader)\nVersion: 0.2\nDevelopment By: Micilini\n\n\n\n");
+    Print(L"HobbyOS UEFI (Bootloader)\nVersion: 0.4\nDevelopment By: Micilini\n\n\n\n");
 
     Print(L"[*] Starting Bootloader...\n");
     serial_write_all(&boot_info, "[UEFI] Starting Bootloader...\n");

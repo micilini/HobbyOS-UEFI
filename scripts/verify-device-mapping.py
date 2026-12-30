@@ -14,6 +14,7 @@ import direct_map_evidence as RAM
 import low_address_evidence as LOW
 import kernel_image_evidence as WX
 import stack_current as STACK
+import device_cache_current as CACHE
 
 ROOT=Path(__file__).resolve().parent.parent
 WORKLOAD_CAPTURE_COMMANDS=['phystest','mappingtest','tlbtest','cpustate','mappingtest framebuffer-copy',
@@ -51,7 +52,7 @@ def complete_command_order(commands,high=False,*,stack_peak=False):
         expected=SG.taskman_peak_commands(expected)
     E.require(commands==expected,'final mapping maintenance follows the last service audit')
 
-def terminal_chronology(audits, mapping_cycles, view_records, root, targets, protection=None,stack_services=None):
+def terminal_chronology(audits, mapping_cycles, view_records, root, targets, protection=None,stack_services=None,cache=None):
     """Bind both owned lifetimes to real pre-admission and terminal service facts.
 
     The fixture's independent pre-admission snapshot partitions maintenance from
@@ -87,7 +88,11 @@ def terminal_chronology(audits, mapping_cycles, view_records, root, targets, pro
             # separately pinned boot-local path and cannot stand in for these.
             device_views=sorted((r for r in view_records if D.number(r,'origin') in (6,7)),
                                 key=lambda r:D.number(r,'generation'))
-            for view in device_views:
+            if CACHE.enabled():
+                import device_cache_evidence
+                E.require(cache is not None,'terminal cache decision proof missing')
+                expected.extend(device_cache_evidence.normal_prelude(cache,device_views))
+            for view in ([] if CACHE.enabled() else device_views):
                 physical=D.number(view,'physical');size=D.number(view,'bytes')
                 pages=((physical&4095)+size+4095)//4096
                 expected.extend([(1,physical&~4095,pages),
@@ -98,7 +103,7 @@ def terminal_chronology(audits, mapping_cycles, view_records, root, targets, pro
             E.require(D.number(cycle,'generation')==index+1 and D.number(cycle,'freed')==1 and
                 D.number(cycle,'recovered')==1,'terminal mapping lifetime not completed')
             interval=(1,D.number(cycle,'va')&~4095,D.number(cycle,'backing')//4096)
-            expected.extend([interval,interval])
+            expected.extend([interval] if CACHE.enabled() else [interval,interval])
         preceding=[r for r in services if n(r,'generation')<=before and n(r,'generation') not in (stack_services or {})]
         actual=[(n(r,'operation'),n(r,'first'),n(r,'pages')) for r in preceding]
         probes=[]
@@ -119,6 +124,10 @@ def terminal_chronology(audits, mapping_cycles, view_records, root, targets, pro
             'mapping_lifetimes':16,'checkpoint_source':'actual pre-admission snapshots and terminal audit'}
 
 def production(symbols,strings):
+    if __import__('device_cache_current').enabled():
+        for name in ('cache_mapping_probe','device_mapping_benchmark','g_cache_observation','g_cache_current',
+                     '[DEVICE_CACHE]','[DEVICE_MAPPING_TIME]','cpu_request_test_claim'):
+            E.require(name not in symbols and name not in strings,'production cache laboratory payload: '+name)
     for name in ('mmio_mapping_acquire','mmio_origin_resolve','mmio_origin_valid','firmware_mapping_acquire',
         'owned_mapping_release','dma_buffer_allocate','pmm_alloc_constrained_frames','xhci_control_transfer',
         'usb_ep0_event','usb_hotplug_finish_root','kernel_cache_writeback','initialize_runtime_devices'):
@@ -349,9 +358,17 @@ def verify_complete_run(directory,reference=False,*,stack_peak=False):
                 import stack_readback
                 result['guarded_stacks']['independent_retirement']=stack_readback.verify(
                     directory,plan,active,cpus,result['ram_direct_map']['coverage'])
+        cache=None
+        if CACHE.enabled():
+            import device_cache_evidence
+            blocks=D.split_traces((directory/'qemu-debugcon.log').read_bytes())['MAPPING']
+            proofs=[device_cache_evidence.inventory(D.mapping_rows(block),result['mapping'][i]['view_records'],
+                        topology(serial),not raw['profile'].startswith('pc-')) for i,block in enumerate(blocks)]
+            E.require(proofs[0]==proofs[1],'cache decision history changed during ordinary read-only consumers')
+            result['device_cache']=cache=proofs[0]
         result['terminal_audit']=terminal_chronology(audits,cycles,result['mapping'][0]['view_records'],
             result['inherited']['invalidation']['policy']['root'],sum(1<<slot for slot in topology(serial)),
-            result.get('kernel_image'),stack_services)
+            result.get('kernel_image'),stack_services,cache)
         if WX.enabled():
             result['kernel_image']['live_scans']=WX.live_scans(directory,result['ram_direct_map'],audits)
         result['request_audit_coverage']='ALL_WORKLOAD_MAINTENANCE'

@@ -24,6 +24,11 @@ mapping_status_t mapping_window_construct(mapping_window_t *window, PageTable *r
     const mapping_table_ops_t *ops, void *context, bool nx);
 mapping_status_t mapping_window_install(mapping_window_t *window, uint64_t first_page,
     uint64_t physical, uint64_t pages, uint64_t flags);
+/* Reject every nonzero leaf, including an otherwise identical mapping, before
+ * writing any leaf. The owner must separately prove completed retirement before
+ * reuse; an absent PTE alone does not prove that old TLB entries are gone. */
+mapping_status_t mapping_window_install_fresh(mapping_window_t *window, uint64_t first_page,
+    uint64_t physical, uint64_t pages, uint64_t flags);
 mapping_status_t mapping_window_remove(mapping_window_t *window, uint64_t first_page,
     uint64_t physical, uint64_t pages, uint64_t flags);
 bool mapping_window_entry(const mapping_window_t *window, uint64_t page, uint64_t *entry);

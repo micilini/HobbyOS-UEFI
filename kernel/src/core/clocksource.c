@@ -1,4 +1,7 @@
+#include "../smp/cpu_local.h"
 #include "clocksource.h"
+#include "../graphics/boot_activity.h"
+#include "tsc_clocksource.h"
 #include "pvclock.h"
 #include "irq_latency_tsc.h"
 #include "spinlock.h"
@@ -7,6 +10,9 @@
 #include "../memory/physical_translation.h"
 #include "../drivers/serial.h"
 #include "../libc/string.h"
+#if defined(HOBBYOS_CONCURRENCY_MEASURE) && HOBBYOS_CONCURRENCY_MEASURE
+#include "concurrency_measurement.h"
+#endif
 
 #define CLOCKSOURCE_POINTS 4u
 #define CLOCKSOURCE_POLL_LIMIT 1000000u
@@ -43,6 +49,8 @@ typedef struct {
 #endif
     pvclock_page_t anchor;
     int64_t offset_lower, offset_upper;
+    uint64_t resumes;
+    pvclock_reference_t resume_reference;
 } source_cpu_t;
 
 static source_page_t g_source_pages[HOBBYOS_MAX_CPUS] __attribute__((aligned(4096)));
@@ -69,8 +77,9 @@ uint64_t clocksource_epoch(void)
 
 void clocksource_invalidate(void)
 {
-    __atomic_store_n(&g_source,CLOCKSOURCE_FAILED,__ATOMIC_RELEASE);
-    __atomic_store_n(&g_source_epoch,3,__ATOMIC_RELEASE);
+    clocksource_id_t previous=__atomic_exchange_n(&g_source,CLOCKSOURCE_FAILED,__ATOMIC_ACQ_REL);
+    if(previous!=CLOCKSOURCE_FAILED)
+        __atomic_store_n(&g_source_epoch,previous==CLOCKSOURCE_TSC ? 5 : 3,__ATOMIC_RELEASE);
 }
 
 static bool source_features(uint32_t *features)
@@ -89,18 +98,28 @@ static bool source_features(uint32_t *features)
 
 static bool source_reference(cpu_slot_t slot, pvclock_reference_t *out)
 {
-    pvclock_reference_t p = {0};
-    hpet_clock_sample_t h = {0};
-    *out=p;
-    if (pvclock_snapshot(&g_source_pages[slot].page,&p.before) != PVCLOCK_OK)
-        return false;
-    bool valid = hpet_read_clock_sample(&h);
-    bool after_valid=pvclock_snapshot(&g_source_pages[slot].page,&p.after)==PVCLOCK_OK;
-    p.ticks=h.ticks;p.ns=h.ns;p.period_fs=hpet_period_fs();
-    p.mode=h.mode;p.retries=h.retries;p.valid=valid && h.valid && after_valid;
-    *out=p;
-    int64_t lower,upper;
-    return pvclock_reference_bounds(&p,&lower,&upper);
+    bool resumed=false;
+    *out=(pvclock_reference_t){0};
+    for(unsigned attempt=0;attempt<PVCLOCK_SNAPSHOT_ATTEMPTS;++attempt) {
+        pvclock_reference_t p = {0};
+        hpet_clock_sample_t h = {0};
+        if (pvclock_snapshot(&g_source_pages[slot].page,&p.before) != PVCLOCK_OK)
+            return false;
+        resumed |= p.before.stopped;
+        bool valid = hpet_read_clock_sample(&h);
+        bool after_valid=pvclock_snapshot(&g_source_pages[slot].page,&p.after)==PVCLOCK_OK;
+        p.ticks=h.ticks;p.ns=h.ns;p.period_fs=hpet_period_fs();
+        p.mode=h.mode;p.retries=h.retries;p.valid=valid && h.valid && after_valid;
+        *out=p;
+        if (!p.valid) return false;
+        /* Never use a bracket whose endpoints straddle a notified pause. */
+        if(p.after.stopped) {resumed=true;out->valid=false;continue;}
+        p.before.stopped |= resumed;
+        *out=p;
+        int64_t lower,upper;
+        return pvclock_reference_bounds(&p,&lower,&upper);
+    }
+    return false;
 }
 
 static void source_reject_local(cpu_slot_t slot, source_reason_t reason)
@@ -123,7 +142,7 @@ void clocksource_prepare_local(void)
 {
     irq_flags_t flags=irq_save();
     cpu_slot_t slot;
-    if (!smp_current_cpu_slot(&slot) || slot>=g_cpu_count || slot>=HOBBYOS_MAX_CPUS ||
+    if (!cpu_local_current_slot(&slot) || slot>=g_cpu_count || slot>=HOBBYOS_MAX_CPUS ||
         __atomic_load_n(&g_source_selected,__ATOMIC_ACQUIRE)) {
         irq_restore(flags);return;
     }
@@ -131,6 +150,8 @@ void clocksource_prepare_local(void)
     if (__atomic_load_n(&cpu->status,__ATOMIC_ACQUIRE)!=SOURCE_UNPREPARED) {
         irq_restore(flags);return;
     }
+    /* Native qualification never writes the TSC; later KVM anchors remain valid. */
+    if (!(flags & (UINT64_C(1)<<9))) tsc_clocksource_prepare_local(slot);
     if (!source_features(&cpu->features)) {
         cpu->reason=SOURCE_REASON_FEATURES;
         __atomic_store_n(&cpu->status,SOURCE_UNSUPPORTED,__ATOMIC_RELEASE);
@@ -203,13 +224,18 @@ void clocksource_select(void)
 {
     irq_flags_t flags=irq_save();
     cpu_slot_t slot;
-    if ((flags & (UINT64_C(1)<<9)) || !smp_current_cpu_slot(&slot) ||
+    if ((flags & (UINT64_C(1)<<9)) || !cpu_local_current_slot(&slot) ||
         slot!=smp_bsp_cpu_slot() || !g_cpu_count || g_cpu_count>HOBBYOS_MAX_CPUS ||
         __atomic_exchange_n(&g_source_selected,1,__ATOMIC_ACQ_REL)) {
         irq_restore(flags);return;
     }
     int64_t lower=INT64_MIN,upper=INT64_MAX;
     bool valid=true;
+    if(tsc_clocksource_select()) {
+        __atomic_store_n(&g_source_epoch,4,__ATOMIC_RELEASE);
+        __atomic_store_n(&g_source,CLOCKSOURCE_TSC,__ATOMIC_RELEASE);
+        irq_restore(flags);return;
+    }
     for(unsigned cpu=0;cpu<g_cpu_count;++cpu) {
         source_cpu_t *s=&g_source_cpu[cpu];
         if(__atomic_load_n(&s->status,__ATOMIC_ACQUIRE)!=SOURCE_QUALIFIED) {valid=false;continue;}
@@ -231,8 +257,30 @@ static bool source_failed(source_cpu_t *cpu, source_reason_t reason)
     return false;
 }
 
+static bool source_resume_reference(source_cpu_t *cpu,
+                                     const pvclock_reference_t *reference,
+                                     pvclock_sample_t *sample)
+{
+    const pvclock_sample_t *last=&reference->after;
+    if (cpu->resumes==UINT64_MAX ||
+        !pvclock_reference_resume(&cpu->previous_reference,reference) ||
+        last->multiplier!=cpu->anchor.multiplier || last->shift!=cpu->anchor.shift ||
+        last->tsc<=cpu->last_tsc || last->ns<=cpu->last_ns)
+        return false;
+    cpu->anchor=(pvclock_page_t){.version=last->version,.tsc_anchor=last->tsc,
+        .ns_anchor=last->ns,.multiplier=last->multiplier,.shift=last->shift,.flags=last->flags};
+    cpu->resume_reference=*reference;
+    cpu->previous_reference=*reference;
+    cpu->last_reference_ns=last->ns;
+    ++cpu->resumes;
+    *sample=*last;
+    return true;
+}
+
 bool clocksource_read_local(cpu_slot_t slot, clocksource_sample_t *out)
 {
+    if(clocksource_current()==CLOCKSOURCE_TSC)
+        return tsc_clocksource_read_local(slot,out);
     if (!out || irq_is_enabled() || slot>=g_cpu_count || slot>=HOBBYOS_MAX_CPUS ||
         clocksource_current()!=CLOCKSOURCE_KVM) return false;
     source_cpu_t *cpu=&g_source_cpu[slot];
@@ -249,6 +297,10 @@ bool clocksource_read_local(cpu_slot_t slot, clocksource_sample_t *out)
         failure=SOURCE_REASON_SCALE;
     else if(raw.tsc<=cpu->last_tsc || raw.ns<=cpu->last_ns)
         failure=SOURCE_REASON_COUNTER;
+    if(!failure && raw.stopped &&
+        (!source_reference(slot,&cpu->resume_reference) ||
+         !source_resume_reference(cpu,&cpu->resume_reference,&raw)))
+        failure=SOURCE_REASON_REFERENCE;
     uint64_t ns=0,predicted=0;
     if(!failure) {
         if(pvclock_interpolate(&cpu->anchor,raw.tsc,&predicted)!=PVCLOCK_OK)
@@ -268,19 +320,43 @@ bool clocksource_read_local(cpu_slot_t slot, clocksource_sample_t *out)
         failure=SOURCE_REASON_OVERFLOW;
     if(!failure && raw.ns-cpu->last_reference_ns>=CLOCKSOURCE_REFERENCE_NS) {
         ++cpu->references;
-        bool valid=source_reference(slot,&cpu->reference);
-        const pvclock_reference_t *r=&cpu->reference;
-        if(r->after.ns>=r->before.ns && r->after.ns-r->before.ns>cpu->maximum_reference_ns) {
-            cpu->maximum_reference_ns=r->after.ns-r->before.ns;
-#if defined(HOBBYOS_IRQ_LATENCY) && HOBBYOS_IRQ_LATENCY
-            cpu->maximum_reference=*r;
-            cpu->maximum_reference_previous=cpu->previous_reference;
+#if defined(HOBBYOS_CONCURRENCY_MEASURE) && HOBBYOS_CONCURRENCY_MEASURE
+        uint64_t reference_token=concurrency_measurement_reference_begin(slot);
+        const pvclock_reference_t observation_previous=cpu->previous_reference;
 #endif
+        for(unsigned attempt=0;attempt<PVCLOCK_SNAPSHOT_ATTEMPTS;++attempt) {
+            bool valid=source_reference(slot,&cpu->reference);
+            const pvclock_reference_t *r=&cpu->reference;
+            if(r->after.ns>=r->before.ns && r->after.ns-r->before.ns>cpu->maximum_reference_ns) {
+                cpu->maximum_reference_ns=r->after.ns-r->before.ns;
+#if defined(HOBBYOS_IRQ_LATENCY) && HOBBYOS_IRQ_LATENCY
+                cpu->maximum_reference=*r;
+                cpu->maximum_reference_previous=cpu->previous_reference;
+#endif
+            }
+            bool resumed=r->before.stopped || r->after.stopped;
+            pvclock_reference_status_t outcome=PVCLOCK_REFERENCE_INVALID;
+            if(valid && r->after.multiplier==raw.multiplier && r->after.shift==raw.shift) {
+                if(resumed) {
+                    if(source_resume_reference(cpu,r,&raw)) outcome=PVCLOCK_REFERENCE_RESUMED;
+                } else outcome=pvclock_reference_classify(&cpu->previous_reference,r);
+            }
+#if defined(HOBBYOS_CONCURRENCY_MEASURE) && HOBBYOS_CONCURRENCY_MEASURE
+            concurrency_measurement_reference_record(reference_token,attempt+1u,
+                outcome,&observation_previous,r);
+#endif
+            if(outcome==PVCLOCK_REFERENCE_ACCEPTED || outcome==PVCLOCK_REFERENCE_RESUMED) {
+                cpu->last_reference_ns=r->after.ns;cpu->previous_reference=*r;
+                break;
+            }
+            if(outcome!=PVCLOCK_REFERENCE_UNCERTAIN || attempt+1u==PVCLOCK_SNAPSHOT_ATTEMPTS) {
+                failure=SOURCE_REASON_REFERENCE;
+                break;
+            }
         }
-        if(!valid || !pvclock_reference_drift(&cpu->previous_reference,r) ||
-            r->after.multiplier!=raw.multiplier || r->after.shift!=raw.shift)
-            failure=SOURCE_REASON_REFERENCE;
-        else {cpu->last_reference_ns=r->after.ns;cpu->previous_reference=*r;}
+#if defined(HOBBYOS_CONCURRENCY_MEASURE) && HOBBYOS_CONCURRENCY_MEASURE
+        concurrency_measurement_reference_end(reference_token);
+#endif
     }
     if(!failure && !pvclock_apply_offset(raw.ns,g_source_offset,&ns))failure=SOURCE_REASON_OVERFLOW;
     if(failure)source_failed(cpu,failure);
@@ -299,6 +375,10 @@ bool clocksource_terminal_capture(cpu_slot_t slot)
 {
     if(irq_is_enabled() || slot>=g_cpu_count || slot>=HOBBYOS_MAX_CPUS ||
         __atomic_load_n(&g_source_terminal_ready[slot],__ATOMIC_ACQUIRE))return false;
+    if(clocksource_current()==CLOCKSOURCE_TSC || clocksource_epoch()==5) {
+        if(!tsc_clocksource_terminal(slot,&g_source_terminal[slot]))return false;
+        __atomic_store_n(&g_source_terminal_ready[slot],1,__ATOMIC_RELEASE);return true;
+    }
     const source_cpu_t *cpu=&g_source_cpu[slot];
     if(__atomic_load_n(&cpu->busy,__ATOMIC_ACQUIRE))return false;
     g_source_terminal[slot]=(clocksource_terminal_t){.reads=cpu->reads,.references=cpu->references,
@@ -320,12 +400,15 @@ const clocksource_terminal_t *clocksource_terminal_read(cpu_slot_t slot)
 void clocksource_report(void)
 {
     char line[640];
-    int n=ksnprintf(line,sizeof(line),"[CLOCKSOURCE] version=3 source=%u epoch=%llu cpus=%u offset=%lld reference_ns=%llu origin_ns=%llu rate_ppm=%u bsp=%u\n",
+    int n=ksnprintf(line,sizeof(line),"[CLOCKSOURCE] version=%u source=%u epoch=%llu cpus=%u offset=%lld reference_ns=%llu origin_ns=%llu rate_ppm=%u bsp=%u\n",
+        clocksource_current()==CLOCKSOURCE_TSC ? 4u : 3u,
         (unsigned)clocksource_current(),(unsigned long long)clocksource_epoch(),g_cpu_count,
         (long long)g_source_offset,(unsigned long long)CLOCKSOURCE_REFERENCE_NS,
-        (unsigned long long)g_source_origin_ns,PVCLOCK_RATE_PPM,smp_bsp_cpu_slot());
+        (unsigned long long)(clocksource_current()==CLOCKSOURCE_TSC ? tsc_clocksource_origin_ns() : g_source_origin_ns),
+        clocksource_current()==CLOCKSOURCE_TSC ? TSC_RATE_PPM : PVCLOCK_RATE_PPM,smp_bsp_cpu_slot());
     if(n>0 && (size_t)n<sizeof(line))serial_write_all(line);
     for(unsigned slot=0;slot<g_cpu_count && slot<HOBBYOS_MAX_CPUS;++slot) {
+        boot_activity_progress();
         const source_cpu_t *cpu=&g_source_cpu[slot];
         n=ksnprintf(line,sizeof(line),"[CLOCKSOURCE_CPU] version=3 cpu=%u status=%u reason=%u features=%u physical=%llu registration=%llu registered=%u points=%u lower=%lld upper=%lld\n",
             slot,cpu->status,cpu->reason,cpu->features,(unsigned long long)cpu->physical,
@@ -344,4 +427,5 @@ void clocksource_report(void)
             if(n>0 && (size_t)n<sizeof(line))serial_write_all(line);
         }
     }
+    tsc_clocksource_report();
 }

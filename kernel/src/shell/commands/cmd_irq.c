@@ -243,7 +243,7 @@ static int irq_check(void)
              boot.failed_cpus || boot.runtime_ready_abort ||
              !boot.hpet_timer0_quiescent ||
              event.source != TIMER_CLOCKEVENT_BSP_LAPIC ||
-             event.period_us != 1000u || event.non_bsp_attempts ||
+             event.period_us != 1000u || event.non_bsp_attempts || event.identity_failures ||
              event.timestamp_regressions || hpet.stray_irqs ||
              !registry.initialized || !registry.controllers ||
              registry.prepared_routes < 1u))

@@ -31,7 +31,7 @@ void spin_unlock_irqrestore(spinlock_t *lock,irq_flags_t prior)
 }
 bool irq_is_enabled(void) { return (host_flags&512)!=0; }
 uint64_t physical_allocation_ceiling(void) { return UINT64_C(1)<<48; }
-uint64_t pmm_get_total_memory(void) { return UINT64_C(1)<<48; }
+uint64_t pmm_physical_span(void) { return UINT64_C(1)<<48; }
 bool pmm_is_frame_free(uint64_t address) { return address!=data_frame; }
 bool image_permissions_overlaps(const image_permissions_t *plan,uint64_t first,uint64_t bytes)
 { assert(plan==&g_image_permissions && bytes==4096);return first==0x2000; }

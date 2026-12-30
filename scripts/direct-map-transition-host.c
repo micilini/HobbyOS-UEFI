@@ -7,9 +7,9 @@
 static irq_flags_t flags=0x202;
 static unsigned locks,unlocks;
 irq_flags_t spin_lock_irqsave(spinlock_t *lock)
-{ assert(lock==&g_pmm_lock && !lock->locked);irq_flags_t saved=flags;flags&=~0x200;lock->locked=1;++locks;return saved; }
+{ assert(lock==&g_pmm_lock && !lock->word);irq_flags_t saved=flags;flags&=~0x200;lock->word=SPINLOCK_HELD;++locks;return saved; }
 void spin_unlock_irqrestore(spinlock_t *lock,irq_flags_t saved)
-{ assert(lock==&g_pmm_lock && lock->locked && !(flags&0x200));lock->locked=0;flags=saved;++unlocks; }
+{ assert(lock==&g_pmm_lock && lock->word && !(flags&0x200));lock->word=0;flags=saved;++unlocks; }
 static ram_map_plan_t plan;
 int main(void)
 {
@@ -35,7 +35,7 @@ int main(void)
     assert(!locks && g_bitmap_buffer==original && physical_allocation_ceiling()==0x100000000);
     g_bitmap.buffer=NULL;assert(!pmm_direct_map_activate(&plan));g_bitmap.buffer=original;
     assert(pmm_direct_map_activate(&plan));
-    assert(locks==unlocks && locks==1 && flags==0x202 && !g_pmm_lock.locked);
+    assert(locks==unlocks && locks==1 && flags==0x202 && !g_pmm_lock.word);
     assert((uintptr_t)g_bitmap_buffer==RAM_DIRECT_BASE+0x4000000 && g_bitmap.buffer==g_bitmap_buffer);
     assert((uintptr_t)g_reserved_bitmap_buffer==RAM_DIRECT_BASE+0x6000000 && g_reserved_bitmap.buffer==g_reserved_bitmap_buffer);
     assert(g_alloc_limit_frames==0x140000 && physical_allocation_ceiling()==0x140000000 &&

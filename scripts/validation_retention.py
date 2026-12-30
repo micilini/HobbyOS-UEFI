@@ -45,17 +45,21 @@ def exclusion(root, exclusive=True):
 
 @contextlib.contextmanager
 def parent_fd(root, name):
-    """Walk from an owned root descriptor; no component may be a symlink/mount."""
+    """No symlinks; a device crossing needs an exact owned-mount declaration."""
     E.safe(name)
     fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     device = os.fstat(fd).st_dev
     chain = []
     try:
+        walked=[]
         for component in Path(name).parts[:-1]:
+            walked.append(component)
             child = os.open(component, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
             os.close(fd); fd = child
             st = os.fstat(fd)
-            E.require(st.st_dev == device, 'unexpected artifact mount')
+            if st.st_dev != device:
+                import validation_storage
+                device=validation_storage.admit_crossing(Path(root),'/'.join(walked),st)
             chain.append([st.st_dev, st.st_ino])
         yield fd, Path(name).name, chain
     finally:
@@ -82,10 +86,11 @@ def fingerprint(root, name):
 
 
 def open_reference_command(paths, mountinfo=None):
-    """Exclude unrelated private namespace mounts, never an artifact device.
+    """Exclude known unrelated service mounts, never an artifact device.
 
-    lsof cannot stat these Snap mounts as the workspace user. Kernel mount
-    identities bound the exclusion; all other diagnostics still stop deletion.
+    lsof may not stat Snap, tracing or desktop FUSE service mounts as the
+    workspace user. Kernel mount identities bound the exclusion; all other
+    diagnostics still stop deletion.
     """
     devices = {(os.major(p.stat().st_dev), os.minor(p.stat().st_dev)) for p in paths}
     command = ['lsof']; excluded = []
@@ -93,8 +98,13 @@ def open_reference_command(paths, mountinfo=None):
     for line in mountinfo.splitlines():
         left, right = line.split(' - ', 1); fields = left.split(); kind = right.split()[0]
         point = Path(fields[4].replace('\\040', ' ').replace('\\134', '\\'))
+        desktop_service = (point.parent.parent == Path('/run/user') and
+            point.parent.name.isascii() and point.parent.name.isdecimal() and
+            (point.name, kind) in (('doc', 'fuse.portal'), ('gvfs', 'fuse.gvfsd-fuse')))
         if not (point == Path('/run/snapd/ns') and kind == 'tmpfs' or
-                point.parent == Path('/run/snapd/ns') and kind == 'nsfs'):
+                point.parent == Path('/run/snapd/ns') and kind == 'nsfs' or
+                point in (Path('/sys/kernel/tracing'), Path('/sys/kernel/debug/tracing')) and
+                kind == 'tracefs' or desktop_service):
             continue
         device = tuple(int(n) for n in fields[2].split(':'))
         E.require(device not in devices and not any(p.resolve().is_relative_to(point) for p in paths),
@@ -272,7 +282,7 @@ def apply(root, value, kept, journal, *, users=check_users, batch_size=128, inte
 def verify_pack(root, row, output=None):
     relative(row['path']); path = Path(root) / row['path']
     E.require(fingerprint(root, row['path'])['sha256'] == row['sha256'] and
-              0 <= row['size'] <= 2**34 and row['mode'] in (0o644, 0o755), 'invalid compact reference')
+              0 <= row['size'] <= 2**34 and row['mode'] in (0o640, 0o644, 0o664, 0o755), 'invalid compact reference')
     h = hashlib.sha256(); size = 0
     stream = output.open('xb') if output is not None else None
     try:

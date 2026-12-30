@@ -1,3 +1,4 @@
+#include "lock_validator.h"
 #include "panic.h"
 #if defined(HOBBYOS_IRQ_LATENCY) && HOBBYOS_IRQ_LATENCY
 #include "irq_latency.h"
@@ -218,12 +219,11 @@ static assertion_task_identity_t assertion_capture_task_identity(void)
 {
     assertion_task_identity_t identity = {0};
     irq_flags_t flags = irq_save();
-    task_t *task = get_current_task();
-    if (task && task->id != TASK_ID_INVALID &&
-        task->lifecycle_generation != 0)
+    task_handle_t task;
+    if (scheduler_emergency_task_handle(&task))
     {
-        identity.id = task->id;
-        identity.generation = task->lifecycle_generation;
+        identity.id = task.id;
+        identity.generation = task.lifecycle_generation;
         identity.valid = 1;
     }
     irq_restore(flags);
@@ -1105,6 +1105,7 @@ static void panic_emit_exception(const char *title, uint8_t vector,
     uint32_t timeout = __atomic_load_n(&g_panic_timeout_seconds,
                                        __ATOMIC_ACQUIRE);
     panic_emit_owner(&identity, origin, action, timeout);
+    lock_validator_panic_report();
 
 #if defined(HOBBYOS_PANIC_TEST) && defined(HOBBYOS_PANIC_NEGATIVE_LOCK_WAIT)
     if (g_panic_test_state.console_lock_addr)
@@ -1254,14 +1255,12 @@ static void panic_test_hold_locks(uint32_t slot, uint32_t mask)
                      __ATOMIC_RELAXED);
     __atomic_store_n(&g_panic_test_state.console_lock_value,
                      (mask & PANIC_TEST_LOCK_CONSOLE)
-                         ? __atomic_load_n(&console_lock->locked,
-                                           __ATOMIC_RELAXED)
+                         ? spinlock_occupied(console_lock)
                          : 0,
                      __ATOMIC_RELAXED);
     __atomic_store_n(&g_panic_test_state.clock_lock_value,
                      (mask & PANIC_TEST_LOCK_CLOCK)
-                         ? __atomic_load_n(&clock_lock->locked,
-                                           __ATOMIC_RELAXED)
+                         ? spinlock_occupied(clock_lock)
                          : 0,
                      __ATOMIC_RELAXED);
     serial_write_all("[PANIC_TEST][LOCK_HELD] peer_slot=");

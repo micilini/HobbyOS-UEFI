@@ -1,3 +1,4 @@
+#include "../smp/cpu_local.h"
 #include "protection_probe.h"
 #include "image_walk.h"
 #include "paging.h"
@@ -61,7 +62,7 @@ static bool stack_owner(void *context,const stack_owner_view_t *v)
 bool protection_probe_fixup(InterruptFrame *frame,uint64_t address,uint64_t error)
 {
     cpu_slot_t slot;uint32_t apic;
-    if (!frame || !__atomic_load_n(&g_active,__ATOMIC_ACQUIRE) || !smp_current_cpu_slot(&slot) ||
+    if (!frame || !__atomic_load_n(&g_active,__ATOMIC_ACQUIRE) || !cpu_local_emergency_slot(&slot) ||
         slot>=HOBBYOS_MAX_CPUS || !cpu_local_arch_id(&apic)) return false;
     unsigned selected=__atomic_load_n(&g_active_attempt[slot],__ATOMIC_ACQUIRE);
     if (!selected || selected>PROTECTION_ATTEMPTS) return false;
@@ -77,7 +78,7 @@ bool protection_probe_execute(const cpu_request_spec_t *spec,cpu_request_sample_
 {
     cpu_slot_t slot;uint32_t apic,a,b,c,d;
     if (!spec || !sample || spec->operation!=CPU_REQUEST_PROTECTION || spec->interval.pages ||
-        !__atomic_load_n(&g_active,__ATOMIC_ACQUIRE) || !smp_current_cpu_slot(&slot) ||
+        !__atomic_load_n(&g_active,__ATOMIC_ACQUIRE) || !cpu_local_current_slot(&slot) ||
         slot>=HOBBYOS_MAX_CPUS || slot!=sample->slot || !cpu_local_arch_id(&apic) ||
         apic!=sample->apic || apic!=spec->apic[slot] || spec->root!=g_expected_root ||
         !spec->generation || g_results[slot].generation || !cpu_get_cpuid_count(0x80000001,0,&a,&b,&c,&d)) return false;
@@ -158,9 +159,9 @@ int protection_probe_run(void)
         __atomic_store_n(&g_active,1,__ATOMIC_RELEASE);
         result=cpu_request_run(CPU_REQUEST_PROTECTION,&interval);
     }
-    unsigned expected=g_cpu_count==32 ? UINT32_MAX : (g_cpu_count && g_cpu_count<32 ? (1u<<g_cpu_count)-1 : 0);
+    unsigned expected=smp_low_mask(g_cpu_count);
     ok=ok && result.status==CPU_REQUEST_OK && result.requested==expected && expected &&
-        result.acknowledged==expected && !result.missing && !result.failed && !result.send_failed;
+        result.target_count==g_cpu_count && cpu_request_complete(&result);
     if (result.status!=CPU_REQUEST_OK) {
         /* Claimed late handlers retain every operand and result slot. */
         g_quarantined=true;

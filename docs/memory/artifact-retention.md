@@ -1,4 +1,39 @@
+## 2026-10-16 UTC — One-time compact replacement authorized
+
+The maintainer explicitly authorized removing old `backups/` contents after
+preparing the final compact device-mapping handoff. For this replacement only,
+that instruction supersedes the default requirement below to retain every old
+archive locally. Preserve selected source identities, authentic Git objects,
+functional replay closure, diagnostic reports, failures and the decision; verify
+the new archive with original roots inaccessible before deleting superseded
+copies. Check active users, mounts and linked-worktree changes. Keep a retirement
+inventory and report actual free-space change. Do not delete the new delivery,
+the primary checkout or data outside the authorized directory. Declare omitted
+raw data retired rather than claiming continued LOCAL_ONLY availability. This
+exception does not weaken native predicates or authorize routine future deletion.
+
 # Bounded validation artifacts
+
+## Review delivery
+
+Create final review ZIPs and their SHA-256, verification report, receipt and
+instruction copy in a fresh timestamped directory under the actual repository's
+ignored `backups/` directory. Temporary staging may use another owned location;
+the verified final delivery must remain under `backups/`. The existing
+`scripts/package-memory-review.py` entry point enforces this output location.
+
+For a compact re-delivery, preserve the original full archive, source checkpoints,
+raw evidence and physical-reference candidates. Prefer lossless deduplication
+and a dependency-based selection. State each offline predicate's included inputs,
+omissions, command and actual result as `FULL_REPLAY`, `PARTIAL_REPLAY`,
+`LOCAL_ONLY` or `NOT_REPLAYED`. An expected hash does not supply omitted bytes.
+Re-extract and replay the declared scope with original project roots inaccessible.
+An attachment problem alone does not require new QEMU or physical execution.
+
+Keep the tested implementation commit distinct from any later packaging-only
+commit and include its exact source tree in the review. Packaging changes do not
+inherit execution credit for a new source manifest. Executor success and delivery
+availability remain separate from maintainer review and approval.
 
 Artifact retirement is independent of acceptance. The current source checkpoint,
 approved source/scope inputs, named candidates, reusable raw proofs, causal

@@ -15,14 +15,14 @@ void serial_write_all(const char *text) { assert(text); }
 irq_flags_t spin_lock_irqsave(spinlock_t *lock)
 {
     irq_flags_t saved = host_flags; host_flags &= ~UINT64_C(512);
-    assert(!pthread_mutex_lock(&mutex)); assert(lock == &g_pmm_lock && !lock->locked);
-    lock->locked=1; return saved;
+    assert(!pthread_mutex_lock(&mutex)); assert(lock == &g_pmm_lock && !lock->word);
+    lock->word=SPINLOCK_HELD; return saved;
 }
 void spin_unlock_irqrestore(spinlock_t *lock, irq_flags_t flags)
 {
-    assert(lock==&g_pmm_lock && lock->locked && !(host_flags&512));
+    assert(lock==&g_pmm_lock && lock->word && !(host_flags&512));
     if (writer && g_pmm_observation_count) ++concurrent_writes;
-    lock->locked=0; assert(!pthread_mutex_unlock(&mutex)); host_flags=flags;
+    lock->word=0; assert(!pthread_mutex_unlock(&mutex)); host_flags=flags;
 }
 static void *worker(void *argument)
 {

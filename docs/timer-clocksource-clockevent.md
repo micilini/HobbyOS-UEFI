@@ -1,9 +1,10 @@
 # HPET clocksource and BSP LAPIC clockevent
 
 HobbyOS deliberately separates reading time from generating timer events. The
-HPET main counter is the monotonic clocksource. Every CPU retains its calibrated
-1000 us periodic LAPIC timer for local accounting and preemption. Only the BSP
-LAPIC tick advances the global software-timer queue and service polling.
+boot-qualified monotonic provider supplies timestamps. HPET remains the
+bootstrap and reference clock. Each ready CPU uses its 1000 us local LAPIC
+tick for accounting, preemption and its own software timers. The BSP owns
+global maintenance and deferred polling.
 
 This design follows the clocksource/clockevent separation used by mature x86
 kernels as a principle. It is not a line-by-line port of Linux HPET or APIC
@@ -18,16 +19,17 @@ HPET main counter
 
 LAPIC timer on every discovered CPU, period 1000 us
   -> local scheduler accounting and preemption
+  -> local software timer service after runtime readiness
 
 LAPIC timer on the BSP
   -> the single global clockevent
-  -> software timer polling
   -> shell/xHCI deferred polling after service release
 ```
 
 The invariant is one active global clockevent with source `BSP_LAPIC`.
-Non-BSP CPUs never enter the global polling path. Both the explicit owner
-branch in the LAPIC handler and the clockevent API validate this rule.
+Non-BSP CPUs never enter the global polling path. The clockevent
+checks the caller against the executing slot and physical APIC before
+the BSP-only global branch. See concurrency/per-cpu-timers.md.
 
 ## HPET Timer0 quiescence
 
@@ -130,7 +132,7 @@ records the discovered BSP slot and the fixed 1000 us period.
 quiescence before publishing the sole global clockevent.
 
 The LAPIC handler reads `clock_monotonic_ns()` once and reuses that timestamp
-for accounting and the BSP clockevent. `timers_poll_at(now_ms)` preserves the
+for accounting, local timer service and BSP maintenance. `timers_poll_at(now_ms)` preserves the
 existing timer claim, cancellation, wait-generation, task-reference, wake,
 callback, and reaper contracts without a second HPET read.
 `timer_run_deferred_at(now_ms)` similarly reuses the timestamp and remains
@@ -146,10 +148,10 @@ reported by `irq boot`; no per-tick logging occurs.
 APs retain the interrupt barrier with IF clear. After BSP clockevent
 activation and the BSP voluntary scheduler handoff, each AP activates and
 proves its own LAPIC timer, attaches its bootstrap context outside hard IRQ,
-enables its local preemption gate, and publishes runtime readiness. AP LAPIC
-ticks perform local accounting/preemption only.
+enables its local preemption gate, and publishes runtime readiness. Each qualified AP tick
+can then dispatch local timers.
 
-Software timers can advance once the clockevent is active. Keyboard delivery,
+Software timers require global activation and local readiness. Keyboard delivery,
 shell cursor work, xHCI polling, and other external services remain unavailable
 until all discovered CPUs are runtime-ready and `SERVICES_ACTIVE` is
 published.
@@ -157,7 +159,7 @@ published.
 ## Diagnostics and limits
 
 `irq check` proves HPET clocksource availability, Timer0 quiescence, the sole
-BSP LAPIC clockevent, a 1000 us period, zero early/non-BSP ticks, zero timestamp
+BSP LAPIC clockevent, a 1000 us period, zero early or foreign global ticks, zero timestamp
 regressions, zero stray HPET IRQs, and the existing controller, route, CPU,
 handoff, preemption, and journal contracts. `irq boot`, `irq controllers`, and
 `irq routes` expose the corresponding read-only snapshots.

@@ -8,6 +8,13 @@
 #include "../kernel/src/core/scheduler.h"
 #include "../kernel/src/core/spinlock.h"
 #include "../kernel/src/memory/kernel_stack.h"
+#ifdef HOBBYOS_REGISTRY_ACCOUNTING_ADAPTER
+#include "../kernel/src/core/task_registry.h"
+#endif
+#ifdef HOBBYOS_TASK_STATE_ADAPTER
+#include "../kernel/src/core/task_state.h"
+typedef struct { irq_flags_t flags; task_state_guard_t state; } scheduler_task_transaction_t;
+#endif
 
 #ifndef ASSERT_TASK_GENERATION_OFFSET
 #define ASSERT_TASK_GENERATION_OFFSET 184u
@@ -20,6 +27,11 @@ _Static_assert(offsetof(task_t,lifecycle_generation)==ASSERT_TASK_GENERATION_OFF
 #define TASK_REAPER_BATCH_MAX 16u
 #define TEST_REAP_HOLD_MAX 16
 #define TASK_REAP_EXPECTED_MASK ((uint64_t)TASK_REAP_DEFER_TEST_HOLD|TASK_REAP_DEFER_ON_CPU|TASK_REAP_DEFER_CURRENT|TASK_REAP_DEFER_TIMER_REFS)
+#ifdef HOBBYOS_REGISTRY_ACCOUNTING_ADAPTER
+#undef TASK_REAP_EXPECTED_MASK
+#define TASK_REAP_EXPECTED_MASK ((uint64_t)TASK_REAP_DEFER_TEST_HOLD|TASK_REAP_DEFER_ON_CPU|TASK_REAP_DEFER_CURRENT|TASK_REAP_DEFER_TIMER_REFS|TASK_REAP_DEFER_REGISTRY_REFS)
+static bool registry_held;
+#endif
 #define TASK_REAP_POLICY_MASK ((uint64_t)TASK_REAP_DEFER_GRACE)
 static spinlock_t g_scheduler_lock;
 static struct list_head g_all_tasks;
@@ -44,63 +56,186 @@ static unsigned task_index(const task_t *task)
 static unsigned handle_index(stack_handle_t h)
 { CHECK(h.slot>=128 && h.slot<128+HOST_TASKS && h.generation==7);return h.slot-128; }
 static void *kmalloc(size_t bytes)
-{ CHECK(!g_scheduler_lock.locked && bytes==sizeof(task_t));if(failure==TASK_ALLOC)return NULL;CHECK(allocated<HOST_TASKS);return &tasks[allocated++]; }
+{ CHECK(!g_scheduler_lock.word && bytes==sizeof(task_t));if(failure==TASK_ALLOC)return NULL;CHECK(allocated<HOST_TASKS);return &tasks[allocated++]; }
 static void kfree(void *p)
-{ unsigned i=task_index(p);CHECK(!g_scheduler_lock.locked && !owners[i].freed && (!owners[i].acquired || owners[i].released));owners[i].freed=true;++freed; }
+{ unsigned i=task_index(p);CHECK(!g_scheduler_lock.word && !owners[i].freed && (!owners[i].acquired || owners[i].released));
+#ifdef HOBBYOS_TASK_STATE_ADAPTER
+  CHECK(!tasks[i].state_lock_ready && !tasks[i].state_lock.word && !tasks[i].registry_references);
+#endif
+  owners[i].freed=true;++freed; }
 static void thread_wrapper(void) { CHECK(false); }
 static void entry(void *arg) { (void)arg;CHECK(false); }
-static void serial_write_all(const char *s) { (void)s;CHECK(!g_scheduler_lock.locked); }
-static void serial_write_hex64_all(uint64_t value) { (void)value;CHECK(!g_scheduler_lock.locked); }
-static void sched_serial_dec(uint64_t value) { (void)value;CHECK(!g_scheduler_lock.locked); }
+static void serial_write_all(const char *s) { (void)s;CHECK(!g_scheduler_lock.word); }
+static void serial_write_hex64_all(uint64_t value) { (void)value;CHECK(!g_scheduler_lock.word); }
+static void sched_serial_dec(uint64_t value) { (void)value;CHECK(!g_scheduler_lock.word); }
 const char *scheduler_task_exit_reason_to_string(task_exit_reason_t reason) { (void)reason;return "hosted"; }
 void kpanic(const char *s) { panic_reason=s;CHECK(expected_panic);longjmp(panic_return,1); }
 irq_flags_t spin_lock_irqsave(spinlock_t *lock)
-{ CHECK(lock==&g_scheduler_lock && !lock->locked);irq_flags_t old=host_if;host_if=false;lock->locked=1;return old; }
+{ CHECK(lock==&g_scheduler_lock && !lock->word);irq_flags_t old=host_if;host_if=false;lock->word=SPINLOCK_HELD;return old; }
 void spin_unlock_irqrestore(spinlock_t *lock,irq_flags_t old)
 {
-    CHECK(lock==&g_scheduler_lock && lock->locked);lock->locked=0;host_if=old;
+    CHECK(lock==&g_scheduler_lock && lock->word);lock->word=0;host_if=old;
     if(mutate_after_claim && tasks[0].reap_claimed){tasks[0].on_cpu=1;mutate_after_claim=false;}
 }
+#ifdef HOBBYOS_TASK_STATE_ADAPTER
+irq_flags_t irq_save(void) { irq_flags_t old=host_if;host_if=false;return old; }
+void irq_restore(irq_flags_t flags)
+{
+    CHECK(!g_scheduler_lock.word && !registry_held);host_if=flags;
+    if(mutate_after_claim && tasks[0].reap_claimed){tasks[0].on_cpu=1;mutate_after_claim=false;}
+}
+void spin_lock(spinlock_t *lock)
+{ CHECK(!host_if && lock==&g_scheduler_lock && !lock->word);lock->word=SPINLOCK_HELD; }
+void spin_unlock(spinlock_t *lock)
+{ CHECK(!host_if && lock==&g_scheduler_lock && lock->word);lock->word=0; }
+/* State locks are a controlled boundary here, as is the registry. Their actual
+ * implementations and threaded transfer/claim tests are compiled separately. */
+task_state_result_t task_state_init(task_t *task)
+{
+    CHECK(!host_if && !task->state_lock_ready && task->id && task->lifecycle_generation);
+    task->state_lock_ready=1;task->state_lock_lifecycle=task->lifecycle_generation;return TASK_STATE_OK;
+}
+task_state_result_t task_state_enter(task_t *task,task_handle_t handle,bool nonblocking,task_state_guard_t *guard)
+{
+    CHECK(!host_if && !g_scheduler_lock.word && !registry_held && !nonblocking &&
+          task->state_lock_ready && !task->state_lock.word && task->id==handle.id &&
+          task->lifecycle_generation==handle.lifecycle_generation);
+    task->state_lock.word=SPINLOCK_HELD;*guard=(task_state_guard_t){.task=task,.handle=handle,.active=1};return TASK_STATE_OK;
+}
+task_state_result_t task_state_leave(task_state_guard_t *guard)
+{
+    CHECK(!host_if && !g_scheduler_lock.word && !registry_held && guard->active && guard->task->state_lock.word);
+    guard->task->state_lock.word=0;guard->active=0;return TASK_STATE_OK;
+}
+task_state_result_t task_state_destroy(task_t *task)
+{
+    CHECK(!host_if && !g_scheduler_lock.word && task->state_lock_ready && !task->state_lock.word &&
+          !task->registry_registered && !task->registry_references && !task->on_cpu);
+    task->state_lock_ready=0;return TASK_STATE_OK;
+}
+#endif
 bool kernel_stack_acquire(stack_handle_t *h,void **base)
 {
-    CHECK(!g_scheduler_lock.locked && allocated);if(failure==STACK_ALLOC)return false;
+    CHECK(!g_scheduler_lock.word && allocated);if(failure==STACK_ALLOC)return false;
     unsigned i=allocated-1;CHECK(!owners[i].acquired);owners[i].acquired=true;
     *h=(stack_handle_t){.generation=7,.slot=128+i};*base=payloads[i];return true;
 }
 bool kernel_stack_bind_task(stack_handle_t h,uint64_t id,uint64_t life,const char *name)
 {
-    unsigned i=handle_index(h);CHECK(g_scheduler_lock.locked && !host_if && owners[i].acquired && !owners[i].published && id && life && name[0]);
+    unsigned i=handle_index(h);CHECK(g_scheduler_lock.word && !host_if && owners[i].acquired && !owners[i].published && id && life && name[0]);
     if(failure==BIND)return false;
     owners[i].bound=true;owners[i].id=id;owners[i].life=life;return true;
 }
 bool kernel_stack_publish(stack_handle_t h)
 {
-    unsigned i=handle_index(h);CHECK(g_scheduler_lock.locked && owners[i].bound && tasks[i].registry_registered && tasks[i].queue_membership!=TASK_QUEUE_NONE);
+    unsigned i=handle_index(h);CHECK(g_scheduler_lock.word && owners[i].bound && tasks[i].registry_registered && tasks[i].queue_membership!=TASK_QUEUE_NONE);
     if(failure==PUBLISH)return false;
     owners[i].published=true;++published;return true;
 }
 void kernel_stack_discard(stack_handle_t h)
 {
-    unsigned i=handle_index(h);CHECK(!g_scheduler_lock.locked && !owners[i].published && owners[i].acquired && !owners[i].released && !tasks[i].registry_registered);
+    unsigned i=handle_index(h);CHECK(!g_scheduler_lock.word && !owners[i].published && owners[i].acquired && !owners[i].released && !tasks[i].registry_registered);
     owners[i].released=true;++discarded;
 }
 void kernel_stack_retire(stack_handle_t h,uint64_t id,uint64_t life)
 {
-    unsigned i=handle_index(h);CHECK(host_if && !g_scheduler_lock.locked && owners[i].published && !owners[i].released &&
+    unsigned i=handle_index(h);CHECK(host_if && !g_scheduler_lock.word && owners[i].published && !owners[i].released &&
         id==owners[i].id && life==owners[i].life && tasks[i].reap_claimed && !tasks[i].registry_registered && !tasks[i].on_cpu);
     if(failure==RETIRE)kpanic("HOSTED retirement remains quarantined");
     owners[i].released=true;++retired;
 }
+#ifdef HOBBYOS_REGISTRY_ACCOUNTING_ADAPTER
+/* Registry is a controlled boundary in this stack-adapter suite. Its actual
+ * lifetime implementation has a separate threaded, source-bound C suite. */
+static task_registry_guard_t scheduler_registry_enter(void)
+{
+#ifdef HOBBYOS_TASK_STATE_ADAPTER
+  CHECK(!registry_held);irq_flags_t flags=irq_save();registry_held=true;return (task_registry_guard_t){.irq_flags=flags,.active=1};
+#else
+  CHECK(g_scheduler_lock.word && !host_if && !registry_held);registry_held=true;return (task_registry_guard_t){.active=1};
+#endif
+}
+static void scheduler_registry_leave(task_registry_guard_t *guard)
+{ CHECK(registry_held && guard->active);registry_held=false;guard->active=0;
+#ifdef HOBBYOS_TASK_STATE_ADAPTER
+  host_if=guard->irq_flags;
+#else
+  CHECK(g_scheduler_lock.word);
+#endif
+}
+static void scheduler_registry_require(task_registry_result_t result)
+{ CHECK(result==TASK_REGISTRY_OK); }
+struct list_head *task_registry_head(const task_registry_guard_t *guard)
+{ CHECK(registry_held && guard->active);return &g_all_tasks; }
+task_registry_result_t task_registry_identify(const task_registry_guard_t *guard,task_t *task)
+{
+    CHECK(registry_held && guard->active && !task->registry_registered);
+    if(!g_next_task_id || !g_next_lifecycle_generation)return TASK_REGISTRY_OVERFLOW;
+    task->id=g_next_task_id++;task->lifecycle_generation=g_next_lifecycle_generation++;
+    return TASK_REGISTRY_OK;
+}
+task_registry_result_t task_registry_publish(const task_registry_guard_t *guard,task_t *task)
+{
+    CHECK(registry_held && guard->active && g_scheduler_lock.word && owners[task_index(task)].bound);
+    if(failure==REGISTRY)return TASK_REGISTRY_CAPACITY;
+    CHECK(!task->registry_registered && !task->registry_references);
+    list_add_tail(&task->registry_list,&g_all_tasks);task->registry_registered=1;return TASK_REGISTRY_OK;
+}
+task_registry_result_t task_registry_unpublish(const task_registry_guard_t *guard,task_t *task)
+{
+    CHECK(registry_held && guard->active && task->registry_registered && !task->registry_references);
+    list_del(&task->registry_list);list_init(&task->registry_list);task->registry_registered=0;return TASK_REGISTRY_OK;
+}
+task_registry_result_t task_registry_claim(const task_registry_guard_t *guard,task_t *task)
+{
+    CHECK(registry_held && guard->active && !task->reap_claimed && !task->registry_references);
+    CHECK(task->registry_ref_acquires==task->registry_ref_releases);
+    task->reap_claimed=1;return task_registry_unpublish(guard,task);
+}
+#ifdef HOBBYOS_TASK_STATE_ADAPTER
+task_registry_result_t task_registry_stats_locked(const task_registry_guard_t *guard,task_registry_stats_t *out)
+{
+    CHECK(registry_held && guard->active);memset(out,0,sizeof(*out));struct list_head *node;
+    list_for_each(node,&g_all_tasks) { ++out->count; }
+    return TASK_REGISTRY_OK;
+}
+task_registry_result_t task_registry_get(task_handle_t handle,task_registry_reference_t *out)
+{
+    CHECK(!registry_held);task_registry_guard_t guard=scheduler_registry_enter();struct list_head *node;
+    task_t *found=NULL;
+    list_for_each(node,&g_all_tasks){task_t *task=list_entry(node,task_t,registry_list);if(task->id==handle.id){found=task;break;}}
+    CHECK(found && found->lifecycle_generation==handle.lifecycle_generation && !found->reap_claimed);
+    ++found->registry_references;++found->registry_ref_acquires;*out=(task_registry_reference_t){found,handle};
+    scheduler_registry_leave(&guard);return TASK_REGISTRY_OK;
+}
+static void scheduler_reference_put(task_registry_reference_t *reference)
+{
+    CHECK(reference->task && reference->task->registry_references && !g_scheduler_lock.word &&
+          !reference->task->state_lock.word && !registry_held);
+    --reference->task->registry_references;++reference->task->registry_ref_releases;
+    *reference=(task_registry_reference_t){0};
+}
+task_registry_result_t task_registry_claim_reference(const task_registry_guard_t *guard,task_registry_reference_t *reference)
+{
+    task_t *task=reference->task;
+    CHECK(registry_held && guard->active && g_scheduler_lock.word && task->state_lock.word &&
+          task->registry_references==1 && task->registry_ref_acquires==task->registry_ref_releases+1);
+    --task->registry_references;++task->registry_ref_releases;*reference=(task_registry_reference_t){0};
+    return task_registry_claim(guard,task);
+}
+#endif
+#else
 static bool registry_add_locked(task_t *t)
 {
-    CHECK(g_scheduler_lock.locked && owners[task_index(t)].bound);
+    CHECK(g_scheduler_lock.word && owners[task_index(t)].bound);
     if(failure==REGISTRY)return false;
     list_add_tail(&t->registry_list,&g_all_tasks);t->registry_registered=1;return true;
 }
 static bool registry_remove_locked(task_t *t)
-{ CHECK(g_scheduler_lock.locked && t->registry_registered);list_del(&t->registry_list);list_init(&t->registry_list);t->registry_registered=0;return true; }
+{ CHECK(g_scheduler_lock.word && t->registry_registered);list_del(&t->registry_list);list_init(&t->registry_list);t->registry_registered=0;return true; }
+#endif
 static bool enqueue_task_locked(task_t *t)
-{ CHECK(g_scheduler_lock.locked && t->registry_registered);if(failure==QUEUE)return false;t->queue_membership=TASK_QUEUE_RUNQ_NORMAL;return true; }
+{ CHECK(g_scheduler_lock.word && t->registry_registered);if(failure==QUEUE)return false;t->queue_membership=TASK_QUEUE_RUNQ_NORMAL;return true; }
 static uint8_t task_is_current_locked(task_t *t,uint32_t *cpu)
 { (void)t;if(cpu)*cpu=0;return current; }
 uint64_t timer_get_uptime_ms(void) { return 10000; }
@@ -114,6 +249,9 @@ static task_create_options_t options(void)
 static void reset(void)
 {
     ++cases;memset(tasks,0,sizeof(tasks));memset(owners,0,sizeof(owners));memset(payloads,0xcc,sizeof(payloads));
+#ifdef HOBBYOS_REGISTRY_ACCOUNTING_ADAPTER
+    registry_held=false;
+#endif
     memset(&g_scheduler_lock,0,sizeof(g_scheduler_lock));memset(&g_reaper_stats,0,sizeof(g_reaper_stats));
     memset(g_test_reap_hold_ids,0,sizeof(g_test_reap_hold_ids));list_init(&g_all_tasks);
     allocated=freed=discarded=retired=published=0;g_next_task_id=41;g_next_lifecycle_generation=73;
@@ -144,7 +282,7 @@ static void creation_failures(void)
     for(enum failure f=TASK_ALLOC;f<=QUEUE;++f)for(unsigned irq=0;irq<2;++irq){
         reset();failure=f;host_if=irq;task_create_options_t opt=options();opt.test_reap_hold=1;task_handle_t out={9,9};
         CHECK(!thread_create_ex_handle(entry,NULL,&opt,&out));CHECK(!out.id && !out.lifecycle_generation);
-        CHECK(!published && !g_scheduler_lock.locked && host_if==irq && list_empty(&g_all_tasks));
+        CHECK(!published && !g_scheduler_lock.word && host_if==irq && list_empty(&g_all_tasks));
         CHECK(freed==allocated && discarded==(f>STACK_ALLOC));
         for(unsigned i=0;i<TEST_REAP_HOLD_MAX;++i)CHECK(!g_test_reap_hold_ids[i]);
     }
@@ -179,7 +317,7 @@ static void reaper_decisions(void)
         if(which==0)payloads[0][511]=0;else if(which==1)t->rsp=(uintptr_t)t->stack_base+511;
         else if(which==2)t->cleanup_done=0;else if(which==3)mutate_after_claim=true;else failure=RETIRE;
         if(!setjmp(panic_return)){scheduler_reap_zombies(3000);CHECK(false);}
-        CHECK(!retired && !freed && !owners[0].released && !g_scheduler_lock.locked && host_if);
+        CHECK(!retired && !freed && !owners[0].released && !g_scheduler_lock.word && host_if);
         CHECK(strstr(panic_reason,which<3?"structural":which==3?"claimed invariant":"quarantined"));
         if(which==4)CHECK(g_reaper_stats.free_inflight==1 && !g_reaper_stats.reaped);
     }
@@ -187,5 +325,30 @@ static void reaper_decisions(void)
 int main(void)
 {
     creation_failures();reaper_decisions();CHECK(cases==26 && checks>300000);
+#ifdef HOBBYOS_REGISTRY_ACCOUNTING_ADAPTER
+    reset();create_ok();zombie(&tasks[0]);
+    tasks[0].registry_references=1;tasks[0].registry_ref_acquires=1;
+    CHECK(!scheduler_reap_zombies(3000) && !retired && !freed && tasks[0].registry_registered);
+    CHECK(g_reaper_stats.deferred_registry_ref==1 && !g_reaper_stats.deferred_structural);
+    tasks[0].registry_references=0;
+#ifdef HOBBYOS_TASK_STATE_ADAPTER
+    /* The actual reaper acquired and released its own observation reference.
+     * Release only the fixture's remaining external reference. */
+    ++tasks[0].registry_ref_releases;
+#else
+    tasks[0].registry_ref_releases=1;
+#endif
+    CHECK(scheduler_reap_zombies(3000)==1 && retired==1 && freed==1);
+    reset();create_ok();zombie(&tasks[0]);tasks[0].registry_ref_acquires=1;expected_panic=true;
+    if(!setjmp(panic_return)){scheduler_reap_zombies(3000);CHECK(false);}
+    CHECK(strstr(panic_reason,"structural") && !retired && !freed && !registry_held && !g_scheduler_lock.word);
+    CHECK(cases==28);
+#ifdef HOBBYOS_TASK_STATE_ADAPTER
+    puts("STACK_SCHEDULER_HOST status=PASS source_adapters=2 cases=28 capacity=16384 canary=512 privileged_boundaries=HOSTED registry_boundary=HOSTED state_boundary=HOSTED");return 0;
+#else
+    puts("STACK_SCHEDULER_HOST status=PASS source_adapters=2 cases=28 capacity=16384 canary=512 privileged_boundaries=HOSTED registry_boundary=HOSTED");return 0;
+#endif
+#else
     puts("STACK_SCHEDULER_HOST status=PASS source_adapters=2 cases=26 capacity=16384 canary=512 privileged_boundaries=HOSTED");return 0;
+#endif
 }

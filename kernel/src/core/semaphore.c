@@ -18,7 +18,7 @@ typedef struct
     uint64_t callback_inflight;
 } sem_test_observer_t;
 
-static spinlock_t g_sem_test_observer_lock;
+static spinlock_t g_sem_test_observer_lock = SPINLOCK_INITIALIZER(LOCK_CLASS_SEM_OBSERVER);
 static sem_test_observer_t g_sem_test_observer;
 
 static bool task_handle_valid(task_handle_t handle)
@@ -143,9 +143,9 @@ static void sem_test_notify_after_prepare(
 void sem_init(semaphore_t *sem, int initial_count)
 {
     if (!sem) return;
+    spinlock_init_named(&sem->lock, LOCK_CLASS_SEMAPHORE);
     sem->count = initial_count < 0 ? 0 : initial_count;
     wait_queue_init(&sem->wait_queue);
-    spinlock_init(&sem->lock);
 }
 
 bool sem_try_wait(semaphore_t *sem)
@@ -162,6 +162,14 @@ task_wait_result_t sem_wait_interruptible(semaphore_t *sem)
 {
     if (!sem) return TASK_WAIT_RESULT_ERROR;
     for (;;) {
+        scheduler_wait_admission_t admission;
+#ifdef HOBBYOS_SYNC_NEGATIVE_OLD_SEM_GAP
+        const uint32_t object_references = 0;
+#else
+        const uint32_t object_references = 1;
+#endif
+        if (!scheduler_wait_admit(&admission, object_references))
+            return TASK_WAIT_RESULT_ERROR;
         irq_flags_t flags = spin_lock_irqsave(&sem->lock);
         if (sem->count > 0) {
             sem->count--;
@@ -181,13 +189,13 @@ task_wait_result_t sem_wait_interruptible(semaphore_t *sem)
         (void)scheduler_current_task_handle(&event.task);
         sem_test_notify_after_prepare(&event);
         if (scheduler_prepare_block_interruptible(&sem->wait_queue, TASK_BLOCKED,
-                                     TASK_WAIT_SEMAPHORE, (uintptr_t)sem, &token) != SCHED_BLOCK_PREPARED) {
+                                     TASK_WAIT_SEMAPHORE, (uintptr_t)sem, &token, &admission) != SCHED_BLOCK_PREPARED) {
             irq_restore(flags); return TASK_WAIT_RESULT_ERROR;
         }
 #else
         scheduler_block_prepare_result_t prepared = scheduler_prepare_block_interruptible(
                                      &sem->wait_queue, TASK_BLOCKED,
-                                     TASK_WAIT_SEMAPHORE, (uintptr_t)sem, &token);
+                                     TASK_WAIT_SEMAPHORE, (uintptr_t)sem, &token, &admission);
         if (prepared != SCHED_BLOCK_PREPARED) {
             spin_unlock_irqrestore(&sem->lock, flags);
             return prepared == SCHED_BLOCK_CANCELLED ? TASK_WAIT_RESULT_CANCELLED : TASK_WAIT_RESULT_ERROR;
@@ -229,7 +237,7 @@ sem_signal_result_t sem_signal_detailed(semaphore_t *sem)
         spin_unlock_irqrestore(&sem->lock, flags);
         return SEM_SIGNAL_WOKE_WAITER;
     }
-    if (wake == SCHED_WAKE_FATAL) {
+    if (wake == SCHED_WAKE_FATAL || wake == SCHED_WAKE_REFUSED) {
         spin_unlock_irqrestore(&sem->lock, flags);
         kpanic("SEM: waiter wake enqueue failed");
         return SEM_SIGNAL_FATAL;

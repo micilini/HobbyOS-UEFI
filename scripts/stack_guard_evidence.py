@@ -20,6 +20,27 @@ IMAGE=0xffffffff80000000
 OWNER_KEYS='slot generation kind state task lifecycle cpu apic guard base end physical capacity owned published retirement'.split()
 MAPPED={2,3,4,5}
 n=RAM.number
+
+def verify_cpu_identity(actual, expected, topology):
+    """Bind captured identities to QMP, including TIDs when recorded.
+
+    Historical captures used three fields. The extended collector adds a
+    thread ID; it is checked against the raw QMP reply, never discarded.
+    """
+    base={'cpu_index','qom_path','apic_id'}
+    E.require(bool(expected) and all(set(row)==set(expected[0]) for row in expected),
+              'stack CPU identity schema differs')
+    fields=set(expected[0])
+    E.require(fields in (base,base|{'thread_id'}),'stack CPU identity schema differs')
+    if 'thread_id' in fields:
+        tids=[row.get('thread_id') for row in actual]
+        E.require(all(type(tid) is int and tid>0 for tid in tids) and len(set(tids))==len(tids),
+                  'stack QMP thread identity invalid')
+    projected=[{key:row[key] for key in fields} for row in actual]
+    E.require(projected==expected and len({row['cpu_index'] for row in actual})==len(topology) and
+              {row['apic_id'] for row in actual}==set(topology.values()),
+              'stack raw QMP/owner CPU identity differs')
+    return {row['cpu_index']:row['apic_id'] for row in actual}
 TASKMAN_PEAK_BEFORE=['taskmantest reset-controls','taskmantest stats-reset','taskmantest heap-begin',
     'taskmantest setup 257','taskdiag summary','ps 1 128','ps 2 128','ps 3 128',
     'taskmantest anchor-reset','taskmantest auto-exit-frames 3','taskman 50',
@@ -375,10 +396,9 @@ def readback(directory,plan,coverage,active,topology,frames,*,production=False):
         query=[r for r in requests if r.get('execute')=='qom-get' and
             r.get('arguments')=={'path':cpu['qom-path'],'property':'apic-id'}]
         E.require(len(query)==1,'stack raw QMP APIC identity query missing/duplicate')
-        actual.append({'cpu_index':cpu['cpu-index'],'qom_path':cpu['qom-path'],'apic_id':answer(query[0])})
-    E.require(actual==cfg['cpu_identity'] and len({r['cpu_index'] for r in actual})==count and
-        {r['apic_id'] for r in actual}==set(topology.values()),'stack raw QMP/owner CPU identity differs')
-    identities={r['cpu_index']:r['apic_id'] for r in actual};seen=set()
+        actual.append({'cpu_index':cpu['cpu-index'],'qom_path':cpu['qom-path'],
+                       'apic_id':answer(query[0]),'thread_id':cpu.get('thread-id')})
+    identities=verify_cpu_identity(actual,cfg['cpu_identity'],topology);seen=set()
     for row in proof['registers']:
         index=row['cpu_index'];apic=row['apic_id'];registers=row['registers']
         E.require(index not in seen and identities.get(index)==apic and index in hardware,'stack independent register identity')

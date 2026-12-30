@@ -181,9 +181,12 @@ def control_readback(directory, ready, result):
         queries2=[r for r in requests if r.get('execute')=='qom-get' and
                   r.get('arguments')=={'path':cpu['qom-path'],'property':'apic-id'}]
         E.require(len(queries2)==1,'control QMP APIC identity missing/duplicate')
-        identities.append({'cpu_index':cpu['cpu-index'],'qom_path':cpu['qom-path'],'apic_id':answer(queries2[0])})
-    E.require(identities==cfg['cpu_identity'] and {r['apic_id'] for r in identities}=={r['apic'] for r in ready},
-              'control QMP/boot identity mismatch')
+        identities.append({'cpu_index':cpu['cpu-index'],'qom_path':cpu['qom-path'],
+                           'apic_id':answer(queries2[0]),'thread_id':cpu.get('thread-id')})
+    # The shared predicate checks the recorded schema and any captured TIDs
+    # against raw QMP; historical three-field captures retain their contract.
+    from stack_guard_evidence import verify_cpu_identity
+    verify_cpu_identity(identities,cfg['cpu_identity'],{r['slot']:r['apic'] for r in ready})
     output=(directory/'page-readback.stdout.log').read_text()
     thread_info=(directory/'control-threads.log').read_text()
     E.require('CPU_STATE_THREADS_BEGIN\n'+thread_info+'CPU_STATE_THREADS_END' in output,

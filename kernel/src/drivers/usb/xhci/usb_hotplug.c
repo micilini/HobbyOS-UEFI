@@ -9,7 +9,7 @@
 #define MAX_ROOT_PORTS 16
 #define HP_ENUM_COOLDOWN_MS 2000
 
-static spinlock_t g_hp_lock;
+static spinlock_t g_hp_lock = SPINLOCK_INITIALIZER(LOCK_CLASS_USB_HOTPLUG);
 static hp_port_context_t g_port_ctx[MAX_ROOT_PORTS + 1];
 static uint8_t g_hp_initialized = 0;
 static volatile uint32_t g_hp_active_enumerations;
@@ -88,7 +88,7 @@ void usb_hotplug_init(void)
     if (g_hp_initialized)
         return;
 
-    spinlock_init(&g_hp_lock);
+    spinlock_init_named(&g_hp_lock, LOCK_CLASS_USB_HOTPLUG);
     __atomic_store_n(&g_hp_active_enumerations, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&g_hp_activity_generation, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&g_hp_last_activity_ns, clock_monotonic_ns(),

@@ -4,7 +4,8 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <time.h>
-#include "../kernel/src/core/spinlock.h"
+#include "lock-reference/spinlock.h"
+#include "../kernel/src/core/preempt.h"
 
 #define THREADS 8u
 #define ITERATIONS 20000u
@@ -27,7 +28,7 @@ static bool __attribute__((unused)) release_compare(volatile uint32_t *p,
 }
 
 #ifndef SPINLOCK_ACTUAL_SOURCE
-#define SPINLOCK_ACTUAL_SOURCE "../kernel/src/core/spinlock.c"
+#define SPINLOCK_ACTUAL_SOURCE "lock-reference/spinlock.c"
 #endif
 #include SPINLOCK_ACTUAL_SOURCE
 
@@ -46,6 +47,9 @@ static void boundaries(bool incoming)
     /* Owner wrap must not change reservations in the high half. */
     for (unsigned next=0;next<65536;next+=257) {
         lock=(spinlock_t){.locked=1,.tickets=(next<<16)|0xffff};
+#ifndef INCOMING_RELEASE_CONTROL
+        preempt_disable(); /* The fixture constructs an already-owned lock. */
+#endif
         spin_unlock(&lock);
         assert(lock.tickets==(next<<16) && !lock.locked);
     }

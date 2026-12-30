@@ -2,6 +2,7 @@
 #define INTERRUPTS_H
 
 #include <stdint.h>
+#include <stdbool.h>
 
 #include "interrupt_vectors.h"
 
@@ -54,11 +55,12 @@ __attribute__((interrupt)) void exc_isr31(InterruptFrame *frame);
 __attribute__((interrupt)) void exc_generic_handler(InterruptFrame *frame);
 __attribute__((interrupt)) void exc_generic_handler_err(InterruptFrame *frame, uint64_t error_code);
 
-void irq_external_dispatch(uint64_t vector, uint64_t entry_df);
+void irq_external_dispatch(uint64_t vector, uint64_t entry_df, uint64_t interrupted_flags);
 void irq_hpet_timer_handler_inner(void);
 uint64_t irq_lapic_timer_handler_inner(void);
 
 void interrupts_request_reschedule(void);
+bool interrupts_reschedule_pending(void);
 int interrupts_consume_reschedule(void);
 
 #endif

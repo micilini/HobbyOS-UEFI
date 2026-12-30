@@ -817,16 +817,24 @@ def function_body(signature, next_signature):
         raise SystemExit(f"clock source is missing boundary {next_signature}")
     return text[match.start():match.end() + end.start()]
 
-hot = function_body(r"uint64_t clock_monotonic_ns\(void\)",
-                    r"uint64_t clock_monotonic_us\(void\)")
-for required in ("irq_save()", "irq_restore(flags)",
-                 "hpet_read_clock_sample", "clock_publish_max"):
-    if required not in hot:
-        raise SystemExit(f"clock hot path is missing {required}")
-for forbidden in ("spin_lock(", "spin_lock_irqsave(", "spin_cpu_relax(",
-                  "g_clock_lock"):
-    if forbidden in hot:
-        raise SystemExit(f"clock hot path regained blocking state: {forbidden}")
+import os
+if os.environ.get('CONCURRENCY_VALIDATION_CONTRACT') == 'functional-regression':
+    sys.path.insert(0, str(pathlib.Path(sys.argv[1]).resolve().parents[3] / 'scripts'))
+    import concurrency_current as functional
+    functional.enabled()
+    functional.unchanged_source('kernel/src/core/clock.c')
+    functional.verify_clock_hot_path(text)
+else:
+    hot = function_body(r"uint64_t clock_monotonic_ns\(void\)",
+                        r"uint64_t clock_monotonic_us\(void\)")
+    for required in ("irq_save()", "irq_restore(flags)",
+                     "hpet_read_clock_sample", "clock_publish_max"):
+        if required not in hot:
+            raise SystemExit(f"clock hot path is missing {required}")
+    for forbidden in ("spin_lock(", "spin_lock_irqsave(", "spin_cpu_relax(",
+                      "g_clock_lock"):
+        if forbidden in hot:
+            raise SystemExit(f"clock hot path regained blocking state: {forbidden}")
 
 publisher = function_body(
     r"static uint64_t clock_publish_max\(uint64_t \*value, uint64_t candidate\)",
@@ -942,6 +950,41 @@ run_production_profile() {
     cleanup_active_vm production-start-failure
     return 1
   }
+  if [[ ${CONCURRENCY_VALIDATION_CONTRACT:-} == functional-regression ]]; then
+    local command
+    for command in mem cpu; do
+      run_production_command "$command" 180 0 || failed=1
+      ((failed == 0)) || break
+    done
+    if ((failed == 0)); then
+      local laboratory_text
+      local -a laboratory_commands
+      laboratory_text=$(python3 -B - "$CONTROL_ROOT" <<'PYLAB'
+import sys
+sys.path.insert(0, sys.argv[1] + '/scripts')
+import concurrency_current
+print('\n'.join(concurrency_current.PRODUCTION_LABORATORY))
+PYLAB
+      ) || { cleanup_active_vm production-contract-failure; return 1; }
+      mapfile -t laboratory_commands <<<"$laboratory_text"
+      for command in "${laboratory_commands[@]}"; do
+        run_production_command "$command" 180 127 || { failed=1; break; }
+      done
+    fi
+    if ((failed == 0)); then
+      run_production_command clear 180 0 || failed=1
+    fi
+    if ((failed == 0)); then
+      run_production_command 'taskman 1000' 240 0 \
+        "$CURRENT_PROFILE/taskman-screendump.ppm" || failed=1
+    fi
+    if ((failed == 0)); then
+      run_production_command mem 180 0 || failed=1
+    fi
+    stop_profile || failed=1
+    ((failed == 0))
+    return
+  fi
   case $group in
     smoke)
       if ! production_basic_commands 0; then
@@ -1148,6 +1191,14 @@ case "$RUN_MODE" in
   existing-rejection) existing_transport_rejection ;;
   focal) focal_comparison ;;
   production) host_metadata; static_checks; production_profiles ;;
+  production-panic-policy)
+    [[ ${CONCURRENCY_VALIDATION_CONTRACT:-} == functional-regression ]]
+    host_metadata
+    build_production_candidate
+    run_production_profile q35-tcg-smp1 q35 1 tcg smoke
+    "$CONTROL_ROOT/scripts/verify-foundation-regression.py" production-panic-policy \
+      "$EVIDENCE/production"
+    ;;
   diagnostic-negative) host_metadata; static_checks; diagnostic_negative_case ;;
   *)
     echo "usage: $0 {static|all|production|diagnostic-negative|focal <candidate-root> <candidate-label>|existing-all <candidate-dir> <candidate-label>|existing-transport <candidate-dir> <candidate-label>|existing-rejection <candidate-dir> <candidate-label>}" >&2

@@ -39,9 +39,15 @@ static task_handle_t g_worker_tasks[TLB_FIXTURE_WINDOWS];
 static stack_handle_t g_worker_stacks[TLB_FIXTURE_WINDOWS];
 static uint32_t g_owner, g_readers[TLB_FIXTURE_WINDOWS], g_barrier, g_release;
 static uint64_t g_invocation;
+/* Both synchronous participants own this permanent diagnostic storage until
+ * worker completion. Only their first concurrent invalidation is paired. */
+static cpu_request_pair_t g_admission_pair;
+static bool g_admission_pending[TLB_FIXTURE_WINDOWS];
 static bool g_quarantined;
+/* Explicit full-population TLB diagnostic. The legacy workload and trace stay unchanged. */
+static bool g_capacity_profile;
 static const unsigned g_pages[] = {1, 2, 63, 64, 65};
-static spinlock_t g_trace_lock;
+static spinlock_t g_trace_lock = SPINLOCK_INITIALIZER(LOCK_CLASS_TLB_TRACE);
 static uint64_t g_trace_bytes, g_trace_records, g_trace_digest;
 static tlb_proof_t g_proof;
 static bool g_proof_deferred;
@@ -290,16 +296,65 @@ bool tlb_fixture_load(const tlb_interval_t *interval, cpu_request_sample_t *samp
 static bool operation(unsigned window,unsigned phase,const tlb_interval_t *interval)
 {
     fixture_operation_t *op=&g_windows[window].operations[phase];
-    op->result=cpu_request_run_observed(phase==1 || phase==3 ? CPU_REQUEST_SAMPLE : CPU_REQUEST_INVALIDATE,
+    if (g_admission_pending[window]) {
+        if (phase!=0) return false;
+        g_admission_pending[window]=false;
+        op->result=cpu_request_run_observed_pair(CPU_REQUEST_INVALIDATE,
+            interval,op->cpus,HOBBYOS_MAX_CPUS,&g_admission_pair,(uint32_t)g_invocation,window);
+    } else op->result=cpu_request_run_observed(phase==1 || phase==3 ? CPU_REQUEST_SAMPLE : CPU_REQUEST_INVALIDATE,
         interval,op->cpus,HOBBYOS_MAX_CPUS);
     g_windows[window].contentions+=op->result.admission_spins;
     return op->result.status==CPU_REQUEST_OK && !__atomic_load_n(&g_readers[window],__ATOMIC_ACQUIRE);
+}
+
+/* Lossless capacity trace. Each member carries its observed slot and APIC.
+ * Share the other fields only after checking them against the first sample.
+ * The operation owns all responses until the complete export returns. */
+static bool capacity_samples(const fixture_operation_t *op)
+{
+    const cpu_request_result_t *r=&op->result;
+    unsigned slot=0;
+    bool ok=true;
+    while (slot<r->target_count && slot<HOBBYOS_MAX_CPUS) {
+        const cpu_request_sample_t *first=&op->cpus[slot];
+        char members[16*22+1];
+        size_t bytes=0;
+        for (unsigned i=0;i<16 && slot<r->target_count && slot<HOBBYOS_MAX_CPUS;++i) {
+            const cpu_request_sample_t *s=&op->cpus[slot];
+            if (s->value!=first->value || s->cr3!=first->cr3 ||
+                s->loads!=first->loads || s->success!=first->success) break;
+            int length=ksnprintf(members+bytes,sizeof(members)-bytes,"%s%u:%u",
+                                 i?",":"",s->slot,s->apic);
+            if (length<=0 || (size_t)length>=sizeof(members)-bytes) return false;
+            bytes+=(size_t)length;
+            ++slot;
+        }
+        if (!bytes) return false;
+        ok=record("[TLB][CAPSET] generation=%llu value=0x%llx root=0x%llx loads=%u success=%u members=%s\n",
+            (unsigned long long)r->generation,(unsigned long long)first->value,
+            (unsigned long long)first->cr3,first->loads,first->success,members)&&ok;
+    }
+    return ok;
 }
 
 static bool emit_operation(unsigned window,unsigned round,unsigned phase,const tlb_interval_t *interval)
 {
     const fixture_operation_t *op=&g_windows[window].operations[phase];
     const cpu_request_result_t *r=&op->result;
+    if (g_capacity_profile) {
+        /* Counts and every actual response cover the full immutable target set.
+         * The legacy low word is retained as a cross-check, never as the set. */
+        bool ok=record("[TLB][CAPACITY] invocation=%llu window=%u round=%u phase=%u generation=%llu "
+            "first=0x%llx last=0x%llx pages=%llu strategy=%u targets=%u ack=%u missing=%u failed=%u "
+            "send_failed=%u notifications=%u elapsed_ns=%llu status=%u low_targets=0x%x low_ack=0x%x\n",
+            (unsigned long long)g_invocation,window,round,phase,(unsigned long long)r->generation,
+            (unsigned long long)interval->first,(unsigned long long)interval->last,
+            (unsigned long long)interval->pages,(unsigned)interval->strategy,
+            r->target_count,r->ack_count,r->missing_count,r->failed_count,r->send_failure_count,
+            r->notifications,(unsigned long long)r->elapsed_ns,(unsigned)r->status,r->requested,r->acknowledged);
+        ok=capacity_samples(op)&&ok;
+        return ok && r->target_count==g_cpu_count && cpu_request_complete(r) && r->status==CPU_REQUEST_OK;
+    }
     bool ok=record("[TLB][R] data=%llu:%u:%u:%u:%llu:%llx:%llx:%llu:%u:%x:%x:%x:%x:%x:%x:%u:%llu:%llu:%u:%u\n",
         (unsigned long long)g_invocation,window,round,phase,(unsigned long long)r->generation,
         (unsigned long long)interval->first,(unsigned long long)interval->last,
@@ -307,7 +362,7 @@ static bool emit_operation(unsigned window,unsigned round,unsigned phase,const t
         r->missing,r->failed,r->sent,r->send_failed,r->notifications,(unsigned long long)r->elapsed_ns,
         (unsigned long long)r->timing_schema,r->admission_spins,(unsigned)r->status);
     for(unsigned slot=0;slot<HOBBYOS_MAX_CPUS;++slot) {
-        if(!(r->requested&(1u<<slot)))continue;
+        if(!(slot<r->target_count))continue;
         const cpu_request_sample_t *s=&op->cpus[slot];
         ok=record("[TLB][C] generation=%llu entries=%u:%u:%llx:%llx:%u:%u\n",
             (unsigned long long)r->generation,s->slot,s->apic,
@@ -333,7 +388,7 @@ static bool cycle(unsigned window,unsigned round)
     CYCLE_REQUIRE(operation(window,0,&interval),"invalidate_a",0);
     CYCLE_REQUIRE(operation(window,1,&interval),"sample_a",1);
     for(unsigned slot=0;slot<HOBBYOS_MAX_CPUS;++slot)
-        CYCLE_REQUIRE(!(w->operations[1].result.requested&(1u<<slot)) ||
+        CYCLE_REQUIRE(!(slot<w->operations[1].result.target_count) ||
            (w->operations[1].cpus[slot].value==a && w->operations[1].cpus[slot].loads==pages),"loads_a",1);
     CYCLE_REQUIRE(paging_tlb_fixture_replace(window,pages,w->frame_a,w->frame_b,&old_entry,&new_entry),"map_b",4);
     tlb_completion_t handle={0};
@@ -360,7 +415,7 @@ static bool cycle(unsigned window,unsigned round)
     } else CYCLE_REQUIRE(operation(window,2,&interval),"invalidate_b",2);
     CYCLE_REQUIRE(operation(window,3,&interval),"sample_b",3);
     for(unsigned slot=0;slot<HOBBYOS_MAX_CPUS;++slot)
-        CYCLE_REQUIRE(!(w->operations[3].result.requested&(1u<<slot)) ||
+        CYCLE_REQUIRE(!(slot<w->operations[3].result.target_count) ||
            (w->operations[3].cpus[slot].value==b && w->operations[3].cpus[slot].loads==pages),"loads_b",3);
     CYCLE_REQUIRE(*w->pointer_a==a && *w->pointer_b==b,"physical_markers",4);
     if(round==320 && !record("[TLB][DEFERRED] invocation=%llu window=%u round=%u token=%llu slot=%u queued=%u "
@@ -380,14 +435,14 @@ static bool cycle(unsigned window,unsigned round)
 static bool prepare(unsigned window)
 {
     fixture_window_t *w=&g_windows[window];
-    w->contentions=0;
+    w->contentions=0;g_admission_pending[window]=false;
     w->frame_a=(uint64_t)pmm_alloc_frame();w->frame_b=(uint64_t)pmm_alloc_frame();
     if (w->frame_a) w->pointer_a=physical_require_pointer(w->frame_a, PAGE_SIZE, PHYSICAL_RAM);
     if (w->frame_b) w->pointer_b=physical_require_pointer(w->frame_b, PAGE_SIZE, PHYSICAL_RAM);
     if(!w->frame_a || !w->frame_b || w->frame_a==w->frame_b ||
        (w->frame_a&4095) || (w->frame_b&4095) ||
        w->frame_a>=physical_allocation_ceiling() || w->frame_b>=physical_allocation_ceiling() ||
-       w->frame_a>=pmm_get_total_memory() || w->frame_b>=pmm_get_total_memory() ||
+       w->frame_a>=pmm_physical_span() || w->frame_b>=pmm_physical_span() ||
        !paging_tlb_fixture_prepare(window,w->frame_a) || !paging_image_boot_check("LIVE_SCRATCH"))return false;
     __atomic_store_n(&w->live,1,__ATOMIC_RELEASE);return true;
 }
@@ -499,10 +554,10 @@ static bool emit_audit(uint64_t admitted_before, uint64_t completed_before)
     for (uint64_t generation=g_audit_emitted+1; ok && generation<=completed; ++generation) {
         cpu_request_audit_t audit;
         if (!cpu_request_audit_copy(generation, &audit)) return false;
-        const cpu_request_spec_t *s=&audit.spec;
+        const cpu_request_audit_spec_t *s=&audit.spec;
         const cpu_request_result_t *r=&audit.result;
         char identities[384]; size_t used=0;
-        for (unsigned slot=0; slot<HOBBYOS_MAX_CPUS; ++slot) if(s->targets&(1u<<slot)) {
+        for (unsigned slot=0; slot<HOBBYOS_MAX_CPUS; ++slot) if(slot<s->count) {
             int n=ksnprintf(identities+used,sizeof(identities)-used,"%s%u:%u",used?",":"",slot,s->apic[slot]);
             if(n<1 || (size_t)n>=sizeof(identities)-used)return false;
             used+=(size_t)n;
@@ -515,6 +570,59 @@ static bool emit_audit(uint64_t admitted_before, uint64_t completed_before)
     }
     if(ok)g_audit_emitted=completed;
     return ok;
+}
+
+/* The invocation guard owns this bounded staging storage. Slow trace output
+ * must not escape an observation that the walker can still reject. */
+static struct {
+    image_leaf_run_t leaves[IMAGE_WALK_TABLES];
+    stack_owner_view_t owners[STACK_OWNER_COUNT];
+    unsigned leaf_count,owner_count;
+    bool capacity;
+} g_image_export;
+
+static bool image_leaf_stage(void *context,const image_leaf_run_t *leaf)
+{
+    (void)context;
+    if (g_image_export.leaf_count>=IMAGE_WALK_TABLES) {
+        g_image_export.capacity=true;return false;
+    }
+    g_image_export.leaves[g_image_export.leaf_count++]=*leaf;
+    return true;
+}
+
+static bool image_owner_stage(void *context,const stack_owner_view_t *owner)
+{
+    (void)context;
+    if (g_image_export.owner_count>=STACK_OWNER_COUNT) {
+        g_image_export.capacity=true;return false;
+    }
+    g_image_export.owners[g_image_export.owner_count++]=*owner;
+    return true;
+}
+
+static image_snapshot_status_t image_export_attempt(void *context,image_walk_result_t *out,
+    image_snapshot_diagnostic_t *diagnostic)
+{
+    (void)context;
+    g_image_export.leaf_count=0;g_image_export.owner_count=0;g_image_export.capacity=false;
+    image_snapshot_status_t status=paging_image_observe(out,image_leaf_stage,image_owner_stage,NULL,diagnostic);
+    if (status==IMAGE_SNAPSHOT_CALLBACK && g_image_export.capacity)
+        diagnostic->status=status=IMAGE_SNAPSHOT_CAPACITY;
+    return status;
+}
+
+static bool image_export_progress(void *context)
+{
+    (void)context;
+    if (!cpu_request_context_allowed()) return false;
+    /* No walker workspace, task/queue lock or CPU-local pointer survives here. */
+    schedule_voluntary();return true;
+}
+
+static image_snapshot_status_t image_scan_capture(image_walk_result_t *out,image_snapshot_report_t *report)
+{
+    return image_snapshot_bounded(out,report,image_export_attempt,image_export_progress,NULL);
 }
 
 static bool image_leaf_record(void *context,const image_leaf_run_t *leaf)
@@ -541,15 +649,73 @@ static bool image_stack_record(void *context,const stack_owner_view_t *v)
 
 static bool image_scan_record(unsigned stage)
 {
-    g_proof_rights=0;
     image_walk_result_t scan={0};
-    if (!paging_image_snapshot_owners(&scan,image_leaf_record,image_stack_record,&stage)) return false;
+    image_snapshot_report_t report;
+    image_snapshot_status_t status=image_scan_capture(&scan,&report);
+    const image_snapshot_diagnostic_t *first=&report.first,*last=&report.last;
+    if (!record("[IMAGE_EXPORT][OBSERVATION] schema=1 invocation=%llu stage=%u status=%u attempts=%u first_status=%u first_stage=%u first_reason=%u consistency=%u root=0x%llx expected_root=0x%llx epoch_before=%llu epoch_after=%llu owner=%u generation=%llu sequence_before=%llu sequence_after=%llu last_status=%u last_reason=%u leaves=%u owners=%u capacity=%u\n",
+        (unsigned long long)g_invocation,stage,(unsigned)status,report.attempts,
+        (unsigned)first->status,(unsigned)first->stage,(unsigned)first->reason,(unsigned)first->consistency,
+        (unsigned long long)first->root,(unsigned long long)first->expected_root,
+        (unsigned long long)first->epoch_before,(unsigned long long)first->epoch_after,first->slot,
+        (unsigned long long)first->generation,(unsigned long long)first->sequence_before,
+        (unsigned long long)first->sequence_after,(unsigned)last->status,(unsigned)last->reason,
+        g_image_export.leaf_count,g_image_export.owner_count,g_image_export.capacity)) return false;
+    if (status!=IMAGE_SNAPSHOT_OK) return false;
+    g_proof_rights=0;
+    for (unsigned i=0;i<g_image_export.owner_count;++i)
+        if (!image_stack_record(&stage,&g_image_export.owners[i])) return false;
+    for (unsigned i=0;i<g_image_export.leaf_count;++i)
+        if (!image_leaf_record(&stage,&g_image_export.leaves[i])) return false;
     return record("[TLB][RIGHTSSCAN] invocation=%llu stage=%u root=0x%llx tables=%llu leaves=%llu bytes=%llu image_bytes=%llu direct_bytes=%llu managed_bytes=%llu scratch_bytes=%llu stack_bytes=%llu rwx_bytes=%llu nx=%u complete=%u\n",
         (unsigned long long)g_invocation,stage,(unsigned long long)scan.root,
         (unsigned long long)scan.tables,(unsigned long long)scan.leaves,(unsigned long long)scan.bytes,
         (unsigned long long)scan.image_bytes,(unsigned long long)scan.direct_bytes,
         (unsigned long long)scan.managed_bytes,(unsigned long long)scan.scratch_bytes,(unsigned long long)scan.stack_bytes,
         (unsigned long long)scan.rwx_bytes,scan.nx,scan.complete);
+}
+
+int tlb_fixture_capacity(void)
+{
+    uint32_t free=0;
+    if (!__atomic_compare_exchange_n(&g_owner,&free,1,false,__ATOMIC_ACQUIRE,__ATOMIC_RELAXED)) return 1;
+    /* This profile needs QEMU debugcon. Physical proof export keeps its own
+     * frozen receiver/off-CPU protocol and cannot enter this path. */
+    if (g_quarantined || g_invocation>=UINT32_MAX || !g_cpu_count ||
+        g_cpu_count>HOBBYOS_MAX_CPUS || g_proof.state!=TLB_PROOF_UNUSED ||
+        !cpu_request_context_allowed() || inb(TLB_TRACE_PORT)!=0xe9u) {
+        __atomic_store_n(&g_owner,0,__ATOMIC_RELEASE);
+        return 1;
+    }
+    ++g_invocation;
+    g_capacity_profile=true;
+    g_trace_bytes=g_trace_records=0;
+    g_trace_digest=TLB_TRACE_FNV_OFFSET;
+    uint64_t deadline=clock_monotonic_ns()+UINT64_C(120000000000);
+    bool ok=record("[TLB][CAPBEGIN] schema=2 invocation=%llu cpus=%u x2apic=%u rounds=11 "
+        "threshold=64 service_ns=1000000000 deadline_ns=120000000000 root=0x%llx\n",
+        (unsigned long long)g_invocation,g_cpu_count,lapic_is_x2apic(),
+        (unsigned long long)paging_kernel_root_physical()) && prepare(0);
+    /* Two passes over 1/2/63/64/65 pages, then the existing deferred cycle.
+     * Every request uses the original service and its unchanged 1-s deadline. */
+    for (unsigned round=0;ok && round<10;++round)
+        ok=clock_monotonic_ns()<deadline && cycle(0,round);
+    if (ok) ok=clock_monotonic_ns()<deadline && cycle(0,320);
+    if (ok) ok=clock_monotonic_ns()<deadline && cleanup(0);
+    if (!ok) g_quarantined=true;
+    ok=record("[TLB][CAPEND] invocation=%llu status=%s rounds=11 released=%u quarantined=%u\n",
+        (unsigned long long)g_invocation,ok?"PASS":"FAIL",ok?2u:0u,g_quarantined)&&ok;
+    char receipt[256];
+    int length=ksnprintf(receipt,sizeof(receipt),
+        "\n[TLB_CAPACITY_TRACE][COMPLETE] invocation=%llu channel=debugcon port=0x402 "
+        "records=%llu bytes=%llu fnv1a=0x%llx status=%s\n",
+        (unsigned long long)g_invocation,(unsigned long long)g_trace_records,
+        (unsigned long long)g_trace_bytes,(unsigned long long)g_trace_digest,ok?"PASS":"FAIL");
+    if (length<0 || (size_t)length>=sizeof(receipt)) ok=false;
+    else serial_write_all(receipt);
+    g_capacity_profile=false;
+    __atomic_store_n(&g_owner,0,__ATOMIC_RELEASE);
+    return ok?0:1;
 }
 
 int tlb_fixture_run(void)
@@ -588,7 +754,9 @@ int tlb_fixture_run(void)
     }
     if(ok && g_cpu_count>1) {
         ok=fixture_check(prepare(1),"prepare_secondary") && fixture_check(image_scan_record(1),"concurrent_scan");g_barrier=g_release=0;
+        ok=fixture_check(ok && cpu_request_pair_prepare(&g_admission_pair,(uint32_t)g_invocation),"initiator_admission_prepare");
         for(unsigned window=0;ok && window<2;++window) {
+            g_admission_pending[window]=true;
             g_windows[window].finished=g_windows[window].failed=g_windows[window].rounds=0;
             g_windows[window].started_ns=0;
             ok=fixture_check(thread_create_named_with_class_flags(concurrent_worker,(void*)(uintptr_t)window,
@@ -623,6 +791,8 @@ int tlb_fixture_run(void)
                     (unsigned long long)w->ended_ns,w->rounds,(unsigned long long)w->contentions)&&ok;
         }
         ok=fixture_check(ok && g_windows[0].started_ns<g_windows[1].ended_ns && g_windows[1].started_ns<g_windows[0].ended_ns,"initiator_overlap");
+        cpu_request_pair_snapshot_t admission;
+        ok=fixture_check(ok && cpu_request_pair_close(&g_admission_pair,(uint32_t)g_invocation,&admission),"initiator_admission");
         if(ok)ok=fixture_check(cleanup(1),"cleanup_secondary");
     }
     if(ok)ok=fixture_check(cycle(0,320),"deferred_cycle");
@@ -689,10 +859,10 @@ static bool failure_audit(uint64_t first, uint64_t *last)
     for(uint64_t generation=first;generation<=completed;++generation) {
         cpu_request_audit_t audit;
         if(!cpu_request_audit_copy(generation,&audit))return false;
-        const cpu_request_spec_t *s=&audit.spec;
+        const cpu_request_audit_spec_t *s=&audit.spec;
         const cpu_request_result_t *r=&audit.result;
         char identities[384];size_t used=0;
-        for(unsigned slot=0;slot<HOBBYOS_MAX_CPUS;++slot)if(s->targets&(1u<<slot)) {
+        for(unsigned slot=0;slot<HOBBYOS_MAX_CPUS;++slot)if(slot<s->count) {
             int n=ksnprintf(identities+used,sizeof(identities)-used,"%s%u:%u",used?",":"",slot,s->apic[slot]);
             if(n<1 || (size_t)n>=sizeof(identities)-used)return false;
             used+=(size_t)n;

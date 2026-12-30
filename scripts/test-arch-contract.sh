@@ -202,7 +202,7 @@ runtime_tests() {
 
 generate_campaign() {
     python3 - "$ROOT" "$EVIDENCE" <<'PY'
-import hashlib, json, shutil, sys
+import hashlib, json, os, shutil, sys
 from pathlib import Path
 root = Path(sys.argv[1]).resolve()
 evidence = Path(sys.argv[2]).resolve()
@@ -231,6 +231,11 @@ source_paths = [
 ]
 if (root / 'docs/foundation/architecture.md').is_file():
     source_paths.append('docs/foundation/architecture.md')
+sys.path.insert(0, str(root / 'scripts'))
+import device_cache_current
+if device_cache_current.enabled():
+    source_paths.extend(['kernel/src/drivers/usb/xhci/xhci_dma.h',
+                         'scripts/xhci-dma-codegen.py'])
 source_root = evidence / 'source'
 files = []
 for relative in source_paths:

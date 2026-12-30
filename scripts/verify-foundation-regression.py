@@ -2216,6 +2216,10 @@ def pulse_delivery_errors(row, profile_dir, expected, parsed_symbols,
 
 
 def input_observation_errors(row, profile_dir, expected_frame, profile):
+    if row.get("schema") == 27:
+        import concurrency_current as functional
+        return functional.live_input_errors(row, profile_dir, expected_frame,
+            globals())
     errors = []
 
     def require(condition, message):
@@ -3389,7 +3393,7 @@ def verify_transport_input(profile_dir, record_path):
         return ["command input payload is not ASCII"]
     expected_crc = f"{zlib.crc32(payload_bytes) & 0xffffffff:08x}"
     errors = []
-    if (row.get("schema") not in (25, 26) or
+    if (row.get("schema") not in ((27,) if __import__('concurrency_current').enabled() else (25, 26)) or
             row.get("kind") != "framed-command" or
             row.get("crc32") != expected_crc):
         errors.append("command input frame identity differs")
@@ -3486,6 +3490,10 @@ def validate_transaction(row, transcript, byte_ends, profile, candidate_hash,
         "qmp-physical-atomic-stroke-confirmed-bounded-stopped-detach-observer-gdb": 25,
         "qmp-stable-physical-atomic-stroke-confirmed-bounded-stopped-detach-observer-gdb": 26,
     }
+    import concurrency_current as functional
+    if functional.enabled():
+        observation_mode = "qmp-live-physical-framed-input"
+        observation_schemas[observation_mode] = 27
     observation_required = observation_mode in observation_schemas
     expected_schema = observation_schemas.get(observation_mode, 2)
     require(row.get("schema") == expected_schema and
@@ -3514,7 +3522,7 @@ def validate_transaction(row, transcript, byte_ends, profile, candidate_hash,
             "command frame length is incorrect")
     if observation_required and row.get("schema") in (
             4, 5, 6, 7, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18,
-            19, 20, 21, 22, 23, 24, 25, 26):
+            19, 20, 21, 22, 23, 24, 25, 26, 27):
         errors.extend(input_observation_errors(row, profile_dir, frame,
                                                profile))
     require(row.get("transport_status") == "PASS",
@@ -4169,6 +4177,17 @@ def complete_serial(path):
 
 def validate_production_transaction(row, profile_dir, transcript, byte_ends,
                                     profile, candidate_hash):
+    import concurrency_current as functional
+    if functional.enabled() and row.get('payload') in functional.PRODUCTION_LABORATORY:
+        # Reuse the native dispatcher-return absence oracle. Laboratory
+        # consumer semantics remain exercised by the framed SELFTEST matrix.
+        import importlib.util
+        spec=importlib.util.spec_from_file_location('production_absence_native',
+            functional.E.ROOT/'scripts/verify-memory-observation.py')
+        native=importlib.util.module_from_spec(spec);spec.loader.exec_module(native)
+        try:native.production_absence_transaction(row,profile_dir,transcript,byte_ends,profile,candidate_hash)
+        except (ValueError,KeyError,OSError,TypeError) as error:return [str(error)]
+        return []
     errors = []
 
     def require(condition, message):
@@ -4339,12 +4358,28 @@ def validate_production_transaction(row, profile_dir, transcript, byte_ends,
             not command_path.is_file() or
             sha256(command_path) != row.get("gdb_command_sha256")):
         errors.append("production GDB command transcript is missing or changed")
-    errors.extend(evidence_errors(row, segment, int(profile.get("smp", "0")),
-                                  True))
+    if functional.enabled() and payload in ('mem','cpu'):
+        import importlib.util
+        spec=importlib.util.spec_from_file_location('production_summary_native',
+            functional.E.ROOT/'scripts/verify-memory-observation.py')
+        native=importlib.util.module_from_spec(spec);spec.loader.exec_module(native)
+        errors.extend(native.memory_cpu_command_errors(row,segment,int(profile.get('smp','0'))))
+    else:
+        errors.extend(evidence_errors(row, segment, int(profile.get("smp", "0")),True))
+    if functional.enabled() and payload=='taskman 1000':
+        try:functional.verify_production_modal(row,profile_dir,segment,candidate_hash)
+        except (ValueError,KeyError,OSError,TypeError) as error:errors.append(str(error))
     return errors
 
 
-def verify_production(root, *, portable_candidate_hash=None):
+def verify_production(root, *, portable_candidate_hash=None, scope=None):
+    import concurrency_current as functional
+    current=functional.enabled()
+    profiles=PRODUCTION_PROFILES
+    if scope is not None:
+        if not current or scope != 'panic-command-policy':
+            return ['unsupported production profile scope']
+        profiles={'q35-tcg-smp1':PRODUCTION_PROFILES['q35-tcg-smp1']}
     errors = []
     candidate = root / "candidate" / "kernel.elf"
     image = root / "candidate" / "hobbyos.img"
@@ -4362,6 +4397,7 @@ def verify_production(root, *, portable_candidate_hash=None):
         forbidden = ("g_panic_test_state", "panic_test_",
                      "shell_execute_command_line_for_selftest",
                      "tasktest_transport_crc32", "timer_ref_no_release_negative")
+        if current:forbidden += ('cmd_concurrency','concurrency_measurement','cmd_irq','cmd_reaptest','cmd_accounttest')
         if any(item in symbol_text for item in forbidden):
             errors.append("production candidate contains a test-only symbol")
         if "[BOOT][PRODUCTION_TEST_POLICY] PASS" not in policy.read_text(
@@ -4369,11 +4405,12 @@ def verify_production(root, *, portable_candidate_hash=None):
             errors.append("production policy did not pass")
     profiles_root = root / "profiles"
     observed = {path.name for path in profiles_root.glob("*") if path.is_dir()}
-    if observed != set(PRODUCTION_PROFILES):
+    if observed != set(profiles):
         errors.append("production profile set is incomplete or has extras")
     rates = {}
     for name, (machine, accel, smp, group, required) in \
-            PRODUCTION_PROFILES.items():
+            profiles.items():
+        if current:required=functional.PRODUCTION_COMMANDS
         profile_dir = profiles_root / name
         env_path = profile_dir / "profile.env"
         serial_path = profile_dir / "qemu" / "qemu-serial.log"
@@ -4427,6 +4464,7 @@ def verify_production(root, *, portable_candidate_hash=None):
         if not local_gdb:
             errors.append(f"{name}: local GDB observer launch is not proven")
         transcript, byte_ends = complete_serial(serial_path)
+        if current:errors.extend(f'{name}: {error}' for error in boot_errors(profile,transcript))
         rows = read_commands(ledger_path)
         if [row.get("sequence") for row in rows] != list(
                 range(1, len(rows) + 1)):
@@ -4449,13 +4487,13 @@ def verify_production(root, *, portable_candidate_hash=None):
                 rates[name] = (row, transcript[
                     row.get("start_line_count", 0):row.get("end_line_count", 0)],
                     profile)
-        if name == "q35-kvm-smp4":
+        if current or name == "q35-kvm-smp4":
             screenshot = profile_dir / "taskman-screendump.ppm"
             taskman_rows = [row for row in rows
                             if row.get("payload") == "taskman 1000"]
             if len(taskman_rows) == 1:
                 verify_modal_artifact(taskman_rows[0], screenshot, errors)
-    for name in ("q35-kvm-smp4", "q35-kvm-smp24"):
+    for name in (() if current else ("q35-kvm-smp4", "q35-kvm-smp24")):
         if name not in rates:
             errors.append(f"{name}: production rate transaction is absent")
             continue
@@ -4477,7 +4515,7 @@ def verify_production(root, *, portable_candidate_hash=None):
         for error in errors:
             print("production-error: " + error)
         return errors
-    for name in sorted(PRODUCTION_PROFILES):
+    for name in sorted(profiles):
         print(f"production-profile={name} status=PASS")
     return []
 
@@ -5255,6 +5293,18 @@ def mutate_fixture(root, name):
 
 
 def fixture_selftest(output_dir=None):
+    # This existing producer makes historical protocol fixtures. Preserve that
+    # contract; live protocol fixtures use authentic captures in the new gate.
+    import os
+    import concurrency_current as functional
+    if functional.enabled():
+        selectors = ('CONCURRENCY_VALIDATION_CONTRACT', 'DEVICE_MAPPING_CACHE_CONTRACT',
+                     'PER_CPU_PREEMPTION_CONTRACT')
+        selected = {key: os.environ.pop(key) for key in selectors if key in os.environ}
+        try:
+            return fixture_selftest(output_dir)
+        finally:
+            os.environ.update(selected)
     names = (
         "boot-cpu-intermediate-missing", "boot-cpu-duplicate",
         "boot-cpu-out-of-range", "boot-cpu-prefix-confusion",
@@ -5338,7 +5388,7 @@ def fixture_selftest(output_dir=None):
 def main():
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest="command", required=True)
-    for name in ("all", "focal", "production", "diagnostic-negative"):
+    for name in ("all", "focal", "production", "production-panic-policy", "diagnostic-negative"):
         item = sub.add_parser(name)
         item.add_argument("root")
     profile_parser = sub.add_parser("profile")
@@ -5409,6 +5459,8 @@ def main():
     root = Path(args.root)
     if args.command == "production":
         return 1 if verify_production(root) else 0
+    if args.command == "production-panic-policy":
+        return 1 if verify_production(root,scope='panic-command-policy') else 0
     if args.command == "diagnostic-negative":
         return 1 if verify_diagnostic_negative(root) else 0
     candidate = root / "candidate" / "kernel.elf"

@@ -1,6 +1,7 @@
 #include "../core/irq_latency.h"
 #include "../core/irq_latency_heap.h"
 #include "heap.h"
+#include "allocator_cache.h"
 #include "paging_private.h"
 #include "pmem.h"
 #include "physical_translation.h"
@@ -54,6 +55,7 @@
 #define ALIGNED_CANARY 0xC4A4B1E5F00D1979ULL
 #define HEAP_BLOCK_MAGIC 0x48454150u
 #define HEAP_BLOCK_FREE 0x46u
+#define HEAP_BLOCK_REGISTERED 0x52u
 #define HEAP_BLOCK_ALLOCATED 0x41u
 #define HEAP_BLOCK_DEAD 0x44u
 
@@ -92,12 +94,13 @@ typedef struct HeapPreparedRegion
 _Static_assert(sizeof(HeapBlock) == 32u,
                "heap block layout must remain consumer-compatible");
 
-static spinlock_t g_heap_lock;
+static spinlock_t g_heap_lock = SPINLOCK_INITIALIZER(LOCK_CLASS_HEAP);
 static int g_heap_lock_ready = 0;
 
 static struct list_head g_heap_blocks;
 static int g_heap_initialized = 0;
 
+static uint64_t g_heap_changes;
 static uint64_t g_heap_total_bytes = 0;
 static uint64_t g_heap_used_bytes = 0;
 static HeapRegion g_heap_regions[HEAP_MAX_REGIONS];
@@ -116,7 +119,7 @@ static inline bool block_is_free(const HeapBlock *block)
 
 static inline bool block_is_allocated(const HeapBlock *block)
 {
-    return block->state == HEAP_BLOCK_ALLOCATED;
+    return block->state == HEAP_BLOCK_ALLOCATED || block->state == HEAP_BLOCK_REGISTERED;
 }
 
 static inline void block_initialize(HeapBlock *block, size_t size,
@@ -273,23 +276,47 @@ static void heap_append_tail(HeapBlock *new_blk)
     list_add_tail(&new_blk->link, &g_heap_blocks);
 }
 
-static HeapBlock *heap_find_first_fit(size_t req_size)
+static bool heap_can_split(const HeapBlock *b, size_t size)
 {
-    HEAP_COUNT(visited);
+    return b->size >= size &&
+           b->size - size > sizeof(HeapBlock) + HEAP_MIN_SPLIT_PAYLOAD;
+}
+
+/* A class maps to one live capacity. Keep an unsplittable fit available
+ * for the caller if no exact or splittable block exists in this search. */
+static HeapBlock *heap_scan_fit(size_t req_size, bool prefer_exact, uint64_t *visits)
+{
+    (void)visits;
+    HeapBlock *fallback = NULL;
     struct list_head *it;
     list_for_each(it, &g_heap_blocks)
     {
-        HEAP_VISIT(visited);
+        HEAP_VISIT(*visits);
         HeapBlock *b = list_entry(it, HeapBlock, link);
         if (b->magic == HEAP_BLOCK_MAGIC && block_is_free(b) &&
             b->size >= req_size)
         {
-            HEAP_MARK(IRQ_HEAP_FIRST_FIT, visited, 0);
+            if (prefer_exact && b->size != req_size && !heap_can_split(b, req_size)) {
+                if (!fallback) fallback = b;
+                continue;
+            }
             return b;
         }
     }
-    HEAP_MARK(IRQ_HEAP_FIRST_FIT, visited, 0);
-    return NULL;
+    return fallback;
+}
+
+static HeapBlock *heap_find_fit(size_t req_size, bool prefer_exact)
+{
+    uint64_t visits = 0;
+    HeapBlock *b = heap_scan_fit(req_size, prefer_exact, &visits);
+    HEAP_MARK(IRQ_HEAP_FIRST_FIT, visits, 0);
+    return b;
+}
+
+static HeapBlock *heap_find_first_fit(size_t req_size)
+{
+    return heap_find_fit(req_size, false);
 }
 
 static void heap_try_split_block(HeapBlock *b, size_t req_size)
@@ -302,15 +329,10 @@ static void heap_try_split_block(HeapBlock *b, size_t req_size)
     irq_latency_heap_metadata_hosted();
 #endif
 
-    if (!b)
-        return;
-
-    if (b->size < req_size)
+    if (!b || !heap_can_split(b, req_size))
         return;
 
     size_t remaining = b->size - req_size;
-    if (remaining <= (sizeof(HeapBlock) + HEAP_MIN_SPLIT_PAYLOAD))
-        return;
 
     uint8_t *new_addr = (uint8_t *)payload_from_block(b) + req_size;
     HeapBlock *nb = (HeapBlock *)new_addr;
@@ -451,6 +473,7 @@ static bool heap_publish_prepared_locked(HeapPreparedRegion *region)
         heap_append_tail(new_blk);
     }
 
+    ++g_heap_changes;
     g_heap_total_bytes += region->bytes;
     region->physical = NULL;
     return true;
@@ -461,7 +484,7 @@ void init_heap(void)
     IRQ_LATENCY_SCOPE(IRQ_PATH_HEAP);
     if (g_heap_lock_ready == 0)
     {
-        spinlock_init(&g_heap_lock);
+        spinlock_init_named(&g_heap_lock, LOCK_CLASS_HEAP);
         g_heap_lock_ready = 1;
     }
 
@@ -490,7 +513,200 @@ void init_heap(void)
     }
 }
 
-void *kmalloc(size_t size)
+static const size_t object_sizes[] = {32, 112, 272, 688};
+#define OBJECT_CLASSES (sizeof(object_sizes) / sizeof(object_sizes[0]))
+static CacheDomain g_object_domain;
+static CacheLane g_object_lanes[HOBBYOS_MAX_CPUS][OBJECT_CLASSES];
+
+static unsigned object_class(size_t size)
+{
+    for (unsigned i = 0; i < OBJECT_CLASSES; ++i)
+        if (object_sizes[i] == size) return i;
+    return OBJECT_CLASSES;
+}
+
+static bool object_matches(const HeapBlock *b, unsigned slot, unsigned cls,
+                           unsigned i, const CacheEntry *entry)
+{
+    return b->magic == HEAP_BLOCK_MAGIC && b->state == HEAP_BLOCK_REGISTERED &&
+           b->_pad[0] == slot && b->_pad[1] == cls * CACHE_WIDTH + i &&
+           !b->_pad[2] && b->size == entry->capacity &&
+           b->size == object_sizes[cls];
+}
+
+/* Only called with an exact address obtained from a claimed permanent
+ * entry. Neither the probe address nor client bytes authorize a read. */
+static HeapBlock *object_block(uintptr_t key)
+{
+    return (HeapBlock *)((key & ~(uintptr_t)CACHE_TAG) - sizeof(HeapBlock));
+}
+
+static void heap_release_block(HeapBlock *b)
+{
+    ++g_heap_changes;
+    g_heap_used_bytes -= b->size;
+    b->state = HEAP_BLOCK_FREE;
+    b->_pad[0] = b->_pad[1] = b->_pad[2] = 0;
+    heap_coalesce(b);
+}
+
+static unsigned object_drain(unsigned slot, unsigned cls, unsigned limit)
+{
+#if defined(HOBBYOS_IRQ_ENTRY_DIAGNOSTIC) && HOBBYOS_IRQ_ENTRY_DIAGNOSTIC
+    _Static_assert(2 * CACHE_BATCH <= IRQ_HEAP_MARKS, "heap drain checkpoints");
+#endif
+    unsigned n = 0;
+    irq_flags_t flags = spin_lock_irqsave(&g_heap_lock);
+    CACHE_EVENT(g_object_domain, cache_slot(), backend);
+    HEAP_BEGIN(IRQ_HEAP_FREE, 0);
+    for (unsigned i = 0; i < CACHE_WIDTH && n < limit; ++i) {
+        CacheEntry *entry = &g_object_lanes[slot][cls].entries[i];
+        uintptr_t key = entry_load(entry);
+        if ((key & CACHE_TAG) != CACHE_RETIRED) continue;
+        uintptr_t address = key & ~(uintptr_t)CACHE_TAG;
+        if (!entry_claim(entry, key, address | CACHE_RETURNING)) continue;
+        HeapBlock *b = object_block(key);
+        if (!object_matches(b, slot, cls, i, entry))
+            kpanic("heap cache reservation mismatch");
+        entry_publish(entry, 0);
+        HEAP_MARK(IRQ_HEAP_POINTER, 1, 0);
+        heap_release_block(b);
+        CACHE_EVENT(g_object_domain, slot, drained);
+        ++n;
+    }
+    if (!n) { HEAP_MARK(IRQ_HEAP_POINTER, 0, 0); }
+    HEAP_END();
+    spin_unlock_irqrestore(&g_heap_lock, flags);
+    return n;
+}
+
+static void object_collect(void)
+{
+    cache_close(&g_object_domain);
+    for (unsigned s = 0; s < HOBBYOS_MAX_CPUS; ++s)
+        for (unsigned c = 0; c < OBJECT_CLASSES; ++c)
+            for (unsigned i = 0; i < CACHE_WIDTH; i += CACHE_BATCH)
+                if (object_drain(s, c, CACHE_BATCH) < CACHE_BATCH) break;
+}
+
+void heap_cache_drain(void)
+{
+    object_collect();
+    cache_open(&g_object_domain);
+}
+
+#ifdef HOBBYOS_SELFTEST
+/* Sampled in the same IF-clear scope as the measured operation. */
+uint64_t heap_cache_local_operations(void)
+{
+    unsigned slot = cache_slot();
+    if (slot >= HOBBYOS_MAX_CPUS) return 0;
+    AllocatorEvents *e = &g_object_domain.owners[slot].events;
+    return __atomic_load_n(&e->hits, __ATOMIC_RELAXED) +
+           __atomic_load_n(&e->local, __ATOMIC_RELAXED);
+}
+#endif
+
+void heap_cache_events(AllocatorEvents *out)
+{
+    cache_events(&g_object_domain, out);
+}
+
+static void *object_take(unsigned slot, unsigned cls)
+{
+    CacheLane *lane = &g_object_lanes[slot][cls];
+    for (unsigned i = 0; i < CACHE_WIDTH; ++i) {
+        CacheEntry *entry = &lane->entries[i];
+        uintptr_t key = entry_load(entry);
+        if ((key & CACHE_TAG) != CACHE_RETIRED) continue;
+        uintptr_t address = key & ~(uintptr_t)CACHE_TAG;
+        if (!entry_claim(entry, key, address | CACHE_RETURNING)) continue;
+        if (!object_matches(object_block(key), slot, cls, i, entry))
+            kpanic("heap cache allocation mismatch");
+        entry_publish(entry, address | CACHE_LIVE);
+        return (void *)address;
+    }
+    return NULL;
+}
+
+static void object_refill(HeapBlock *first, unsigned slot, unsigned cls)
+{
+    if (slot >= HOBBYOS_MAX_CPUS || cls >= OBJECT_CLASSES ||
+        first->size != object_sizes[cls] ||
+        cache_paused(&g_object_domain)) return;
+    unsigned n = 0;
+    uint64_t visits = 0;
+    for (unsigned i = 0; i < CACHE_WIDTH && n < CACHE_BATCH; ++i) {
+        CacheEntry *entry = &g_object_lanes[slot][cls].entries[i];
+        if (entry_load(entry)) continue;
+        HeapBlock *b = first;
+        if (n) {
+            b = heap_scan_fit(object_sizes[cls], true, &visits);
+            if (!b || (b->size != object_sizes[cls] && !heap_can_split(b, object_sizes[cls])))
+                break;
+            heap_try_split_block(b, object_sizes[cls]);
+            g_heap_used_bytes += b->size;
+            CACHE_EVENT(g_object_domain, slot, refilled);
+        }
+        b->state = HEAP_BLOCK_REGISTERED;
+        b->_pad[0] = (uint8_t)slot;
+        b->_pad[1] = (uint8_t)(cls * CACHE_WIDTH + i);
+        cache_register(entry, (uintptr_t)payload_from_block(b), b->size, !n);
+        ++n;
+    }
+    if (n) CACHE_EVENT(g_object_domain, slot, refills);
+    /* One checkpoint covers every extra search in this bounded batch,
+     * including a final miss. The primary fit has its own earlier mark. */
+    if (visits) HEAP_MARK(IRQ_HEAP_REFILL, visits, 0);
+}
+
+static bool object_release(uintptr_t ptr)
+{
+    irq_flags_t flags = cache_save();
+    unsigned slot = cache_slot(), excess = OBJECT_CLASSES;
+    bool released = false;
+    CACHE_EVENT(g_object_domain, slot, releases);
+    if (slot < HOBBYOS_MAX_CPUS && !(ptr & CACHE_TAG) &&
+        cache_enter(&g_object_domain, slot)) {
+        for (unsigned cls = 0; cls < OBJECT_CLASSES && !released; ++cls) {
+            CacheLane *lane = &g_object_lanes[slot][cls];
+            for (unsigned i = 0; i < CACHE_WIDTH; ++i) {
+                CacheEntry *entry = &lane->entries[i];
+                uintptr_t key = entry_load(entry);
+                if (key != (ptr | CACHE_LIVE) ||
+                    !entry_claim(entry, key, ptr | CACHE_RETURNING)) continue;
+                HeapBlock *b = object_block(key);
+                if (!object_matches(b, slot, cls, i, entry)) {
+                    entry_publish(entry, key);
+                    break;
+                }
+                lock_validator_retire_range(ptr, b->size);
+                entry_publish(entry, ptr | CACHE_RETIRED);
+                released = true;
+                if (entry_count(lane) > CACHE_HIGH) excess = cls;
+                else CACHE_EVENT(g_object_domain, slot, local);
+                break;
+            }
+        }
+        cache_leave(&g_object_domain, slot);
+    }
+    cache_restore(flags);
+    if (excess < OBJECT_CLASSES) (void)object_drain(slot, excess, CACHE_BATCH);
+    return released;
+}
+
+static CacheEntry *object_lookup_locked(HeapBlock *b)
+{
+    unsigned slot = b->_pad[0], cls = b->_pad[1] / CACHE_WIDTH;
+    unsigned i = b->_pad[1] % CACHE_WIDTH;
+    if (slot >= HOBBYOS_MAX_CPUS || cls >= OBJECT_CLASSES) return NULL;
+    CacheEntry *entry = &g_object_lanes[slot][cls].entries[i];
+    if ((entry_load(entry) & ~(uintptr_t)CACHE_TAG) != (uintptr_t)payload_from_block(b) ||
+        !object_matches(b, slot, cls, i, entry)) return NULL;
+    return entry;
+}
+
+static void *heap_allocate(size_t size, size_t alignment)
 {
     IRQ_LATENCY_SCOPE(IRQ_PATH_HEAP);
     if (size == 0)
@@ -505,13 +721,42 @@ void *kmalloc(size_t size)
         return NULL;
     }
 
+    unsigned cls = alignment ? OBJECT_CLASSES : object_class(size);
+    irq_flags_t saved = cache_save();
+    unsigned slot = cache_slot();
+    void *hit = NULL;
+    CACHE_EVENT(g_object_domain, slot, allocations);
+    if (cls < OBJECT_CLASSES) {
+        CACHE_EVENT(g_object_domain, slot, eligible);
+        if (slot < HOBBYOS_MAX_CPUS && cache_enter(&g_object_domain, slot)) {
+            hit = object_take(slot, cls);
+            if (hit) CACHE_EVENT(g_object_domain, slot, hits);
+            cache_leave(&g_object_domain, slot);
+        }
+    }
+    cache_restore(saved);
+    if (hit) return hit;
+
     HeapPreparedRegion region = {0};
     irq_flags_t flags = spin_lock_irqsave(&g_heap_lock);
+    CACHE_EVENT(g_object_domain, cache_slot(), backend);
     HEAP_BEGIN(IRQ_HEAP_ALLOCATE, 0);
 
     heap_blocks_init_once();
 
-    HeapBlock *b = heap_find_first_fit(size);
+    bool exact = cls < OBJECT_CLASSES && cache_slot() < HOBBYOS_MAX_CPUS;
+    HeapBlock *b = exact ? heap_find_fit(size, true) : heap_find_first_fit(size);
+    bool pressure = !b && cpu_cache_runtime();
+    if (pressure) {
+        CACHE_EVENT(g_object_domain, cache_slot(), pressure);
+        HEAP_END();
+        spin_unlock_irqrestore(&g_heap_lock, flags);
+        object_collect();
+        flags = spin_lock_irqsave(&g_heap_lock);
+        CACHE_EVENT(g_object_domain, cache_slot(), backend);
+        HEAP_BEGIN(IRQ_HEAP_RECHECK, 0);
+        b = heap_find_fit(size, exact);
+    }
     if (!b)
     {
 
@@ -520,6 +765,7 @@ void *kmalloc(size_t size)
         {
             HEAP_END();
             spin_unlock_irqrestore(&g_heap_lock, flags);
+            if (pressure) cache_open(&g_object_domain);
             heap_reject(&g_heap_hardening.allocation_overflow);
             return NULL;
         }
@@ -528,19 +774,22 @@ void *kmalloc(size_t size)
         spin_unlock_irqrestore(&g_heap_lock, flags);
         (void)heap_prepare_region(grow, &region);
         flags = spin_lock_irqsave(&g_heap_lock);
+        CACHE_EVENT(g_object_domain, cache_slot(), backend);
         HEAP_BEGIN(IRQ_HEAP_RECHECK, grow/PAGE_SIZE+(grow%PAGE_SIZE!=0));
         /* A concurrent free or growth wins in the original first-fit order. */
-        b = heap_find_first_fit(size);
+        b = heap_find_fit(size, exact);
         if (!b)
         {
             bool published = heap_publish_prepared_locked(&region);
             HEAP_MARK(IRQ_HEAP_PUBLISH, g_heap_region_count, 0);
-            if (published) b = heap_find_first_fit(size);
+            if (published) b = heap_find_fit(size, exact);
         }
         if (!b)
         {
             HEAP_END();
             spin_unlock_irqrestore(&g_heap_lock, flags);
+            if (pressure) cache_open(&g_object_domain);
+            CACHE_EVENT(g_object_domain, slot, failures);
             heap_release_prepared(&region);
             return NULL;
         }
@@ -550,17 +799,44 @@ void *kmalloc(size_t size)
     HEAP_OPERATION_BEGIN();
     heap_try_split_block(b, size);
 
+    ++g_heap_changes;
     b->state = HEAP_BLOCK_ALLOCATED;
+    b->_pad[2] = alignment ? (uint8_t)__builtin_ctzll(alignment) : 0;
     g_heap_used_bytes += (uint64_t)b->size;
 
     void *ret = payload_from_block(b);
     HEAP_OPERATION_END();
+    if (alignment) {
+        uintptr_t payload = (uintptr_t)ret;
+        uint64_t user;
+        if (!align_up_u64_checked(payload + sizeof(AlignedAllocHeader), alignment, &user)) {
+            heap_release_block(b);
+            HEAP_END();
+            spin_unlock_irqrestore(&g_heap_lock, flags);
+            if (pressure) cache_open(&g_object_domain);
+            heap_release_prepared(&region);
+            heap_reject(&g_heap_hardening.allocation_overflow);
+            return NULL;
+        }
+        AlignedAllocHeader *header = (AlignedAllocHeader *)(uintptr_t)(user - sizeof(*header));
+        *header = (AlignedAllocHeader){ALIGNED_MAGIC,
+            ALIGNED_CANARY ^ payload ^ user ^ alignment, ret, (void *)(uintptr_t)user, alignment};
+        ret = (void *)(uintptr_t)user;
+    } else {
+        object_refill(b, cache_slot(), cls);
+    }
     HEAP_MARK(IRQ_HEAP_METADATA, 1, previous_size!=b->size ? sizeof(HeapBlock) : 0);
 
     HEAP_END();
     spin_unlock_irqrestore(&g_heap_lock, flags);
+    if (pressure) cache_open(&g_object_domain);
     heap_release_prepared(&region);
     return ret;
+}
+
+void *kmalloc(size_t size)
+{
+    return heap_allocate(size, 0);
 }
 
 void *kmalloc_aligned(size_t size, size_t alignment)
@@ -583,30 +859,7 @@ void *kmalloc_aligned(size_t size, size_t alignment)
     }
     size_t raw_size = size + alignment + sizeof(AlignedAllocHeader);
 
-    void *raw = kmalloc(raw_size);
-    if (!raw)
-        return NULL;
-
-    uint8_t *base = (uint8_t *)raw + sizeof(AlignedAllocHeader);
-    uint64_t aligned_value = 0;
-    if (!align_up_u64_checked((uint64_t)(uintptr_t)base,
-                              (uint64_t)alignment, &aligned_value))
-    {
-        kfree(raw);
-        heap_reject(&g_heap_hardening.allocation_overflow);
-        return NULL;
-    }
-    uintptr_t aligned = (uintptr_t)aligned_value;
-
-    AlignedAllocHeader *hdr = (AlignedAllocHeader *)(aligned - sizeof(AlignedAllocHeader));
-    hdr->magic = ALIGNED_MAGIC;
-    hdr->canary = ALIGNED_CANARY ^ (uint64_t)(uintptr_t)raw ^
-                  (uint64_t)aligned ^ (uint64_t)alignment;
-    hdr->raw_ptr = raw;
-    hdr->user_ptr = (void *)aligned;
-    hdr->alignment = alignment;
-
-    return (void *)aligned;
+    return heap_allocate(raw_size, alignment);
 }
 
 static bool heap_free_checked(void *ptr)
@@ -621,7 +874,9 @@ static bool heap_free_checked(void *ptr)
         return false;
     }
 
+    if (object_release((uintptr_t)ptr)) return true;
     irq_flags_t flags = spin_lock_irqsave(&g_heap_lock);
+    CACHE_EVENT(g_object_domain, cache_slot(), backend);
     HEAP_BEGIN(IRQ_HEAP_FREE, 0);
     uintptr_t address = (uintptr_t)ptr;
     uint64_t *reject_counter = NULL;
@@ -649,13 +904,26 @@ static bool heap_free_checked(void *ptr)
     }
 
     uintptr_t payload = (uintptr_t)payload_from_block(b);
-    bool valid_pointer = address == payload;
+    CacheEntry *entry = NULL;
+    if (b->state == HEAP_BLOCK_REGISTERED) {
+        entry = object_lookup_locked(b);
+        if (!entry || address != payload) {
+            reject_counter = &g_heap_hardening.free_interior;
+            goto reject;
+        }
+        if (!entry_claim(entry, payload | CACHE_LIVE, payload | CACHE_RETURNING)) {
+            reject_counter = &g_heap_hardening.double_free;
+            goto reject;
+        }
+    }
+    bool valid_pointer = address == payload && !b->_pad[2];
     AlignedAllocHeader aligned_header;
     uintptr_t header_address = 0;
     if (!valid_pointer)
     {
         uintptr_t payload_end = payload + b->size;
-        if (address < payload + sizeof(AlignedAllocHeader))
+        if (!b->_pad[2] || b->_pad[2] >= 64 ||
+            address < payload + sizeof(AlignedAllocHeader))
         {
             reject_counter = &g_heap_hardening.free_interior;
             goto reject;
@@ -678,6 +946,8 @@ static bool heap_free_checked(void *ptr)
                         aligned_header.user_ptr == ptr &&
                         is_pow2_u64((uint64_t)aligned_header.alignment) &&
                         aligned_header.alignment >= HEAP_ALIGN &&
+                        aligned_header.alignment == (UINT64_C(1) << b->_pad[2]) &&
+                        address - payload - sizeof(AlignedAllocHeader) < aligned_header.alignment &&
                         address % aligned_header.alignment == 0;
         if (!valid_pointer)
         {
@@ -687,14 +957,13 @@ static bool heap_free_checked(void *ptr)
         memset((void *)header_address, 0, sizeof(AlignedAllocHeader));
     }
 
-    b->state = HEAP_BLOCK_FREE;
-    if (g_heap_used_bytes >= (uint64_t)b->size)
-        g_heap_used_bytes -= (uint64_t)b->size;
-    else
-        g_heap_used_bytes = 0;
-
+    lock_validator_retire_range(payload,b->size);
+    if (entry) {
+        if (b->_pad[0] != cache_slot()) CACHE_EVENT(g_object_domain, b->_pad[0], remote);
+        entry_publish(entry, 0);
+    }
     HEAP_MARK(IRQ_HEAP_POINTER, 1, header_address ? sizeof(AlignedAllocHeader) : 0);
-    heap_coalesce(b);
+    heap_release_block(b);
     HEAP_END();
     spin_unlock_irqrestore(&g_heap_lock, flags);
     return true;
@@ -720,52 +989,6 @@ bool heap_test_free(void *ptr)
     return heap_free_checked(ptr);
 }
 #endif
-
-bool heap_get_stats(HeapStats *out_stats)
-{
-    IRQ_LATENCY_SCOPE(IRQ_PATH_HEAP);
-    if (!out_stats)
-        return false;
-
-    if (!g_heap_lock_ready)
-        init_heap();
-
-    irq_flags_t flags = spin_lock_irqsave(&g_heap_lock);
-    HEAP_BEGIN(IRQ_HEAP_STATS, 0);
-
-    HeapStats st;
-    st.total_bytes = g_heap_total_bytes;
-    st.used_bytes = g_heap_used_bytes;
-    st.free_bytes = (g_heap_total_bytes >= g_heap_used_bytes) ? (g_heap_total_bytes - g_heap_used_bytes) : 0;
-
-    st.blocks_total = 0;
-    st.blocks_free = 0;
-    st.largest_free_bytes = 0;
-
-    if (g_heap_initialized)
-    {
-        struct list_head *it;
-        list_for_each(it, &g_heap_blocks)
-        {
-            HeapBlock *b = list_entry(it, HeapBlock, link);
-            st.blocks_total++;
-
-            if (block_is_free(b))
-            {
-                st.blocks_free++;
-                if ((uint64_t)b->size > st.largest_free_bytes)
-                    st.largest_free_bytes = (uint64_t)b->size;
-            }
-        }
-    }
-
-    *out_stats = st;
-    HEAP_MARK(IRQ_HEAP_STATISTICS, st.blocks_total, sizeof(st));
-
-    HEAP_END();
-    spin_unlock_irqrestore(&g_heap_lock, flags);
-    return true;
-}
 
 bool heap_get_hardening_stats(HeapHardeningStats *out_stats)
 {
@@ -795,73 +1018,140 @@ static bool heap_span_in_region(uintptr_t start, uintptr_t end)
     return false;
 }
 
+/* The list contains reservations. A local transition leaves its topology
+ * and capacities alone. Optimistic readers close admission only for the
+ * final directory cut. Otherwise a long scan forces every hit to invalidate the walk. */
+static bool heap_walk(HeapCensus *out, bool *changed, bool exclusive)
+{
+    irq_flags_t flags = spin_lock_irqsave(&g_heap_lock);
+    HEAP_BEGIN(IRQ_HEAP_INTEGRITY, 0);
+    uint64_t version = g_heap_changes;
+    HeapCensus cut = {0};
+    HeapStats *st = &cut.logical;
+    st->total_bytes = g_heap_total_bytes;
+    uint64_t region_bytes = 0, reserved = 0;
+    bool valid = g_heap_initialized && g_heap_blocks.next && g_heap_blocks.prev;
+    for (unsigned i = 0; valid && i < g_heap_region_count; ++i) {
+        HeapRegion r = g_heap_regions[i];
+        valid = r.end > r.start && region_bytes <= UINT64_MAX - (r.end - r.start);
+        if (valid) region_bytes += r.end - r.start;
+    }
+    HeapBlock *previous = NULL;
+    struct list_head *it = g_heap_blocks.next;
+    while (valid && it != &g_heap_blocks) {
+        if (!exclusive && st->blocks_total && !(st->blocks_total % 128u) && (flags & 512u)) {
+            HEAP_MARK(IRQ_HEAP_VALIDATE, 128, 0);
+            HEAP_END();
+            spin_unlock_irqrestore(&g_heap_lock, flags);
+            flags = spin_lock_irqsave(&g_heap_lock);
+            HEAP_BEGIN(IRQ_HEAP_INTEGRITY, 0);
+            if (version != g_heap_changes) {
+                *changed = true;
+                valid = false;
+                break;
+            }
+        }
+        HeapBlock *b = list_entry(it, HeapBlock, link);
+        uintptr_t start = (uintptr_t)b;
+        if (!it->next || !it->prev || it->next->prev != it || it->prev->next != it ||
+            b->magic != HEAP_BLOCK_MAGIC || start > UINTPTR_MAX - sizeof(*b) ||
+            start + sizeof(*b) > UINTPTR_MAX - b->size ||
+            !heap_span_in_region(start, start + sizeof(*b) + b->size) ||
+            ++st->blocks_total > st->total_bytes / sizeof(*b)) {
+            valid = false;
+            break;
+        }
+        if (block_is_free(b)) {
+            valid = !(previous && block_is_free(previous) && blocks_contiguous(previous, b)) &&
+                    cut.global_payload_bytes <= UINT64_MAX - b->size;
+            cut.global_payload_bytes += b->size;
+            ++st->blocks_free;
+            if (st->largest_free_bytes < b->size) st->largest_free_bytes = b->size;
+        } else if (block_is_allocated(b)) {
+            valid = reserved <= UINT64_MAX - b->size;
+            reserved += b->size;
+            if (b->state == HEAP_BLOCK_REGISTERED) {
+                CacheEntry *entry = object_lookup_locked(b);
+                valid = valid && entry != NULL;
+                ++cut.registered_blocks;
+            }
+        } else valid = false;
+        it = it->next;
+        previous = b;
+    }
+    if (!exclusive) {
+        HEAP_MARK(IRQ_HEAP_VALIDATE, st->blocks_total, 0);
+        HEAP_END();
+        spin_unlock_irqrestore(&g_heap_lock, flags);
+        if (!valid) return false;
+        cache_close(&g_object_domain);
+        flags = spin_lock_irqsave(&g_heap_lock);
+        HEAP_BEGIN(IRQ_HEAP_STATS, 0);
+        if (g_heap_changes != version) {
+            valid = false;
+            *changed = true;
+        }
+    }
+    unsigned registered = 0;
+    for (unsigned s = 0; valid && s < HOBBYOS_MAX_CPUS; ++s)
+        for (unsigned c = 0; c < OBJECT_CLASSES; ++c)
+            for (unsigned i = 0; i < CACHE_WIDTH; ++i) {
+                CacheEntry *entry = &g_object_lanes[s][c].entries[i];
+                uintptr_t key = entry_load(entry);
+                if (!key) continue;
+                ++registered;
+                if ((key & CACHE_TAG) == CACHE_RETIRED) {
+                    cut.cached_bytes += entry->capacity;
+                    ++cut.cached_blocks;
+                    ++st->blocks_free;
+                } else if ((key & CACHE_TAG) != CACHE_LIVE) valid = false;
+            }
+    cut.metadata_bytes = (uint64_t)st->blocks_total * sizeof(HeapBlock);
+    valid = valid && registered == cut.registered_blocks &&
+            region_bytes == st->total_bytes && reserved == g_heap_used_bytes &&
+            cut.cached_bytes <= reserved && reserved <= region_bytes &&
+            cut.metadata_bytes <= region_bytes - reserved &&
+            cut.global_payload_bytes == region_bytes - reserved - cut.metadata_bytes;
+    st->used_bytes = reserved - cut.cached_bytes;
+    st->free_bytes = region_bytes - st->used_bytes;
+    HEAP_MARK(exclusive ? IRQ_HEAP_VALIDATE : IRQ_HEAP_STATISTICS, st->blocks_total, 0);
+    HEAP_END();
+    spin_unlock_irqrestore(&g_heap_lock, flags);
+    cache_open(&g_object_domain);
+    if (valid) *out = cut;
+    return valid;
+}
+
+bool heap_cache_census(HeapCensus *out)
+{
+    if (!out || !g_heap_lock_ready) return false;
+    bool changed = false;
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        changed = false;
+        bool ok = heap_walk(out, &changed, false);
+        if (!changed) return ok;
+    }
+    /* Continuous list churn cannot be reported as corruption. Retain
+     * the original locked walk as a progress guarantee. Close before
+     * taking the lock. The common walk epilogue reopens admission. */
+    cache_close(&g_object_domain);
+    return heap_walk(out, &changed, true);
+}
+
+bool heap_get_stats(HeapStats *out_stats)
+{
+    IRQ_LATENCY_SCOPE(IRQ_PATH_HEAP);
+    if (!out_stats) return false;
+    if (!g_heap_lock_ready) init_heap();
+    HeapCensus cut;
+    if (!heap_cache_census(&cut)) return false;
+    *out_stats = cut.logical;
+    return true;
+}
+
 bool heap_validate_integrity(void)
 {
     IRQ_LATENCY_SCOPE(IRQ_PATH_HEAP);
-    if (!g_heap_lock_ready)
-        return false;
-
-    irq_flags_t flags = spin_lock_irqsave(&g_heap_lock);
-    HEAP_BEGIN(IRQ_HEAP_INTEGRITY, 0);
-    HEAP_COUNT(visited);
-    bool valid = g_heap_initialized != 0 &&
-                 g_heap_blocks.next != NULL && g_heap_blocks.prev != NULL;
-    uint64_t region_bytes = 0;
-    uint64_t block_bytes = 0;
-    uint64_t used_bytes = 0;
-    HeapBlock *previous = NULL;
-
-    for (uint32_t i = 0; valid && i < g_heap_region_count; i++)
-    {
-        HeapRegion region = g_heap_regions[i];
-        valid = region.end > region.start &&
-                region_bytes <= UINT64_MAX - (region.end - region.start);
-        if (valid)
-            region_bytes += region.end - region.start;
-    }
-
-    if (valid)
-    {
-        struct list_head *it;
-        list_for_each(it, &g_heap_blocks)
-        {
-            HeapBlock *block = list_entry(it, HeapBlock, link);
-            HEAP_VISIT(visited);
-            uintptr_t start = (uintptr_t)block;
-            if (it->next == NULL || it->prev == NULL ||
-                it->next->prev != it || it->prev->next != it ||
-                block->magic != HEAP_BLOCK_MAGIC ||
-                (!block_is_free(block) && !block_is_allocated(block)) ||
-                start > UINTPTR_MAX - sizeof(HeapBlock) ||
-                start + sizeof(HeapBlock) > UINTPTR_MAX - block->size)
-            {
-                valid = false;
-                break;
-            }
-            uintptr_t end = start + sizeof(HeapBlock) + block->size;
-            uint64_t extent = (uint64_t)(end - start);
-            if (!heap_span_in_region(start, end) ||
-                block_bytes > UINT64_MAX - extent ||
-                (block_is_allocated(block) &&
-                 used_bytes > UINT64_MAX - block->size) ||
-                (previous && block_is_free(previous) &&
-                 block_is_free(block) && blocks_contiguous(previous, block)))
-            {
-                valid = false;
-                break;
-            }
-            block_bytes += extent;
-            if (block_is_allocated(block))
-                used_bytes += block->size;
-            previous = block;
-        }
-    }
-
-    valid = valid && region_bytes == g_heap_total_bytes &&
-            block_bytes == g_heap_total_bytes &&
-            used_bytes == g_heap_used_bytes;
-    HEAP_MARK(IRQ_HEAP_VALIDATE, visited, 0);
-    HEAP_END();
-    spin_unlock_irqrestore(&g_heap_lock, flags);
-    return valid;
+    HeapCensus cut;
+    return heap_cache_census(&cut);
 }

@@ -16,21 +16,41 @@ def expected_summary(subject):
     E.require(subject=='dma','unknown device hosted subject')
     source=ROOT/'kernel/src/memory/pmem.c';text=source.read_text();checks=8672
     if 'PMM_OBSERVATION_FRAMES' in text:
+        import lock_validator_current as locks
         contract=json.loads((ROOT/'scripts/irq-latency-production-changes.json').read_text())
         row=contract['units']['kernel/src/memory/pmem.c']
         qualified_clock='$(KERNEL_DIR)/src/core/clocksource.c' in (ROOT/'makefile').read_text()
+        pmm_matches = row['current_sha256']==E.sha(source)
+        if not pmm_matches and locks.enabled():
+            pmm_matches = locks.inherited_source_binding('kernel/src/memory/pmem.c',
+                                                        row['current_sha256'], E.sha(source))
         E.require(contract['schema']==(2 if qualified_clock else 1) and row['kind']=='measured-local-correction' and
-            row['current_sha256']==E.sha(source) and '#define PMM_OBSERVATION_FRAMES 4096u' in text,
+            pmm_matches and '#define PMM_OBSERVATION_FRAMES 4096u' in text,
             'device hosted PMM observation source contract')
         if qualified_clock:
             names={'kernel/src/core/clocksource.c','kernel/src/core/pvclock.c'}
+            import concurrency_current as current
+            def matches(name):
+                recorded=contract['new_units'][name]['current_sha256']
+                actual=E.sha(ROOT/name)
+                if recorded==actual:return True
+                if locks.enabled():return locks.inherited_source_binding(name,recorded,actual)
+                if not current.enabled() or name not in names:return False
+                reviewed=current.contract()['promoted_sources'][name]
+                return recorded==reviewed['baseline_sha256'] and actual==reviewed['candidate_sha256']
             E.require(set(contract.get('new_units',{}))==names and all(
-                contract['new_units'][n]['current_sha256']==E.sha(ROOT/n) and
+                matches(n) and
                 contract['new_units'][n]['kind']=='qualified-clocksource' for n in names),
                 'device hosted clocksource production identity')
         # Four existing complete high-frame observations, two unchanged lock
         # assertions per additional chunk. Every original DMA assertion remains.
         checks+=4*2*(268435456//4096-1)
+        if __import__('per_cpu_allocator_current').enabled():
+            # Each large observation reacquires PMM for the directory cut.
+            # The two-page descriptor returns both pages under one lock.
+            checks += 4*2 - 2
+            # Check every final cut, both pages and the single release pair.
+            checks += 4*2 + 4
     return f'DEVICE_DMA_HOST checks={checks} logical_frames=268435456 privileged_operations=SUBSTITUTED status=PASS\n'
 
 

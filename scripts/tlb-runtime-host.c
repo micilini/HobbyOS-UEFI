@@ -41,6 +41,9 @@ irq_flags_t irq_save(void) {uint64_t prior=flags;flags&=~UINT64_C(512);return pr
 void irq_restore(irq_flags_t saved) {flags=saved;}
 bool irq_is_enabled(void) {return (flags&512)!=0;}
 bool smp_current_cpu_slot(cpu_slot_t *out) {*out=current_slot;return current_slot<g_cpu_count;}
+/* Current accessor boundary; historical lookup fixtures remain explicit. */
+bool cpu_local_current_slot(cpu_slot_t *out) { return smp_current_cpu_slot(out); }
+
 bool smp_cpu_slot_from_apic_id(uint32_t apic,cpu_slot_t *out) {
     *out=apic-0x100;return *out<g_cpu_count;
 }

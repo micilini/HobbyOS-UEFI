@@ -1,3 +1,15 @@
+## 2026-10-16 UTC — Maintainer decision for virtual comparisons
+
+The current device-mapping work is accepted under
+[the explicit maintainer decision](../memory/device-mapping-acceptance.md), with
+its unresolved qualified timing comparison disclosed. Continue Debian/Linux
+comparisons in QEMU where their boundaries and authority are valid. When that
+authority cannot be obtained, document the specific limitation and treat the
+comparison as optional and nonblocking. This does not relax functional,
+integrity, production or regression gates, change a timing predicate, turn a
+rejected probe into a valid one, or establish latency parity. Historical
+measurement results retain their original status.
+
 # Política de validação da fundação
 
 O desenvolvimento usa QEMU para build, injeção causal, regressão e observação

@@ -9,6 +9,10 @@
 static void outb(uint16_t, uint8_t);
 #if !defined(HOBBYOS_SERIAL_PROOF_DIAGNOSTIC) || !HOBBYOS_SERIAL_PROOF_DIAGNOSTIC
 static uint8_t inb(uint16_t port) { (void)port; return 0xe9; }
+#else
+/* The capacity command is compiled alongside this exporter. A UART proof
+ * must never rely on the QEMU debug port for admission or delivery. */
+static uint8_t inb(uint16_t port) { (void)port; assert(!"unexpected debug port read"); return 0; }
 #endif
 #include "../kernel/src/memory/tlb_fixture.c"
 

@@ -150,20 +150,45 @@ if os.environ.get("HOBBYOS_ASSERT_RECORD_CURRENT") == "1":
     import low_current
     import kernel_image_current
     import stack_current
+    import lock_validator_current as debug_locks
     if kernel_image_current.enabled():low_current=kernel_image_current
     if stack_current.enabled():low_current=stack_current
     if low_current.enabled():
         promoted = ("kernel/link.ld", "kernel/src/core/panic.c", "scripts/assert-qemu.py") if stack_current.enabled() else ("kernel/link.ld",)
+        if debug_locks.enabled():
+            promoted += ("kernel/src/drivers/serial.c",)
+        import runqueue_current
+        if runqueue_current.enabled():
+            promoted += ("scripts/verify-assert-list-evidence.py",
+                         "kernel/src/shell/commands/cmd_taskmantest.c")
         contract = low_current.contract()
+        import concurrency_current as functional
         for name in promoted:
-            promotion = contract["promoted_sources"][name]
-            previous = subprocess.check_output(["git", "show", f"{low_current.BASE}:{name}"])
+            promotion = functional.unchanged_source(name) if functional.enabled() else contract["promoted_sources"][name]
+            previous = subprocess.check_output(["git", "show", f"{functional.active_base(low_current.BASE)}:{name}"])
             row = next(r for r in protected_rows if r["path"] == name)
             if (promotion["baseline_sha256"] != hashlib.sha256(previous).hexdigest() or
                     promotion["candidate_sha256"] != row["sha256"]):
                 raise SystemExit("assertion source successor differs from the approved stack boundary: " + name)
             protected_promotions.append(dict(row, approved_successor=promotion))
         protected_rows = [r for r in protected_rows if r["path"] not in promoted]
+    import per_cpu_current as cpu_local
+    if cpu_local.enabled():
+        promotion = cpu_local.contract()["promoted_sources"].get("AGENTS.md")
+        import tsc_current
+        if tsc_current.enabled():promotion = tsc_current.source_promotion("AGENTS.md")
+        policy_base_key = "baseline_sha256" if debug_locks.enabled() else "continuation_sha256"
+        previous = subprocess.check_output(["git", "show", f"{cpu_local.BASE}:AGENTS.md"])
+        row = next(r for r in protected_rows if r["path"] == "AGENTS.md")
+        if (base != cpu_local.BASE or promotion is None or
+                promotion.get(policy_base_key) != hashlib.sha256(previous).hexdigest() or
+                promotion.get("candidate_sha256") != row["sha256"]):
+            raise SystemExit("CPU-local assertion policy identity differs")
+        protected_promotions.append(dict(row, approved_successor=promotion,
+                                         current_contract=(tsc_current.NAME if tsc_current.enabled()
+                                                           else debug_locks.NAME if debug_locks.enabled()
+                                                           else cpu_local.NAME)))
+        protected_rows = [r for r in protected_rows if r["path"] != "AGENTS.md"]
 source = Path("kernel/src/core/assert_selftest.c").read_text()
 checks = {
     "scope": changed <= allowed,
@@ -401,7 +426,7 @@ case ${1:-} in
     current)
         export HOBBYOS_ASSERT_RECORD_CURRENT=1
         if [[ ${HOBBYOS_VALIDATION_CONTRACT:-} == guarded-kernel-stacks ]]; then
-            base_commit=$(PYTHONPATH=scripts python3 -c 'import stack_current; print(stack_current.BASE)')
+            base_commit=$(PYTHONPATH=scripts python3 -c 'import stack_current, concurrency_current; print(concurrency_current.active_base(stack_current.BASE))')
         fi
         [[ -n ${MEMORY_ASSERTION_EVIDENCE:-} ]]
         preflight

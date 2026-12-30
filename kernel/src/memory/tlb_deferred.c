@@ -53,9 +53,8 @@ bool tlb_deferred_finish(tlb_deferred_queue_t *q, tlb_completion_t h,
     /* Claim completion publication too, so duplicate finishes cannot overwrite. */
     if (!__atomic_compare_exchange_n(&entry->state, &running,
         (h.generation << 3) | 7, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return false;
-    if (result->status == CPU_REQUEST_OK && ((!result->requested && entry->interval.pages) ||
-        result->requested != result->acknowledged || result->missing ||
-        result->failed || result->send_failed)) {
+    if (result->status == CPU_REQUEST_OK && ((!result->requested && !result->target_count && entry->interval.pages) ||
+        !cpu_request_complete(result))) {
         __atomic_store_n(&entry->state, running, __ATOMIC_RELEASE);
         return false;
     }

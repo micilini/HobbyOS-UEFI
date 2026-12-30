@@ -87,14 +87,14 @@ static bool valid(const mapping_window_t *w, uint64_t first, uint64_t physical,
         !(flags & ~(uint64_t)(PAGE_PRESENT | PAGE_RW | PAGE_PWT | PAGE_PCD | PAGE_PAT | PAGE_NX));
 }
 
-mapping_status_t mapping_window_install(mapping_window_t *w, uint64_t first,
-    uint64_t physical, uint64_t pages, uint64_t flags)
+static mapping_status_t install(mapping_window_t *w, uint64_t first,
+    uint64_t physical, uint64_t pages, uint64_t flags, bool fresh)
 {
     IRQ_LATENCY_SCOPE(IRQ_PATH_MAPPING);
     if (!valid(w, first, physical, pages, flags)) return MAPPING_INVALID;
     for (uint64_t i = 0; i < pages; ++i) {
         uint64_t old = *leaf(w, first + i), expected = (physical + i * 4096) | flags;
-        if (old && (old & ~(uint64_t)(PAGE_ACCESSED | PAGE_DIRTY)) != expected)
+        if (old && (fresh || (old & ~(uint64_t)(PAGE_ACCESSED | PAGE_DIRTY)) != expected))
             return MAPPING_CONFLICT;
     }
     for (uint64_t i = 0; i < pages; ++i) {
@@ -103,6 +103,14 @@ mapping_status_t mapping_window_install(mapping_window_t *w, uint64_t first,
     }
     return MAPPING_OK;
 }
+
+mapping_status_t mapping_window_install(mapping_window_t *w, uint64_t first,
+    uint64_t physical, uint64_t pages, uint64_t flags)
+{ return install(w, first, physical, pages, flags, false); }
+
+mapping_status_t mapping_window_install_fresh(mapping_window_t *w, uint64_t first,
+    uint64_t physical, uint64_t pages, uint64_t flags)
+{ return install(w, first, physical, pages, flags, true); }
 
 mapping_status_t mapping_window_remove(mapping_window_t *w, uint64_t first,
     uint64_t physical, uint64_t pages, uint64_t flags)

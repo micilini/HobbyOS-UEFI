@@ -1,6 +1,7 @@
 /* Real deferred admission/worker code with substituted IRQ, semaphore, task
  * and synchronous service primitives. No privileged function is executed. */
 #include "../kernel/src/memory/kernel_tlb.h"
+#include "../kernel/src/cpu/cache_maintenance.h"
 #include "../kernel/src/memory/paging_private.h"
 #include "../kernel/src/core/idt.h"
 #include "../kernel/src/core/interrupt_context.h"
@@ -15,6 +16,15 @@
 
 PageTable *g_kernel_pml4=(PageTable *)0x1000;
 uint64_t paging_kernel_root_physical(void) { return 0x1000; }
+/* This fixture only calls deferred invalidation. Cache admission/execution is
+ * exercised by the separate real cache/owner producer tests. */
+cpu_cache_capability_t cpu_cache_common(void) { abort(); }
+bool cpu_cache_range_valid(uint64_t first,uint64_t bytes,const cpu_cache_capability_t *c)
+{ (void)first;(void)bytes;(void)c;abort(); }
+bool cpu_cache_execute_local(uint64_t first,uint64_t bytes,uint32_t slot,uint32_t apic)
+{ (void)first;(void)bytes;(void)slot;(void)apic;abort(); }
+bool paging_query_range(uint64_t first,size_t bytes,uint64_t *physical)
+{ (void)first;(void)bytes;(void)physical;abort(); }
 volatile int g_panic_in_progress;
 static _Thread_local uint64_t flags=514;
 static _Thread_local unsigned depth;
@@ -28,6 +38,9 @@ irq_flags_t irq_save(void) {uint64_t old=flags;flags&=~512u;return old;}
 void irq_restore(irq_flags_t old) {flags=old;}
 bool irq_is_enabled(void) {return (flags&512)!=0;}
 bool smp_current_cpu_slot(cpu_slot_t *out) {*out=0;return true;}
+/* Current accessor boundary; historical lookup fixtures remain explicit. */
+bool cpu_local_current_slot(cpu_slot_t *out) { return smp_current_cpu_slot(out); }
+
 bool interrupt_context_snapshot(cpu_slot_t slot,interrupt_cpu_snapshot_t *out) {
     assert(!slot && !irq_is_enabled());*out=(interrupt_cpu_snapshot_t){.depth=depth,.initialized=1};return true;
 }

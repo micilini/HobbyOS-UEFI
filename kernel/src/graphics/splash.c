@@ -1,5 +1,7 @@
 #include "../memory/physical_translation.h"
 #include "splash.h"
+#include "boot_activity.h"
+#include "../../../shared/boot_spinner.h"
 #include "graphics.h"
 #include "../memory/pmem.h"
 #include "console.h"
@@ -24,6 +26,80 @@
 #define SPLASH_OPACITY_BUCKET 10u
 #define SPLASH_CADENCE_MIN_MONOTONIC_MS 10000u
 #define SPLASH_CADENCE_MIN_FRACTION 4u
+
+extern volatile int g_panic_in_progress;
+static struct {
+    uint32_t x, y, phase, frames;
+    uint64_t last_ms, release_ms, max_gap_ms[2];
+    bool drawing, released;
+} activity;
+
+static void activity_draw(bool erase)
+{
+    static uint32_t tile[BOOT_SPINNER_SIZE * BOOT_SPINNER_SIZE];
+    Framebuffer *fb = graphics_framebuffer();
+    if (!activity.drawing || !fb || !fb->BaseAddress ||
+        __atomic_load_n(&g_panic_in_progress, __ATOMIC_ACQUIRE))
+        return;
+    if (!erase) boot_spinner_frame(tile, activity.phase);
+    volatile uint32_t *screen = fb->BaseAddress;
+    for (unsigned y = 0; y < BOOT_SPINNER_SIZE; ++y) {
+        size_t row = (size_t)(activity.y + y) * fb->PixelsPerScanLine + activity.x;
+        for (unsigned x = 0; x < BOOT_SPINNER_SIZE; ++x)
+            screen[row + x] = erase ? 0 : tile[y * BOOT_SPINNER_SIZE + x];
+    }
+    __asm__ volatile("sfence" ::: "memory");
+    if (!erase) ++activity.frames;
+}
+
+void boot_activity_begin(void)
+{
+    Framebuffer *fb = graphics_framebuffer();
+    if (!fb || !fb->BaseAddress || fb->PixelsPerScanLine < fb->Width ||
+        (uint64_t)fb->PixelsPerScanLine * fb->Height > fb->BufferSize / 4 ||
+        !boot_spinner_position(fb->Width, fb->Height, &activity.x, &activity.y))
+        return;
+    console_set_render_suspended(1);
+    activity.drawing = true;
+    activity_draw(false);
+    serial_write_all("[GRAPHICS][LOADING] BEGIN\n");
+}
+
+static void activity_observe_gap(uint64_t now_ms)
+{
+    if (now_ms <= activity.last_ms) return;
+    uint64_t gap = now_ms - activity.last_ms;
+    if (gap > activity.max_gap_ms[activity.released])
+        activity.max_gap_ms[activity.released] = gap;
+}
+
+void boot_activity_at(uint64_t now_ms)
+{
+    if (!activity.drawing || now_ms <= activity.last_ms) return;
+    uint64_t steps = (now_ms - activity.last_ms) / 20;
+    if (!steps) return;
+    /* Skip late frames. Bound the angle advanced per visit so slow boot
+     * operations never reverse the apparent motion or cause a full lap. */
+    activity_observe_gap(now_ms);
+    activity.last_ms = now_ms;
+    activity.phase = (activity.phase + (steps > 4 ? 4 : (unsigned)steps)) %
+                     BOOT_SPINNER_STEPS;
+    activity_draw(false);
+}
+
+void boot_activity_progress(void)
+{
+    if (activity.drawing && clock_monotonic_is_ready())
+        boot_activity_at(clock_monotonic_ms());
+}
+
+void boot_activity_release(uint64_t now_ms)
+{
+    /* BSP interrupts are still masked. No runtime tick could precede this. */
+    boot_activity_at(now_ms);
+    activity.release_ms = now_ms;
+    activity.released = true;
+}
 
 typedef struct {
     SimpleImage *logo;
@@ -167,13 +243,16 @@ static splash_wait_decision_t splash_wait_decide(uint64_t elapsed_ms,
 }
 
 static bool splash_clockevent_cadence_degraded(
-    uint64_t monotonic_ms, const timer_clockevent_snapshot_t *event)
+    uint64_t monotonic_ms, uint64_t release_ms,
+    const timer_clockevent_snapshot_t *event)
 {
-    if (!event || !event->active || event->period_us != 1000u)
+    if (!event || !event->active || event->period_us != 1000u ||
+        monotonic_ms < release_ms)
         return true;
-    if (monotonic_ms < SPLASH_CADENCE_MIN_MONOTONIC_MS)
+    uint64_t elapsed_ms = monotonic_ms - release_ms;
+    if (elapsed_ms < SPLASH_CADENCE_MIN_MONOTONIC_MS)
         return false;
-    return event->total_ticks < monotonic_ms / SPLASH_CADENCE_MIN_FRACTION;
+    return event->total_ticks < elapsed_ms / SPLASH_CADENCE_MIN_FRACTION;
 }
 
 static splash_wait_decision_t splash_sample(splash_timing_t *timing)
@@ -309,9 +388,14 @@ bool splash_model_selftest(void)
     };
     timer_clockevent_snapshot_t degraded_event = healthy_event;
     degraded_event.total_ticks = 1000;
+    timer_clockevent_snapshot_t delayed = healthy_event;
+    delayed.total_ticks = 2354;
     bool cadence_policy =
-        !splash_clockevent_cadence_degraded(11000, &healthy_event) &&
-        splash_clockevent_cadence_degraded(11000, &degraded_event);
+        !splash_clockevent_cadence_degraded(11000, 0, &healthy_event) &&
+        splash_clockevent_cadence_degraded(11000, 0, &degraded_event) &&
+        !splash_clockevent_cadence_degraded(21130, 17815, &delayed) &&
+        splash_clockevent_cadence_degraded(28815, 17815, &delayed) &&
+        splash_clockevent_cadence_degraded(1, 2, &healthy_event);
     suspended = 1;
     splash_model_cleanup(&suspended);
     bool complete_restores = suspended == 0;
@@ -336,6 +420,23 @@ splash_result_t play_splash_screen(BootInfo *boot_info)
     splash_plan_t plan = {0};
     splash_timing_t timing = {.period_us = 1000u};
     uint8_t suspended = 0;
+    if (activity.drawing) {
+        activity_observe_gap(clock_monotonic_ms());
+        activity_draw(true);
+        activity.drawing = false;
+        char line[192];
+        char *end = splash_append_text(line, "[GRAPHICS][LOADING] END frames=");
+        end = splash_append_u64(end, activity.frames);
+        end = splash_append_text(end, " release_ms=");
+        end = splash_append_u64(end, activity.release_ms);
+        end = splash_append_text(end, " early_gap_ms=");
+        end = splash_append_u64(end, activity.max_gap_ms[0]);
+        end = splash_append_text(end, " runtime_gap_ms=");
+        end = splash_append_u64(end, activity.max_gap_ms[1]);
+        *end++ = '\n';
+        *end = 0;
+        serial_write_all(line);
+    }
     splash_marker("BEGIN", -1, NULL);
     console_set_render_suspended(1);
     suspended = 1;
@@ -364,8 +465,9 @@ splash_result_t play_splash_screen(BootInfo *boot_info)
         timing.last_ticks = event.total_ticks;
     }
 
-    if (splash_clockevent_cadence_degraded(timing.monotonic_start_ms,
-                                           &event)) {
+    if (!activity.released ||
+        splash_clockevent_cadence_degraded(timing.monotonic_start_ms,
+                                          activity.release_ms, &event)) {
         result = SPLASH_RESULT_ABORTED_RENDER_BUDGET;
         splash_marker(
             "ABORT", -1,

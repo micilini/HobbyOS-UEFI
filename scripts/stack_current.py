@@ -34,6 +34,8 @@ def functions(source):
     return result
 
 def contract(root=ROOT):
+    import concurrency_current as functional
+    if functional.enabled(): return functional.contract(root)
     import irq_latency_current as observer
     if observer.enabled():return observer.contract(root)
     import tlb_current as T
@@ -59,6 +61,8 @@ def contract(root=ROOT):
     return value
 
 def scope(family):
+    import concurrency_current as functional
+    if functional.enabled(): return functional.scope(family)
     import irq_latency_current as observer
     if observer.enabled():return observer.scope(family)
     value=contract()
@@ -74,6 +78,8 @@ def scope(family):
         'protected':value['immutable_reviewed_anchors']}
 
 def audit_sites(root=ROOT):
+    import concurrency_current as functional
+    if functional.enabled(): return functional.audit_sites(root)
     import irq_latency_current as observer
     if observer.enabled():return observer.audit_sites(root)
     import tlb_current as T
@@ -82,6 +88,8 @@ def audit_sites(root=ROOT):
     return {'sites':len(actual),'sha256':E.identity(actual)}
 
 def source_guard(root=ROOT):
+    import concurrency_current as functional
+    if functional.enabled(): return functional.source_guard(root)
     import irq_latency_current as observer
     if observer.enabled():return observer.source_guard(root)
     import device_current
@@ -101,7 +109,9 @@ def boundary_semantics(root=ROOT):
     E.require('kmalloc_aligned(STACK_SIZE' not in create and 'kernel_stack_acquire(' in create and
         'kernel_stack_bind_task(' in create and 'kernel_stack_publish(' in create and
         'kernel_stack_discard(' in create,'stack scheduler acquisition/failure/publication adapter')
-    E.require(reap.index('spin_unlock_irqrestore(')<reap.index('kernel_stack_retire(')<reap.index('kfree(t)'),
+    verify_retirement(scheduler)
+    reap=scheduler['scheduler_finish_retirement']
+    E.require(reap.index('irq_restore(f)')<reap.index('kernel_stack_retire(')<reap.index('kfree(t)'),
         'stack reaper storage order')
     task=read('core/task.h')
     E.require(re.search(r'#define\s+HOBBYOS_KERNEL_STACK_SIZE\s+\(16u \* 1024u\)',task) and
@@ -124,3 +134,19 @@ def boundary_semantics(root=ROOT):
         'ist_capacity':32768,'guard_bytes':4096,'retirement':'ALL_TARGET_ACK_BEFORE_BACKING_OR_VA_REUSE',
         'early_workers':'EIGHT_PREMAPPED_PREPARED_SLOTS','double_fault_rip':'ABORT_UNDEFINED',
         'hardware':'DEFERRED_TO_FINAL_CLOSURE'}
+
+
+def verify_retirement(scheduler):
+    claim=scheduler['scheduler_reap_zombies']
+    finish=scheduler['scheduler_finish_retirement']
+    for body,order in (
+        (claim,('rcu_reserve(&owner->callback,scheduler_finish_retirement,',
+            'task_registry_claim_reference(', 'owner->exclusive=t;', 'scheduler_registry_leave(',
+            'scheduler_coordination_unlock(', 'scheduler_runqueue_leave(', 'task_state_leave(',
+            'irq_restore(transaction.flags)', 'rcu_publish(&reservation)')),
+        (finish,('!irq_is_enabled()', 'f=irq_save();', 'task_state_destroy(t)', 'irq_restore(f)',
+            'kernel_stack_retire(', 'kfree(t)', '++g_reaper_stats.reaped'))):
+        indexes=[body.index(item) for item in order]
+        E.require(indexes==sorted(indexes),'RCU_RETIREMENT_ORDER')
+    E.require(not any(token in claim for token in ('task_state_destroy(', 'kernel_stack_retire(', 'kfree(')),
+              'RCU_PREMATURE_RECLAMATION')

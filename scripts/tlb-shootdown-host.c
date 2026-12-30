@@ -34,15 +34,17 @@ static void fence(void *v) { machine_t *m=v;CHECK(!(m->flags&512));++m->fences;e
 static void relax(void *v) { ++((machine_t*)v)->pauses; }
 static const lapic_delivery_ops_t sender={save,restore,pending,write32,write64,fence,relax};
 static void sender_tests(void) {
+    const uint32_t vectors[]={INT_VECTOR_CPU_REQUEST,INT_VECTOR_RESCHEDULE};
+    for(unsigned v=0;v<sizeof(vectors)/sizeof(*vectors);++v)
     for(unsigned x2=0;x2<2;++x2) for(unsigned enabled=0;enabled<2;++enabled) {
         machine_t m={.flags=2u+enabled*512u};
-        CHECK(lapic_delivery_send(&sender,&m,true,x2,x2?0x12345678:7,0xe1,LAPIC_MESSAGE_FIXED)==LAPIC_DELIVERY_SUBMITTED);
+        CHECK(lapic_delivery_send(&sender,&m,true,x2,x2?0x12345678:7,vectors[v],LAPIC_MESSAGE_FIXED)==LAPIC_DELIVERY_SUBMITTED);
         CHECK(m.flags==2u+enabled*512u && m.saves==1 && m.restores==1);
-        CHECK(m.value==((uint64_t)(x2?0x12345678:7)<<32|0x40e1));
+        CHECK(m.value==((uint64_t)(x2?0x12345678:7)<<32|0x4000|vectors[v]));
         unsigned expected0[]={1,2,3,4,6},expected1[]={1,2,5,6};
         CHECK(m.count==(x2?4u:5u));CHECK(!memcmp(m.trace,x2?expected1:expected0,m.count*sizeof(unsigned)));
     }
-    const uint32_t bad[]={0,31,32,64,255,256,UINT32_MAX};
+    const uint32_t bad[]={0,31,32,64,0xd0,0xd2,0xe0,0xe2,255,256,UINT32_MAX};
     for(unsigned n=0;n<sizeof(bad)/sizeof(*bad);++n) {
         machine_t m={.flags=514};
         CHECK(lapic_delivery_send(&sender,&m,true,false,1,bad[n],LAPIC_MESSAGE_FIXED)==LAPIC_DELIVERY_INVALID);

@@ -12,6 +12,9 @@ SmpCpuInfo g_cpus[HOBBYOS_MAX_CPUS];
 uint32_t g_cpu_count=2,g_bsp_apic_id;
 static uint32_t host_cpu,msr_writes,hpet_reads,queries,control,read_action;
 static uint64_t host_flags,host_time=1000000,tsc_step=10000,msrs[HOBBYOS_MAX_CPUS];
+static uint64_t hpet_pause_ns;
+static unsigned reference_pauses;
+static unsigned reference_delays,reference_fault;
 static bool has_features=true,write_ok=true,read_ok=true,physical_ok=true,hpet_ok=true;
 static char report[16384];
 static size_t report_size;
@@ -20,6 +23,9 @@ irq_flags_t irq_save(void) {uint64_t f=host_flags;host_flags&=~512ULL;return f;}
 void irq_restore(irq_flags_t f) {host_flags=f;}
 bool irq_is_enabled(void) {return (host_flags&512)!=0;}
 bool smp_current_cpu_slot(cpu_slot_t *slot) {++queries;*slot=host_cpu;return host_cpu<g_cpu_count;}
+/* Current accessor boundary; historical lookup fixtures remain explicit. */
+bool cpu_local_current_slot(cpu_slot_t *out) { return smp_current_cpu_slot(out); }
+
 cpu_slot_t smp_bsp_cpu_slot(void) {return 0;}
 uint32_t lapic_get_id(void) {return host_cpu;}
 bool hpet_is_available(void) {return true;}
@@ -28,7 +34,8 @@ uint64_t hpet_period_fs(void) {return 10000000;}
 bool hpet_read_clock_sample(hpet_clock_sample_t *p)
 {
     ++hpet_reads;
-    *p=(hpet_clock_sample_t){.ticks=(host_time+100000)/10,.ns=host_time+100000,
+    *p=(hpet_clock_sample_t){.ticks=(host_time+100000-hpet_pause_ns)/10,
+        .ns=host_time+100000-hpet_pause_ns,
         .valid=hpet_ok,.mode=HPET_COUNTER_READ_SPLIT64_STABLE};
     if((control==22 && hpet_reads%4==2) || (control==23 && host_cpu==1)) {
         p->ticks+=100000;p->ns+=1000000;
@@ -36,6 +43,23 @@ bool hpet_read_clock_sample(hpet_clock_sample_t *p)
     if((control==30 || control==31) && hpet_reads>8) {
         uint64_t drift=control==30 ? 50000 : 20000000;
         p->ticks+=drift/10;p->ns+=drift;
+    }
+    if(reference_pauses) {
+        --reference_pauses;host_time+=50000000;hpet_pause_ns+=40250000;
+        for(unsigned cpu=0;cpu<g_cpu_count;++cpu) {
+            g_source_pages[cpu].page.tsc_anchor+=40000000;
+            g_source_pages[cpu].page.version+=2;
+            g_source_pages[cpu].page.flags|=PVCLOCK_FLAG_STOPPED;
+        }
+    }
+    if(hpet_reads>8 && reference_delays) {
+        --reference_delays;host_time+=20000000;
+        p->ticks=(host_time+100000-hpet_pause_ns)/10;
+        p->ns=p->ticks*10;
+    } else if(hpet_reads>8 && reference_fault) {
+        if(reference_fault==2) {p->ticks+=2000000;p->ns+=20000000;}
+        if(reference_fault==3) {p->ticks=1;p->ns=10;}
+        if(reference_fault==4) p->valid=false;
     }
     return hpet_ok;
 }
@@ -165,7 +189,61 @@ static void run_case(unsigned kind)
         return;
     }
     if(kind==8)g_source_pages[0].page.version=3;
-    if(kind==9)g_source_pages[0].page.flags=3;
+    if(kind==9) {
+        pvclock_page_t anchor=g_source_cpu[0].anchor;
+        uint64_t epoch=clocksource_epoch();int64_t offset=g_source_offset;
+        for(unsigned cpu=0;cpu<g_cpu_count;++cpu) {
+            host_cpu=cpu;g_source_pages[cpu].page.flags=3;
+            uint64_t previous=value;
+            assert(clock_monotonic_read_ns(&value) && value>previous && host_flags==514);
+            assert(g_source_pages[cpu].page.flags==PVCLOCK_FLAG_STABLE);
+        }
+        assert(clocksource_current()==CLOCKSOURCE_KVM && clocksource_epoch()==epoch &&
+               g_source_offset==offset && g_source_cpu[0].resumes==1 && g_source_cpu[1].resumes==1 &&
+               g_source_cpu[0].anchor.multiplier==anchor.multiplier &&
+               g_source_cpu[0].anchor.shift==anchor.shift && hpet_reads==prior_hpet+2);
+        /* Suspended domains retain forward time but need not retain phase. */
+        host_time+=50000000;hpet_pause_ns+=40250000;
+        for(unsigned cpu=0;cpu<g_cpu_count;++cpu) {
+            g_source_pages[cpu].page.tsc_anchor+=40000000;
+            g_source_pages[cpu].page.version+=2;
+            g_source_pages[cpu].page.flags|=PVCLOCK_FLAG_STOPPED;
+        }
+        for(host_cpu=0;host_cpu<g_cpu_count;++host_cpu) {
+            uint64_t previous=value;
+            assert(clock_monotonic_read_ns(&value) && value>previous && host_flags==514);
+            assert(g_source_cpu[host_cpu].resumes==2 &&
+                   g_source_cpu[host_cpu].last_reference_ns==g_source_cpu[host_cpu].resume_reference.after.ns);
+        }
+        host_time+=CLOCKSOURCE_REFERENCE_NS;
+        for(host_cpu=0;host_cpu<g_cpu_count;++host_cpu)
+            assert(clock_monotonic_read_ns(&value) && host_flags==514);
+        /* A pause between reference endpoints requires a fresh bracket. */
+        host_cpu=0;host_time+=CLOCKSOURCE_REFERENCE_NS;reference_pauses=1;
+        unsigned before_reads=hpet_reads;
+        assert(clock_monotonic_read_ns(&value) && host_flags==514 &&
+               hpet_reads==before_reads+2 && g_source_cpu[0].resumes==3 &&
+               g_source_cpu[0].resume_reference.before.stopped &&
+               g_source_cpu[0].resume_reference.after.ns-g_source_cpu[0].resume_reference.before.ns==tsc_step);
+        assert(clocksource_current()==CLOCKSOURCE_KVM && clocksource_epoch()==epoch && g_source_offset==offset);
+        /* Repeated suspension cannot make reference acquisition unbounded. */
+        pid_t child=fork();assert(child>=0);
+        if(!child) {
+            host_time+=CLOCKSOURCE_REFERENCE_NS;reference_pauses=PVCLOCK_SNAPSHOT_ATTEMPTS;
+            uint64_t old_reads=g_source_cpu[0].reads;unsigned old_hpet=hpet_reads;
+            value=999;
+            assert(!clock_monotonic_read_ns(&value) && value==999 && host_flags==514 &&
+                   clocksource_current()==CLOCKSOURCE_FAILED &&
+                   g_source_cpu[0].reads==old_reads && g_source_cpu[0].resumes==3 &&
+                   hpet_reads==old_hpet+PVCLOCK_SNAPSHOT_ATTEMPTS && !g_source_cpu[0].reference.valid);
+            _exit(0);
+        }
+        int child_status;assert(waitpid(child,&child_status,0)==child &&
+                                WIFEXITED(child_status) && !WEXITSTATUS(child_status));
+        /* A pause indication cannot excuse an incompatible time anchor. */
+        host_cpu=0;g_source_pages[0].page.flags=3;
+        g_source_pages[0].page.ns_anchor+=1000000;
+    }
     if(kind==10)g_source_pages[0].page.multiplier=1;
     if(kind==11)host_time-=1000000;
     if(kind==12){host_time=g_source_cpu[0].last_tsc;tsc_step=0;}
@@ -262,10 +340,49 @@ static void terminal_case(unsigned kind,bool emit)
     }
 }
 
+static void reference_acquisition_case(unsigned kind)
+{
+    assert(kind<5);setup();
+    assert(clocksource_current()==CLOCKSOURCE_KVM && hpet_reads==8);
+    uint64_t epoch=clocksource_epoch();int64_t offset=g_source_offset;
+    uint64_t previous_ns=g_source_cpu[0].previous_reference.after.ns;
+    reference_delays=kind==1 ? PVCLOCK_SNAPSHOT_ATTEMPTS : 1;
+    reference_fault=kind>=2 ? kind : 0;
+    host_time+=CLOCKSOURCE_REFERENCE_NS;host_flags=514;
+    uint64_t value=999;
+    bool valid=clock_monotonic_read_ns(&value);
+    assert(host_flags==514 && g_source_offset==offset && g_source_cpu[0].references==1);
+    assert(hpet_reads==8+(kind==1 ? PVCLOCK_SNAPSHOT_ATTEMPTS : 2));
+    assert(g_source_cpu[0].maximum_reference_ns==20000000+tsc_step);
+    if(!kind) {
+        assert(valid && value>999 && clocksource_current()==CLOCKSOURCE_KVM &&
+               clocksource_epoch()==epoch && !g_source_cpu[0].resumes);
+        assert(g_source_cpu[0].previous_reference.after.ns>previous_ns &&
+               g_source_cpu[0].reference.after.ns-g_source_cpu[0].reference.before.ns==tsc_step);
+        assert(pvclock_reference_drift(&g_source_cpu[0].points[3],&g_source_cpu[0].reference));
+    } else {
+        assert(!valid && value==999 && clocksource_current()==CLOCKSOURCE_FAILED &&
+               clocksource_epoch()==3 && g_source_cpu[0].reason==SOURCE_REASON_REFERENCE &&
+               g_source_cpu[0].previous_reference.after.ns==previous_ns);
+    }
+}
+
 int main(int argc,char **argv)
 {
     if(argc==2 && !strcmp(argv[1],"--boot-report")) {setup();fputs(report,stdout);return 0;}
     if(argc==3 && !strcmp(argv[1],"--terminal-report")) {terminal_case((unsigned)strtoul(argv[2],NULL,10),true);return 0;}
+    if(argc==2 && !strcmp(argv[1],"--reference-acquisition")) {
+        for(unsigned kind=0;kind<5;++kind) {
+            pid_t pid=fork();assert(pid>=0);
+            if(!pid) {reference_acquisition_case(kind);_exit(0);}
+            int status;assert(waitpid(pid,&status,0)==pid);
+            if(!WIFEXITED(status) || WEXITSTATUS(status)) {
+                fprintf(stderr,"reference acquisition control %u failed\n",kind);return 1;
+            }
+        }
+        puts("KVM reference acquisition: PASS controller_cases=5 tolerance_ppm=10000 max_attempts=4");
+        return 0;
+    }
     assert(argc==1);
     for(unsigned kind=0;kind<42;++kind) {
         pid_t pid=fork();assert(pid>=0);
@@ -277,3 +394,5 @@ int main(int argc,char **argv)
     }
     puts("KVM clocksource actual registration/clock controller: PASS cases=42 fallback=BOOT_ONLY lifetime=RETAINED");
 }
+
+#include "tsc-legacy-host.h"

@@ -5,17 +5,18 @@ import memory_evidence as E
 
 CONTRACT = 'immutable-tlb-proof-v2'
 LINE_BYTES = 766
-OWNER_COUNT = 4*32+1536+1
 
 
-def bound(cpus, invocations, baseline):
+def bound(cpus, invocations, baseline, *, max_cpus=32):
     E.require(1 <= cpus <= 32 and 1 <= invocations <= 3 and 0 < baseline < 8192*512,
               'proof capacity topology/admission')
-    rights = baseline + OWNER_COUNT + 2*512 + 2*65
+    E.require(32 <= max_cpus <= 2048, 'proof stack domain')
+    owners = 4*max_cpus+1536+1
+    rights = baseline + owners + 2*512 + 2*65
     cycles = 256+1+(128 if cpus > 1 else 0)
     windows = 2 if cpus > 1 else 1
     records = invocations*(cycles*(5+8*cpus)+windows*(2+2*cpus)+
-              (3 if cpus > 1 else 2)*(rights+OWNER_COUNT+1)+12)+8192
+              (3 if cpus > 1 else 2)*(rights+owners+1)+12)+8192
     return rights, records, records*LINE_BYTES
 
 

@@ -163,6 +163,11 @@ lapic_delivery_result_t lapic_send_init(uint32_t apic_id);
 lapic_delivery_result_t lapic_send_sipi(uint32_t apic_id, uint32_t trampoline_page);
 void lapic_send_broadcast_halt(void);
 
+/* Local timer programming runs in the non-switching boot/release context with
+ * IF=0. Other callers must retain equivalent CPU/IRQ protection for the whole
+ * sequence. is_active also combines local software and hardware observations;
+ * it does not acquire a CPU pin for its caller. IRQ recording runs in the
+ * certified local timer handler. Remote snapshots below use explicit slots. */
 bool lapic_timer_calibrate(uint32_t desired_period_us,
                            lapic_timer_calibration_t *out);
 bool lapic_timer_prepare_periodic(

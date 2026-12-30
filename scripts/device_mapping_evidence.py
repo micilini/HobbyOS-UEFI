@@ -7,6 +7,7 @@ import struct
 import memory_evidence as E
 import direct_map_evidence as RAM
 import kernel_image_current as WX
+import device_cache_current as CACHE
 
 WINDOW=0xffffd00000000000
 WINDOW_END=WINDOW+0x40000000
@@ -62,7 +63,9 @@ def mapping_rows(raw):
         match=re.match(r'^\[MAPPING\]\[(\w+)\] ',body)
         E.require(match,'mapping record namespace')
         result.setdefault(match[1],[]).append(fields(body,match[0]))
-    E.require(set(result)<=set('BEGIN VIEW LEAVES DMA USB ROOT HUB CHILD INVENTORY'.split()),'unknown mapping record')
+    allowed=set('BEGIN VIEW LEAVES DMA USB ROOT HUB CHILD INVENTORY'.split())
+    if CACHE.enabled(): allowed.update(('CACHE','CACHE_CPU'))
+    E.require(set(result)<=allowed,'unknown mapping record')
     return result
 
 def single(data,name):

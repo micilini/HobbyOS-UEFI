@@ -1,6 +1,7 @@
 #include "hpet.h"
 #include "../acpi/acpi.h"
 #include "../cpu/mmio.h"
+#include "../cpu/tsc_ordered.h"
 #include "../apic/ioapic.h"
 #include "../memory/mmio_mapping.h"
 #include "../memory/physical_translation.h"
@@ -22,7 +23,7 @@ static volatile uint64_t g_hpet_stray_irqs;
 static volatile uint64_t g_hpet_quarantine_actions;
 static volatile uint64_t g_hpet_quarantine_failures;
 
-static spinlock_t g_hpet_lock;
+static spinlock_t g_hpet_lock = SPINLOCK_INITIALIZER(LOCK_CLASS_HPET);
 
 static int g_hpet_counter_is_64bit = 0;
 static uint32_t g_hpet_last_low = 0;
@@ -60,20 +61,24 @@ hpet_split_result_t hpet_counter64_combine(uint32_t high_before,
     return HPET_SPLIT_SAMPLE_OK;
 }
 
-static bool hpet_read_counter64_split(uint64_t *out, uint32_t *out_retries)
+static bool hpet_read_counter64_split(uint64_t *out, uint32_t *out_retries,
+                                      uint64_t *before, uint64_t *after)
 {
     if (!out || !out_retries || !g_hpet_base)
         return false;
     for (uint32_t retry = 0; retry <= HPET_COUNTER_SPLIT_RETRY_LIMIT; retry++) {
         uint32_t high_before = mmio_read32(
             (void *)(g_hpet_base + HPET_REG_MAIN_COUNTER + 4));
+        uint64_t start = before ? tsc_ordered() : 0;
         uint32_t low = mmio_read32(
             (void *)(g_hpet_base + HPET_REG_MAIN_COUNTER));
+        uint64_t end = before ? tsc_ordered() : 0;
         uint32_t high_after = mmio_read32(
             (void *)(g_hpet_base + HPET_REG_MAIN_COUNTER + 4));
         if (hpet_counter64_combine(high_before, low, high_after, out) ==
             HPET_SPLIT_SAMPLE_OK) {
             *out_retries = retry;
+            if (before) { *before = start; *after = end; }
             return true;
         }
     }
@@ -106,7 +111,8 @@ static bool hpet_extend_counter32_locked(uint32_t low, uint64_t *out)
     return true;
 }
 
-bool hpet_read_counter_sample(hpet_counter_sample_t *out)
+static bool hpet_counter_sample(hpet_counter_sample_t *out,
+                                uint64_t *before, uint64_t *after)
 {
     if (!out)
         return false;
@@ -117,7 +123,7 @@ bool hpet_read_counter_sample(hpet_counter_sample_t *out)
 
     if (g_hpet_counter_is_64bit) {
         uint32_t retries = 0;
-        bool ok = hpet_read_counter64_split(&out->ticks, &retries);
+        bool ok = hpet_read_counter64_split(&out->ticks, &retries, before, after);
         out->retries = retries;
         out->mode = HPET_COUNTER_READ_SPLIT64_STABLE;
         hpet_stats_add_u64(&g_hpet_counter_stats.split64_reads, 1);
@@ -157,9 +163,21 @@ bool hpet_read_counter_sample(hpet_counter_sample_t *out)
     return ok;
 }
 
+bool hpet_read_counter_sample(hpet_counter_sample_t *out)
+{
+    return hpet_counter_sample(out, NULL, NULL);
+}
+
+bool hpet_read_counter_tsc_bracket(hpet_counter_sample_t *out,
+                                   uint64_t *before, uint64_t *after)
+{
+    if (!out || !before || !after || !g_hpet_counter_is_64bit) return false;
+    return hpet_counter_sample(out, before, after);
+}
+
 void init_hpet(void)
 {
-    spinlock_init(&g_hpet_lock);
+    spinlock_init_named(&g_hpet_lock, LOCK_CLASS_HPET);
     g_hpet_timer0 = (hpet_timer_snapshot_t){0};
     g_hpet_timer0.state = HPET_TIMER0_OFF;
     g_hpet_stray_irqs = 0;

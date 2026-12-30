@@ -719,7 +719,7 @@ void arch_test_timer_hook(uint32_t slot)
     if (!__atomic_load_n(&g_arch_test_state.early_pass, __ATOMIC_ACQUIRE))
         return;
     uint32_t count = __atomic_load_n(&g_cpu_count, __ATOMIC_ACQUIRE);
-    if (count == 0 || count > HOBBYOS_MAX_CPUS || slot >= count)
+    if (count == 0 || count > 32u || slot >= count)
     {
         arch_runtime_fail();
         return;

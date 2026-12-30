@@ -115,7 +115,31 @@ def qmp_identity(argv):
             'cpus': results['query-cpus-fast']}
 
 
-def snapshot(guest_cpus, vm_pid=None):
+def snapshot_threads(task_root, required, *, allow_transient_auxiliary=False):
+    threads, vanished = [], []
+    for directory in sorted(task_root.iterdir()):
+        tid = int(directory.name)
+        begin = time.monotonic_ns()
+        try:
+            stat_begin = read(directory/'stat')
+            row = {'tid':tid, 'comm':read(directory/'comm'),
+                   'affinity':sorted(os.sched_getaffinity(tid)), 'cgroup':cgroups(tid),
+                   'schedstat':read(directory/'schedstat'), 'stat':read(directory/'stat'),
+                   'stat_begin':stat_begin, 'collection_begin_ns':begin,
+                   'collection_end_ns':time.monotonic_ns()}
+        except (FileNotFoundError, ProcessLookupError) as error:
+            if not allow_transient_auxiliary or tid in required:raise
+            vanished.append({'tid':tid,'reason':'AUXILIARY_THREAD_EXITED_DURING_SNAPSHOT',
+                             'errno':error.errno,'collection_begin_ns':begin,
+                             'collection_end_ns':time.monotonic_ns()})
+            continue
+        threads.append(row)
+    if not required <= {row['tid'] for row in threads}:
+        raise ValueError('host snapshot missing a required vCPU or VM main thread')
+    return threads, vanished
+
+
+def snapshot(guest_cpus, vm_pid=None, *, allow_transient_auxiliary=False):
     collection_begin = time.monotonic_ns()
     pid = vm_pid if vm_pid is not None else os.getpid()
     process_stat_begin = read(Path('/proc') / str(pid) / 'stat')
@@ -139,23 +163,16 @@ def snapshot(guest_cpus, vm_pid=None):
             vms.append({'pid': int(directory.name), 'argv': [arg.decode() for arg in argv if arg]})
         except (FileNotFoundError, ProcessLookupError, PermissionError):
             continue
-    threads = []
+    threads = []; vanished = []
     identity = None
     if vm_pid is not None:
         matched = [vm for vm in vms if vm['pid'] == vm_pid]
         if len(matched) != 1:
             raise ValueError('host observed VM not inventoried')
         identity = qmp_identity(matched[0]['argv'])
-        for directory in sorted((Path('/proc') / str(vm_pid) / 'task').iterdir()):
-            tid = int(directory.name)
-            begin = time.monotonic_ns()
-            stat_begin = read(directory/'stat')
-            threads.append({'tid': tid, 'comm': read(directory/'comm'),
-                            'affinity': sorted(os.sched_getaffinity(tid)),
-                            'cgroup': cgroups(tid),
-                            'schedstat': read(directory/'schedstat'), 'stat': read(directory/'stat'),
-                            'stat_begin': stat_begin, 'collection_begin_ns': begin,
-                            'collection_end_ns': time.monotonic_ns()})
+        required = {vm_pid} | {cpu['thread-id'] for cpu in identity['cpus']}
+        threads, vanished = snapshot_threads(Path('/proc')/str(vm_pid)/'task', required,
+            allow_transient_auxiliary=allow_transient_auxiliary)
     memory = read(Path('/proc/meminfo'))
     kvm = os.open('/dev/kvm', os.O_RDWR)
     os.close(kvm)
@@ -170,6 +187,7 @@ def snapshot(guest_cpus, vm_pid=None):
             'capacity_sufficient': capacity >= guest_cpus, 'topology': topology, 'cgroup': group,
             'qemu_processes': vms, 'threads': threads, 'meminfo': memory,
             'qmp_identity': identity,
+            **({'vanished_auxiliary_threads':vanished} if allow_transient_auxiliary else {}),
             'loadavg': read(Path('/proc/loadavg')), 'cpuinfo': read(Path('/proc/cpuinfo')),
             'kvm_open': 'PASS', 'placement_changed': False,
             'scope': 'HOST_CAPACITY_INPUTS_NOT_GUEST_TIMING_ACCEPTANCE'}

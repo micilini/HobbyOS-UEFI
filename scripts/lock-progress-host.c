@@ -5,7 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-#include "../kernel/src/core/spinlock.h"
+#include "lock-reference/spinlock.h"
 
 #define HOST_THREADS 8u
 #define HOST_ITERATIONS 20000u

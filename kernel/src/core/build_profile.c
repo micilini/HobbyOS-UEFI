@@ -2,7 +2,7 @@
 
 #include "interrupts.h"
 #include "../libc/memory.h"
-#include "../smp/cpu_limits.h"
+#include "../smp/cpu_mask.h"
 
 typedef struct
 {
@@ -95,14 +95,15 @@ bool build_profile_snapshot(build_profile_snapshot_t *out)
         if (!__atomic_load_n(&g_build_profile.ap_seen[slot],
                              __ATOMIC_ACQUIRE))
             continue;
-        uint32_t bit = 1u << slot;
+        uint32_t bit = smp_low_bit(slot);
+        ++out->ap_count;
         out->ap_seen_mask |= bit;
         if (__atomic_load_n(&g_build_profile.ap_rsp_mod16[slot],
                             __ATOMIC_RELAXED) != 8u)
-            out->ap_bad_rsp_mask |= bit;
+        { out->ap_bad_rsp_mask |= bit; ++out->ap_errors; }
         if (__atomic_load_n(&g_build_profile.ap_df[slot],
                             __ATOMIC_RELAXED) != 0u)
-            out->ap_bad_df_mask |= bit;
+        { out->ap_bad_df_mask |= bit; ++out->ap_errors; }
     }
     out->irq_entries = __atomic_load_n(&g_build_profile.irq_entries,
                                        __ATOMIC_ACQUIRE);

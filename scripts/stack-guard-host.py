@@ -35,12 +35,64 @@ SCHEDULER_FUNCTIONS=('sched_copy_name','sched_make_default_name','task_id_alloca
     'scheduler_task_stack_guard_ok','scheduler_task_stack_rsp_in_bounds','task_exit_reason_valid',
     'task_reap_mask_locked','thread_create_ex_handle','scheduler_reap_zombies')
 
+def registry_accounting():
+    import registry_accounting_current
+    return registry_accounting_current.enabled()
+
+def task_state():return __import__('task_state_current').enabled()
+
+def runqueue():return __import__('runqueue_current').enabled()
+
+if runqueue():
+    SUBJECTS['scheduler']=['scripts/per-cpu-runqueue-stack-host.c','kernel/src/core/task_observation_cut.c','scripts/rcu-host-runtime.c']
+    if __import__('reschedule_current').enabled():
+        SUBJECTS['scheduler'].append('kernel/src/core/reschedule_ipi.c')
+
+def expected_summary(subject):
+    if subject=='scheduler' and registry_accounting():
+        result=EXPECTED[subject].replace('cases=26','cases=28').replace(
+            'privileged_boundaries=HOSTED\n','privileged_boundaries=HOSTED registry_boundary=HOSTED\n')
+        if task_state():result=result.replace('registry_boundary=HOSTED\n','registry_boundary=HOSTED state_boundary=HOSTED\n')
+        return result.replace('state_boundary=HOSTED\n','state_boundary=HOSTED queue_boundary=HOSTED\n') if runqueue() else result
+    return EXPECTED[subject]
+
 def scheduler_source():
     import stack_current
     path=E.ROOT/'kernel/src/core/scheduler.c';functions=stack_current.functions(path.read_text())
-    source='\n\n'.join(functions[name] for name in SCHEDULER_FUNCTIONS)+'\n'
+    names=tuple(n for n in SCHEDULER_FUNCTIONS if n!='task_id_allocate_locked' or not registry_accounting())
+    if task_state():
+        names=tuple(n for n in names if n!='task_reap_mask_locked')
+        names=('scheduler_task_identity','scheduler_state_require','scheduler_task_enter',
+               'scheduler_task_leave_reference','scheduler_registry_population',
+               'scheduler_reference_after')+names
+        position=names.index('thread_create_ex_handle')
+        names=names[:position]+('task_reap_mask_with_reference_locked',)+names[position:]
+    if runqueue():
+        names=tuple(n for n in names if n!='scheduler_task_enter')
+        position=names.index('scheduler_task_leave_reference')
+        names=names[:position]+('scheduler_observe_before_write','scheduler_task_enter_mode','scheduler_task_enter_coordinated',
+                               'scheduler_task_read','scheduler_task_leave')+names[position:]
+        if __import__('wake_current').enabled():
+            position=names.index('scheduler_task_leave')
+            names=names[:position]+('scheduler_task_release_queues',)+names[position:]
+            if __import__('reschedule_current').enabled():
+                position=names.index('scheduler_task_leave')
+                names=names[:position]+('scheduler_deliver_notice',)+names[position:]
+    if __import__('load_balance_current').enabled():
+        position=names.index('thread_create_ex_handle')
+        names=names[:position]+('scheduler_wake_slot_online','scheduler_usable',
+                              'scheduler_local_admission','scheduler_creation_slot')+names[position:]
+    if 'scheduler_memory_node' in functions:
+        position=names.index('thread_create_ex_handle')
+        names=names[:position]+('scheduler_eligible','scheduler_memory_node',
+            'scheduler_memory_prefer','scheduler_creation_destination')+names[position:]
+    if runqueue():
+        text=path.read_text()
+        functions['retirement_storage']=text[text.index('typedef struct {\n    rcu_head_t callback;'):text.index('static void scheduler_finish_retirement(')]
+        names=names[:-1]+('retirement_storage','scheduler_finish_retirement',names[-1])
+    source='\n\n'.join(functions[name] for name in names)+'\n'
     return source,{'source_sha256':E.sha(path),'functions':{name:E.identity(functions[name])
-        for name in SCHEDULER_FUNCTIONS},'extracted_sha256':E.identity(source)}
+        for name in names},'extracted_sha256':E.identity(source)}
 
 def paging_source():
     import stack_current
@@ -86,6 +138,8 @@ def run(output):
             flags=['-std=gnu11','-O2','-g','-Wall','-Wextra','-Werror','-fno-pie','-no-pie',
                 '-ffunction-sections','-fdata-sections',*(['-pthread'] if subject=='owners' else []),
                 *(['-DHOBBYOS_SELFTEST=1'] if subject=='service' else []),
+                *(['-DHOBBYOS_REGISTRY_ACCOUNTING_ADAPTER=1'] if subject=='scheduler' and registry_accounting() else []),
+                *(['-DHOBBYOS_TASK_STATE_ADAPTER=1'] if subject=='scheduler' and task_state() else []),
                 *(['-I',str(output)] if subject in ('scheduler','runtime') else []),*extra]
             compiled=gate.run(output,binary.name+'-compile',
                 ['gcc',*flags,*sources,'-Wl,--gc-sections','-o',str(binary)])
@@ -95,7 +149,7 @@ def run(output):
             executed=gate.run(output,binary.name,arguments,
                 {'ASAN_OPTIONS':'detect_leaks=1:abort_on_error=1','UBSAN_OPTIONS':'halt_on_error=1'})
             summary=(executed/'stdout.log').read_text()
-            E.require(summary==EXPECTED[subject],'stack actual hosted coverage differs: '+subject+': '+summary.strip())
+            E.require(summary==expected_summary(subject),'stack actual hosted coverage differs: '+subject+': '+summary.strip())
             decisions={}
             if subject=='scheduler':decisions['scheduler_source']=scheduler
             if subject=='runtime':decisions['paging_source']=paging
@@ -124,7 +178,7 @@ def verify(directory):
         arguments=[argv[-1],argv[-1]+'-data'] if subject=='service' else [argv[-1]]
         E.require(argv[0]=='gcc' and executed['argv']==arguments and all(p in argv for p in SUBJECTS[subject]) and
             compiled['build_input_sha256']==executed['build_input_sha256']==record['build_input_sha256'] and
-            output==row['summary']==EXPECTED[subject] and E.sha(directory/row['execute']/'stdout.log')==row['stdout_sha256'] and
+            output==row['summary']==expected_summary(subject) and E.sha(directory/row['execute']/'stdout.log')==row['stdout_sha256'] and
             ('-fsanitize=address' in argv)==(mode=='asan') and ('-fsanitize=undefined' in argv)==(mode=='ubsan') and
             ('-pthread' in argv)==(subject=='owners') and '-O2' in argv and '-Werror' in argv,
             'stack actual compile/execution/sanitizer mismatch')
@@ -134,6 +188,10 @@ def verify(directory):
             E.require(row['service_decisions']==stack_native_audit.host_cases(directory/(Path(argv[-1]).name+'-data')),
                 'stack actual native service decoder coverage differs')
         if subject=='scheduler':
+            E.require(('-DHOBBYOS_TASK_STATE_ADAPTER=1' in argv)==task_state(),
+                'stack task-state adapter contract differs')
+            E.require(('-DHOBBYOS_REGISTRY_ACCOUNTING_ADAPTER=1' in argv)==registry_accounting(),
+                'stack registry adapter contract differs')
             extracted,binding=scheduler_source()
             E.require(row['scheduler_source']==binding and
                 (directory/'stack-scheduler-extracted.h').read_text()==extracted and '-I' in argv,

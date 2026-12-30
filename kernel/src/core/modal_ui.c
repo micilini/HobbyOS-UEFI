@@ -357,8 +357,9 @@ static void lifecycle_listener(const task_lifecycle_exit_event_t *event,
 
 bool modal_ui_init(void)
 {
+    lock_validator_retire_range((uintptr_t)&g_ui, sizeof(g_ui));
     memset(&g_ui, 0, sizeof(g_ui));
-    spinlock_init(&g_ui.lock);
+    spinlock_init_named(&g_ui.lock, LOCK_CLASS_MODAL_UI);
     modal_ui_test_reset_controls();
     return task_lifecycle_register_exit_listener(lifecycle_listener, NULL);
 }

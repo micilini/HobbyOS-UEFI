@@ -1,3 +1,4 @@
+#include "../smp/cpu_local.h"
 #include "../core/irq_latency.h"
 #include "lapic.h"
 #include "../core/idt.h"
@@ -12,6 +13,7 @@
 #include "../memory/physical_translation.h"
 #include "../smp/cpu_limits.h"
 #include "../smp/smp_topology.h"
+#include "../smp/smp_boot.h"
 
 static uint64_t g_lapic_base;
 static uint64_t g_lapic_discovery_msr;
@@ -220,7 +222,7 @@ bool init_lapic_ap(void)
     if (!lapic_quiesce_current(&snapshot))
         return false;
     cpu_slot_t slot = CPU_SLOT_INVALID;
-    if (!smp_current_cpu_slot(&slot) || slot >= HOBBYOS_MAX_CPUS)
+    if (!cpu_local_current_slot(&slot) || slot >= HOBBYOS_MAX_CPUS)
         return false;
     g_lapic_quiescent[slot] = snapshot;
     lapic_log_quiescent(slot, &snapshot);
@@ -455,7 +457,7 @@ bool lapic_timer_calibrate(uint32_t desired_period_us,
         ok = lapic_timer_calibration_from_samples(&start, &end,
                                                    desired_period_us, out);
     cpu_slot_t slot = CPU_SLOT_INVALID;
-    if (ok && smp_current_cpu_slot(&slot) && slot < HOBBYOS_MAX_CPUS)
+    if (ok && cpu_local_current_slot(&slot) && slot < HOBBYOS_MAX_CPUS)
     {
         g_timer_cal[slot] = *out;
         g_timer_state[slot].calibration = *out;
@@ -507,7 +509,7 @@ bool lapic_timer_prepare_periodic(
         !calibration->periodic_initial_count || vector > 255u)
         return false;
     cpu_slot_t slot = CPU_SLOT_INVALID;
-    if (!smp_current_cpu_slot(&slot) || slot >= HOBBYOS_MAX_CPUS)
+    if (!cpu_local_current_slot(&slot) || slot >= HOBBYOS_MAX_CPUS)
         return false;
     lapic_write(LAPIC_TDCR, 0x3u);
     lapic_write(LAPIC_LVT_TIMER,
@@ -533,7 +535,7 @@ bool lapic_timer_prepare_periodic(
 bool lapic_timer_enable_periodic(void)
 {
     cpu_slot_t slot = CPU_SLOT_INVALID;
-    if (!smp_current_cpu_slot(&slot) || slot >= HOBBYOS_MAX_CPUS)
+    if (!cpu_local_current_slot(&slot) || slot >= HOBBYOS_MAX_CPUS)
         return false;
     lapic_timer_state_t *state = &g_timer_state[slot];
     if (__atomic_load_n(&state->mode, __ATOMIC_ACQUIRE) !=
@@ -584,7 +586,7 @@ bool lapic_timer_enable_periodic(void)
 bool lapic_timer_disable(void)
 {
     cpu_slot_t slot = CPU_SLOT_INVALID;
-    if (!smp_current_cpu_slot(&slot) || slot >= HOBBYOS_MAX_CPUS)
+    if (!cpu_local_current_slot(&slot) || slot >= HOBBYOS_MAX_CPUS)
         return false;
     uint32_t lvt = lapic_read(LAPIC_LVT_TIMER) | APIC_TIMER_MASKED;
     lapic_write(LAPIC_LVT_TIMER, lvt);
@@ -607,7 +609,7 @@ bool lapic_timer_disable(void)
 bool lapic_timer_is_active(void)
 {
     cpu_slot_t slot = CPU_SLOT_INVALID;
-    return smp_current_cpu_slot(&slot) && slot < HOBBYOS_MAX_CPUS &&
+    return cpu_local_current_slot(&slot) && slot < HOBBYOS_MAX_CPUS &&
            __atomic_load_n(&g_timer_state[slot].mode, __ATOMIC_ACQUIRE) ==
                LAPIC_TIMER_ACTIVE_PERIODIC &&
            !(lapic_read(LAPIC_LVT_TIMER) & APIC_TIMER_MASKED) &&
@@ -624,7 +626,7 @@ bool lapic_timer_start_periodic(
 void lapic_timer_record_irq_at(uint64_t now_ns)
 {
     cpu_slot_t slot = CPU_SLOT_INVALID;
-    if (!smp_current_cpu_slot(&slot) || slot >= HOBBYOS_MAX_CPUS)
+    if (!cpu_local_current_slot(&slot) || slot >= HOBBYOS_MAX_CPUS)
         return;
     __atomic_add_fetch(&g_timer_irqs[slot], 1, __ATOMIC_RELAXED);
     __atomic_add_fetch(&g_timer_state[slot].irq_count, 1,
@@ -753,6 +755,16 @@ bool lapic_timer_model_selftest(void)
 
 void lapic_send_broadcast_halt(void)
 {
-    lapic_write_icr(0, 0, APIC_DEST_SHORTHAND_ALL_BUT_SELF |
-                              APIC_DM_NMI | APIC_LEVEL_ASSERT);
+    uint32_t self;
+    uint32_t count = __atomic_load_n(&g_cpu_count, __ATOMIC_ACQUIRE);
+    if (!count || count > HOBBYOS_MAX_CPUS || !cpu_local_arch_id(&self)) return;
+    /* ONLINE is published only after the kernel IDT and root are installed.
+     * A broadcast during an early panic would also interrupt firmware APs.
+     * Do not use GS, locks or the scheduler in this emergency path. */
+    for (cpu_slot_t slot = 0; slot < count; ++slot) {
+        const SmpCpuInfo *cpu = &g_cpus[slot];
+        if (__atomic_load_n(&cpu->state, __ATOMIC_ACQUIRE) != CPU_STATE_ONLINE ||
+            cpu->slot != slot || cpu->apic_id == self) continue;
+        lapic_write_icr(cpu->apic_id, 0, APIC_DM_NMI | APIC_LEVEL_ASSERT);
+    }
 }

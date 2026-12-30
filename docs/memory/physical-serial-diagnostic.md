@@ -1,6 +1,6 @@
 # Physical serial latency diagnostic
 
-For new declared reference runs, use `irqlatency reference` and explicitly
+For declared TX-only reference runs, use `irqlatency reference` and explicitly
 select `--schema-version 5` in the verifier. Schema 5 implements the owner's revised
 optimization policy: 50 us remains a reported reference, while correctness,
 transport, clock/observer validity and complete coverage still determine
@@ -8,7 +8,129 @@ whether a diagnostic is qualified. It never grants comparative or full
 implementation acceptance. See [the policy and Linux comparison](linux-latency-comparison.md).
 The schema-4 `irqlatency serial` instructions and strict historical verdicts
 below remain available for exact replay. USB deployment is separate from
-building and testing a new candidate in QEMU.
+building and testing a new candidate in QEMU. The controlled RX profile uses
+schema 6 and the additional envelope described at the end of this document.
+
+## Capacity build and the diagnostic reader
+
+The default 2048-slot build still runs with the population actually admitted
+at boot. Schema 5 checks the single capacity declaration, online APIC inventory,
+revision-2 boot clock decision, terminal provider and stack geometry. Four
+persistent slots per possible CPU precede 1536 task slots and a separate BSP
+owner. The TLB reservation uses this owner count. Older captures keep the
+historical 32-slot layout.
+
+Pass `--kernel-elf PATH --kernel-sha256 DIGEST` from the frozen candidate
+along with the schema, expected proof ID and executor. The two idle exits
+share the IRQ-adjacent timestamp primitive. A return PC on those exits must
+match a call to `irq_latency_idle_prepare` in the candidate's
+`scheduler_idle_wait`, with a persistent stack generation and valid raw
+endpoints. A generic high address cannot prove an idle exit.
+
+### Context switches inside a masked interval
+
+Serial reference candidates now report 32 cells and inner witness schema 3.
+The outer UART protocol is version 5, or version 6 with the explicit control
+envelope. The reader binds the format and
+the return sites to the ELF identified by the build ID and its SHA-256.
+Historical 29-cell records retain their previous checks and cannot establish
+a software-to-IRET transfer.
+
+The CPU owns the IF-clear interval. A task can switch out inside an interrupt
+and later resume its return frame when a different task switches out from a
+software mask. In that case the observer records the CPU's switch sequence
+at the first mask and at return, together with the vector saved at interrupt
+entry. A nested mask cannot overwrite the opening sequence. The returning
+stack must still own the generation of the popped interrupt barrier. Its
+slot and generation occupy cells 23 and 24. Cells 29 through 31 hold the
+two switch counts and saved vector. They stay zero for other endpoints.
+
+The validator requires a direct mask call in the exact kernel, an increasing
+switch count without exhaustion, a matching external vector, a live stack
+identity and the full IRET allowance. The timestamp, CPU, epoch, interval
+sequence and original close adjustment checks still apply. An unproved
+transition invalidates the diagnostic.
+
+The calibration task keeps preemption disabled from before arming its
+CPU-local probe through copying its results. The measured interrupt runs
+with the original IF enabled. The raw outer and inner timestamps, entry
+counts, switch checks, all attempts and the frozen allowance remain in force.
+This protection ends before any sleep or allocation.
+
+### Reference polling in serial diagnostics
+
+The `hpet-pause-v1` waiter spaces the interior HPET reads of a calibration
+attempt. The original waiter could query the same uncached registers from
+every calibration worker continuously, with only a single PAUSE between
+samples. The experiment tests whether reducing that traffic helps observer
+stability. Calibration data alone cannot attribute a stall to an HPET access.
+
+After a successful interior sample advances past the previous high-water
+mark and falls short of the target, the worker may execute 16,384 PAUSE
+instructions. Each attempt permits at most 122 such batches. A stalled
+counter gets no further batches. Only a valid HPET delta can satisfy the
+20 ms target. The 2,000,000-read limit, independent closing endpoint, split
+counter protocol, four interrupt probes per attempt, 64 attempts per CPU,
+120 s deadline and per-CPU allowance of twice the initial maximum stay
+in force. No pacing runs between the timestamps of an interrupt probe.
+Scheduling, processor affinity and production clock handling are unchanged.
+
+After collection, each PAIRING header declares the waiter and each WINDOW
+reports `polls` and `pause_batches`. The reader checks method identity against
+the frozen ELF, bounds and completion outcomes before reporting totals.
+Historical captures without either field use their original pairing rules.
+Run `python3 -B scripts/test-irq-calibration-polling.py` for the actual C
+waiter and malformed ledger controls. A reduction in read traffic by itself
+grants no observer qualification.
+
+### Stress admission and integrity checks
+
+The stress coordinator samples the number of BUSY responses since the
+previous completed view pair. Between pairs it sleeps one millisecond per
+response, capped at the worker population. It holds no view during the
+pause. Workers share no queue or release gate for these retries. Each
+acquire and release keeps the original one-second and 1024-attempt limits,
+including the release path after stop. The coordinator still completes
+192 pairs. Each worker performs one DMA cycle every 64 operations
+through the 1024-operation workload. Earlier captures start at zero.
+
+The ELF declaring `dma_stride=64 dma_phases=4` selects the first operation
+at `16 * (worker_index % 4)`. With 48 workers each offset is shared by
+12 workers. All workers start from the same release. The sole change in
+ordering is local to each worker. A worker records the actual operation
+after each successful lifetime, including view release and backing release.
+The reader checks all sixteen positions and the maximum against the ELF
+profile. It also checks the first begin and end against the worker and
+the elapsed maximum, and reports overlapping first intervals. These span
+enabled time and may include preemption. Concurrent attempts may receive
+BUSY while the mapper serializes a page table update.
+
+In the phased workload the full PMM, reachability and heap checks stay
+128 operations apart. Each worker first checks at operation
+`8 + 16 * (worker_index % 8)`. There is no turn variable or wait between
+groups. Each worker reports the eight actual operation numbers after the
+three checks succeed. The reader verifies each position and the schedule
+in the authenticated ELF. Keep captures with the earlier common start
+separate when interpreting timings.
+
+The checked record replaces the final LF with the CRC suffix and LF. The
+formatted input may occupy 753 bytes including its final LF. The leading
+separator, suffix and private NUL fit the original 768-byte buffer. The
+transport omits the NUL.
+
+Heap stage version 2 retains the eight-checkpoint bound per lock acquisition.
+An object refill aggregates the additional first-fit visits at site 11 before
+the final metadata checkpoint. The primary search and isolated metadata
+timestamps remain separate. A drain emits a pointer check and coalescence
+per object, or a zero-work pointer check for an empty lane. Integrity walks
+close their last interval before the directory cut. Statistics on reacquisition
+use their own site. Version 1 keeps its previous stage sequences.
+
+Run `scripts/physical-serial-fixtures.py` for historical transport controls and
+`scripts/test-physical-serial-capacity.py LOG CANDIDATE` for the current capture
+and mutations. CANDIDATE contains `build-id.txt`, `candidate/kernel.elf` and
+`candidate/SHA256SUMS`. Reconstruction preserves any observer rejection.
+Virtual runs give no physical measurement credit.
 
 This is an owner-requested diagnostic image for the Intel Core i9-12900K,
 ASUS PRIME-A Z690, 16 GiB DDR5-5200 and RTX 4070 system. It does not replace
@@ -21,6 +143,70 @@ nonzero SERIAL_PROOF_ID. The session candidate receipt binds this ID to the
 exact source, flags, ELF, EFI and image hashes. The ordinary production build
 compiles out the command, ownership state and pending serial buffer. Use the
 canonical production-image target for production candidates, not this role.
+
+### Observing calibration on a sibling thread
+
+The optional `IRQ_SMT_DIAGNOSTIC=1` build requires serial proof, entry
+diagnostics and local TSC ordering in the SELFTEST profile above. It
+does not change the reference, workload, deadlines or calibration rules.
+The profile adds the `smt-hpet-v1` mark to both PAIRING records. Preserve
+the matching ELF. Older captures do not supply this observation.
+
+At the start of each calibration series the owner builds a table from
+the boot topology. A CPU may have zero or one reciprocal SMT peer. The
+worker pins preemption for each HPET reference endpoint and each interior
+poll. It publishes the interval on its actual CPU, checks that CPU and its
+switch sequence at close and advances the sequence by four from the last
+closed value. The low bits indicate a closed interval (0), an endpoint (1)
+or a poll (2). The owner exports per-CPU SIBLING rows after the workers join.
+
+Each ENTRY_CHECKPOINT records two loads of the peer tag outside the
+outer timestamps of the probe. All bits set on an armed probe means
+that the CPU has no peer. A changing tag indicates a transition between
+loads. An unchanged open tag identifies a software interval, which can
+also include an interrupt. The tag cannot prove overlap with an MMIO
+instruction, exclude other HPET consumers or establish the cause of a
+latency peak. The added memory traffic and preemption pins can affect
+the run. A virtual sibling can run on any host processor allowed by Linux.
+
+The reader checks boot APIC identities, reciprocal topology, identity
+across series, final counters against both calibration ledgers, probe
+order and reconstructed per-CPU maxima. It preserves every original
+eligibility decision and post-calibration rejection. Run
+`python3 -B scripts/test-irq-sibling.py` for the hosted test with
+controlled interleavings. Use the capacity reader controls above for
+the actual capture.
+
+### Excluding sibling calibration during a probe
+
+`IRQ_SMT_GUARD=1` additionally requires `IRQ_SMT_DIAGNOSTIC=1`. This
+laboratory control declares `smt-hpet-guard-v3` in both PAIRING records.
+Version 3 reconstructs the interrupted local experiment with new sources
+and new candidate identities; the lost temporary version 2 sources and
+their retained build logs do not validate this implementation.
+
+Before arming a probe, its preemption-pinned caller reserves state 3 in
+the reciprocal peer's publication word. The peer's endpoint and poll
+writers wait only for this reservation; the probe waits only for an open
+endpoint or poll. Both admission paths keep IF enabled, execute at most
+1,000,000 attempts and perform no allocation, output or blocking lock
+acquisition. Exhaustion invalidates the series. Nothing waits inside the
+probe timestamps. The reservation closes after the probe records have
+been copied, including when the original eligibility check fails.
+
+Every completed reservation advances the same tag by four. SIBLING_GUARD
+records report reservations, the admission bound and a non-reused series
+identity. Replay requires the two probe tags to identify one unchanged
+reservation, strictly advancing tags between probes and exact per-peer
+reservation counts, including ineligible attempts. The original clock,
+observer thresholds, workload, sample populations and deadlines remain.
+
+This excludes the sibling's instrumented calibration samples only. Other
+HPET users and host interruptions remain possible. It neither proves the
+cause of physical capture 007 nor qualifies IRQ latency on hardware. The
+production profile excludes this state and these operations.
+
+### Physical serial capture
 
 On the receiving Linux machine, start picocom before booting HobbyOS:
 
@@ -263,3 +449,31 @@ The host independently compares every summary value with the complete raw
 records. Unavailable or rejected measurement cannot become a generic command
 PASS. `BELOW_BUDGET_OBSERVED` still describes one diagnostic, not campaign or
 implementation acceptance. Historical versions retain their original behavior.
+# Controlled reference transport (schema 6)
+
+The maintainer requested command reception on subsequent physical test images
+on 2026-12-26. `SERIAL_PROOF_CONTROL=1` is a separate, opt-in SELFTEST role;
+it requires both the proof diagnostic and the serial console. Schema 6 adds
+the H2 quiescence envelope described in `docs/serial-console.md`. Schema 5
+and its TX-only acceptance remain unchanged. Measurement populations,
+deadlines, observer qualification, raw records and the comparative reference
+policy are unchanged. No physical acceptance follows from a transport PASS.
+
+The receiver must be off-CPU in its private semaphore wait before ACK/Q and
+the real `irqlatency reference` handler. It cannot read UART bytes, poll a
+timer or emit H2 during the proof. The shell does not buffer or hex-encode
+the proof as H2 output. The original raw export and real handler result are
+followed by a receiver-resume statistics response. Replaying schema 6 requires
+the three retained original TX requests, fresh distinct nonces, ordered RX
+offsets, all six H2 records, the candidate ELF/hash and the unchanged full
+physical proof checks. Legacy replay refuses the new envelope.
+
+For this explicit controlled role, the selected UART retains the original
+20,000 LSR-read limit per byte. After each 1,024 unsuccessful reads, the
+synchronous proof owner sleeps for one millisecond with IF enabled and no
+held serial lock; at most 19 such waits fit in that unchanged read budget.
+The receiver remains blocked on its private semaphore throughout. Absent
+ports and exhausted reads still quarantine the port, and no emitted byte or
+failed record is retried. Other ports and legacy TX-only roles keep their
+original polling path. This changes transmission progress, not a measurement
+population, deadline, calibration window or acceptance threshold.

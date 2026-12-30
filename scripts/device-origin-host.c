@@ -15,7 +15,11 @@ static union { HpetTable table; unsigned char bytes[4096]; } hpet_storage;
 static cpu_policy_t policy;
 static union { McfgHeader table; unsigned char bytes[4096]; } mcfg_storage;
 static uint64_t pci_source,pci_base,pci_bytes;
-static bool fail_flush;
+static bool fail_flush, fail_cache;
+static bool low_empty=true;
+static uint64_t page_backing[MAPPING_WINDOW_PAGES];
+static uint64_t last_cache_va, last_cache_bytes;
+static cpu_cache_capability_t cache_capability={64,CPU_CACHE_CLFLUSHOPT};
 static unsigned sequence[32],sequence_count;
 static void operation(unsigned kind){++effects;if(sequence_count<32)sequence[sequence_count++]=kind;}
 #define C(x) do {++checks;assert(x);} while(0)
@@ -32,21 +36,37 @@ bool pci_discovered_xhci_extent(uint64_t s,uint64_t *p,uint64_t *b)
 bool acpi_wdat_discovered_extent(uint64_t s,uint64_t *p,uint64_t *b){(void)s;(void)p;(void)b;return false;}
 const cpu_policy_t *cpu_policy_get(void){return &policy;}
 bool cpu_request_mapping_context_allowed(void){return true;}
+cpu_cache_capability_t cpu_cache_common(void){return cache_capability;}
+bool cpu_cache_bootstrap_seal(void){return true;}
+bool paging_low_half_empty(void){return low_empty;}
+bool irq_is_enabled(void){return false;}
 irq_flags_t irq_save(void){++effects;return 512;}
 void irq_restore(irq_flags_t f){C(f==512);++effects;}
-irq_flags_t spin_lock_irqsave(spinlock_t *l){C(!l->locked);l->locked=1;return 512;}
-void spin_unlock_irqrestore(spinlock_t *l,irq_flags_t f){C(l->locked&&f==512);l->locked=0;}
+irq_flags_t spin_lock_irqsave(spinlock_t *l){C(!l->word);l->word=SPINLOCK_HELD;return 512;}
+void spin_unlock_irqrestore(spinlock_t *l,irq_flags_t f){C(l->word&&f==512);l->word=0;}
 bool paging_owned_withdraw_identity(uint64_t p,uint64_t b){(void)p;(void)b;operation(1);return true;}
 static const image_permissions_t protected_image={.first=0x2000000,.end=0x2400000,
  .input={.boot_first=0x1ff0000,.boot_end=0x2000000},.ready=true};
 bool paging_owned_extent_allowed(uint64_t p,uint64_t b) { return !image_permissions_overlaps(&protected_image,p,b); }
-bool paging_owned_install(uint64_t v,uint64_t p,uint64_t n,uint64_t f){(void)v;(void)p;(void)n;(void)f;operation(3);return true;}
+bool paging_owned_install(uint64_t v,uint64_t p,uint64_t n,uint64_t f)
+{(void)f;for(uint64_t i=0;i<n;++i)if(page_backing[v+i])return false;
+ for(uint64_t i=0;i<n;++i)page_backing[v+i]=p+i*4096;
+ operation(3);return true;}
 bool kernel_tlb_bootstrap_invalidate(uint64_t a,uint64_t b){(void)a;(void)b;operation(2);return !fail_flush;}
 bool kernel_cache_bootstrap_writeback(void){operation(4);return true;}
 bool paging_owned_remove(uint64_t v,uint64_t p,uint64_t n,uint64_t f)
-{(void)v;(void)p;(void)n;(void)f;operation(5);return true;}
-cpu_request_result_t kernel_mapping_invalidate(uint64_t a,uint64_t b){(void)a;(void)b;++effects;return (cpu_request_result_t){.status=CPU_REQUEST_OK};}
-cpu_request_result_t kernel_cache_writeback(void){++effects;return (cpu_request_result_t){.status=CPU_REQUEST_OK};}
+{(void)p;(void)f;for(uint64_t i=0;i<n;++i)page_backing[v+i]=0;operation(5);return true;}
+cpu_request_result_t kernel_mapping_invalidate(uint64_t a,uint64_t b){(void)a;(void)b;operation(2);return (cpu_request_result_t){.status=fail_flush?CPU_REQUEST_TIMEOUT:CPU_REQUEST_OK,.generation=1};}
+cpu_request_result_t kernel_cache_writeback(void){operation(4);return (cpu_request_result_t){.status=CPU_REQUEST_OK,.generation=1};}
+cpu_request_result_t kernel_cache_range(uint64_t va,uint64_t bytes,uint64_t physical)
+{
+ C(va>=DEVICE_WINDOW_BASE && va<DEVICE_WINDOW_BASE+DEVICE_WINDOW_BYTES);
+ C(bytes && !(bytes&4095) && !(physical&4095));
+ for(uint64_t i=0;i<bytes;i+=4096)C(page_backing[(va-DEVICE_WINDOW_BASE+i)/4096]==physical+i);
+ last_cache_va=va;last_cache_bytes=bytes;
+ operation(6);
+ return (cpu_request_result_t){.status=fail_cache?CPU_REQUEST_TIMEOUT:CPU_REQUEST_OK,.generation=1};
+}
 int main(void)
 {
  g_physical_contract=(physical_contract_t){.ready=true,.epoch=1,.image_first=KERNEL_IMAGE_OFFSET+0x100000,.image_end=KERNEL_IMAGE_OFFSET+0x200000,.identity_limit=0x100000000};
@@ -108,4 +128,5 @@ int main(void)
  C(g_generation==saved_generation+1&&!memcmp(&out,&saved,sizeof(out)));
  fail_flush=false;C(mmio_mapping_acquire(&real,CACHE_UNCACHEABLE,&out)==MAPPING_CONFLICT);
  printf("DEVICE_ORIGIN_HOST checks=%u status=PASS\n",checks);
+ return 0;
 }

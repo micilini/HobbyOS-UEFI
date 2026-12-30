@@ -36,6 +36,9 @@ void irq_latency_test_probe_role(void);
 typedef struct {
     uint64_t outer_begin, inner_begin, inner_end, outer_end;
     uint64_t entry_checkpoint, exit_checkpoint;
+#if defined(HOBBYOS_IRQ_SMT_DIAGNOSTIC) && HOBBYOS_IRQ_SMT_DIAGNOSTIC
+    uint64_t sibling_before, sibling_after;
+#endif
     uint64_t switch_before, switch_after, sequence_before, sequence_after;
     uint64_t irq_before, irq_after;
     uint32_t cpu, end_cpu;

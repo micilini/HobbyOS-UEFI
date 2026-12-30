@@ -10,6 +10,7 @@ static bool initialized = true, enabled = true, tsc = true, migrate, sample_vali
 static bool intel=true, sse2=true;
 static uint64_t ticks = 1000, increment = 100, sequence;
 static unsigned reads, timestamps;
+static unsigned bad_read, rollback_read, stop_read;
 static uint32_t mode = HPET_COUNTER_READ_SPLIT64_STABLE;
 
 uint64_t irq_latency_host_read_tsc(void);
@@ -19,7 +20,11 @@ bool hpet_is_available(void) { return initialized; }
 uint64_t hpet_period_fs(void) { return UINT64_C(100000000); }
 bool hpet_read_counter_sample(hpet_counter_sample_t *out)
 {
-    assert(initialized); ++reads; ticks += increment;
+    assert(initialized && enabled);
+    ++reads;
+    if (!stop_read || reads < stop_read) ticks += increment;
+    if (bad_read && reads == bad_read) { *out = (hpet_counter_sample_t){0}; return false; }
+    if (rollback_read && reads == rollback_read) ticks = 0;
     if (migrate) ++sequence;
     *out = (hpet_counter_sample_t){ticks, 0, mode, sample_valid};
     return sample_valid;
@@ -91,8 +96,44 @@ int main(void)
     migrate=true;
     assert(irq_latency_reference_acquire(&windows[0])==2);
     assert(windows[0].begin.acquired && windows[0].end.acquired && !windows[0].begin.valid && !windows[0].end.valid);
-    migrate=false;increment=0;
+    migrate=false;increment=0;previous_reads=reads;
     assert(irq_latency_reference_acquire(&windows[0])==4 && windows[0].end.acquired);
+    assert(reads-previous_reads == IRQ_LATENCY_REFERENCE_POLL_LIMIT + 2);
+#if defined(HOBBYOS_SERIAL_PROOF_DIAGNOSTIC) && HOBBYOS_SERIAL_PROOF_DIAGNOSTIC
+    assert(windows[0].polls == 2000000u && !windows[0].pause_batches);
+    /* Each attempt still has independent entry/exit samples, even on error. */
+    migrate = true;
+    assert(irq_latency_reference_acquire(&windows[0])==2);
+    assert(!windows[0].polls && !windows[0].pause_batches && windows[0].end.acquired);
+    migrate = false;
+    increment = 50000;
+    previous_reads = reads;
+    previous_timestamps = timestamps;
+    assert(irq_latency_reference_acquire(&windows[0])==1);
+    assert(windows[0].polls==4 && windows[0].pause_batches==3);
+    assert(reads==previous_reads+6 && timestamps==previous_timestamps+4);
+    assert(windows[0].end.ticks - windows[0].begin.ticks == 250000);
+    bad_read = reads + 3;
+    assert(irq_latency_reference_acquire(&windows[0])==3);
+    assert(windows[0].polls==2 && windows[0].pause_batches==1);
+    assert(windows[0].end.valid && reads == bad_read+1);
+    bad_read = 0;
+    rollback_read = reads + 2;
+    assert(irq_latency_reference_acquire(&windows[0])==3);
+    assert(windows[0].polls==1 && !windows[0].pause_batches && windows[0].end.acquired);
+    rollback_read = 0;
+    stop_read = reads + 3;
+    assert(irq_latency_reference_acquire(&windows[0])==4);
+    assert(windows[0].polls==2000000u && windows[0].pause_batches==1);
+    stop_read = 0;
+    increment = 100;
+    assert(irq_latency_reference_acquire(&windows[0])==1);
+    assert(windows[0].polls==2000 && windows[0].pause_batches==122);
+    assert(windows[0].end.valid && windows[0].end.ticks - windows[0].begin.ticks == 200100);
+    increment = 200000;
+    assert(irq_latency_reference_acquire(&windows[0])==1);
+    assert(windows[0].polls==1 && !windows[0].pause_batches);
+#endif
     puts("IRQ latency actual-C capability and HPET acquisition: PASS clocks=HOSTED");
     return 0;
 }

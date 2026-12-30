@@ -274,6 +274,7 @@ static bool collect_task_facts(task_facts_t *out)
         task_facts_t facts;
         memset(&facts, 0, sizeof(facts));
         task_snapshot_result_t probe = scheduler_snapshot_tasks(NULL, 0, 0);
+        if (probe.status!=TASK_OBSERVE_OK) return false;
         facts.total = probe.total;
         facts.generation = probe.registry_generation;
         task_id_t previous = TASK_ID_INVALID;
@@ -283,6 +284,7 @@ static bool collect_task_facts(task_facts_t *out)
         {
             task_snapshot_result_t page = scheduler_snapshot_tasks(
                 g_selftest_page, SELFTEST_PAGE_SIZE, offset);
+            if (page.status!=TASK_OBSERVE_OK) return false;
             if (page.registry_generation != probe.registry_generation ||
                 page.total != probe.total || page.offset != offset)
             {
@@ -307,7 +309,15 @@ static bool collect_task_facts(task_facts_t *out)
                 if (task->state == TASK_ZOMBIE) facts.zombies++;
                 if (task->state == TASK_READY && task->on_cpu)
                     facts.ready_on_cpu++;
-                if (task->state == TASK_ZOMBIE && task->on_cpu)
+                if (task->schema!=TASK_SNAPSHOT_SCHEMA ||
+                    task->transition==TASK_TRANSITION_INVALID)
+                    facts.queue_errors++;
+                if (task->state == TASK_ZOMBIE && task->on_cpu &&
+                    !(task->transition==TASK_TRANSITION_EXIT &&
+                      task->transition_generation==task->zombie_generation &&
+                      task->zombie_generation && task->exit_started && task->cleanup_done &&
+                      task->lifecycle_notify_completed && !task->lifecycle_notify_failed &&
+                      task->queue_membership==TASK_QUEUE_NONE && !task->wait_active))
                     facts.zombie_on_cpu++;
                 if (task->state == TASK_READY && !task->is_idle &&
                     task->queue_membership != TASK_QUEUE_RUNQ_INTERACTIVE &&
@@ -503,12 +513,13 @@ static bool sync_timer_valid(selftest_result_t *out)
 
 static bool sync_semaphore_pure(selftest_result_t *out)
 {
-    semaphore_t semaphore;
+    semaphore_t semaphore = {0};
     sem_init(&semaphore, 1);
     bool first = sem_try_wait(&semaphore);
     bool empty = !sem_try_wait(&semaphore);
     bool signaled = sem_signal(&semaphore);
     bool second = sem_try_wait(&semaphore);
+    lock_validator_retire(&semaphore.lock);
     return expect_value(out, "semaphore_contract", 1,
                         first && empty && signaled && second);
 }

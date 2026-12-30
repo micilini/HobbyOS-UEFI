@@ -1,3 +1,4 @@
+#include "../smp/cpu_local.h"
 #include "irq_stats.h"
 #include "../graphics/console.h"
 #include "idt.h"
@@ -20,7 +21,7 @@ static volatile uint8_t g_last_vec;
 static irq_cpu_stats_t *irq_stats_current(void)
 {
     cpu_slot_t slot = CPU_SLOT_INVALID;
-    if (!smp_current_cpu_slot(&slot) || slot >= HOBBYOS_MAX_CPUS)
+    if (!cpu_local_current_slot(&slot) || slot >= HOBBYOS_MAX_CPUS)
         slot = HOBBYOS_MAX_CPUS;
     return &g_cpu_stats[slot];
 }

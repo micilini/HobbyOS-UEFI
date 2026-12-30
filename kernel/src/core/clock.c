@@ -1,5 +1,7 @@
+#include "../smp/cpu_local.h"
 #include "clock.h"
 #include "clocksource.h"
+#include "tsc_clocksource.h"
 #include "spinlock.h"
 #include "panic.h"
 #include "../timer/hpet.h"
@@ -88,7 +90,7 @@ _Static_assert(offsetof(clock_state_t, canary_end) >
                    offsetof(clock_state_t, events),
                "clock end canary must follow events");
 
-static spinlock_t g_clock_event_lock;
+static spinlock_t g_clock_event_lock = SPINLOCK_INITIALIZER(LOCK_CLASS_CLOCK_EVENT);
 static clock_state_t g_clock_state;
 
 static inline void clock_stats_add_u64(uint64_t *value, uint64_t amount)
@@ -301,7 +303,7 @@ static void record_event(uint8_t kind, uint32_t slot, uint32_t apic,
 
 bool clock_monotonic_init(void)
 {
-    spinlock_init(&g_clock_event_lock);
+    spinlock_init_named(&g_clock_event_lock, LOCK_CLASS_CLOCK_EVENT);
     memset(&g_clock_state, 0, sizeof(g_clock_state));
     g_clock_state.canary_begin = CLOCK_STATE_CANARY;
     g_clock_state.canary_end = CLOCK_STATE_CANARY;
@@ -342,14 +344,14 @@ static uint64_t clock_read_ns(bool *valid, uintptr_t site)
     }
 
     cpu_slot_t slot;
-    bool known = smp_current_cpu_slot(&slot) && slot < HOBBYOS_MAX_CPUS;
+    bool known = cpu_local_current_slot(&slot) && slot < HOBBYOS_MAX_CPUS;
     uint32_t index = known ? slot : HOBBYOS_MAX_CPUS;
     if (!known)
         clock_stats_add_u64(&state->stats.unknown_cpu_reads, 1);
     clock_cpu_state_t *cpu = known ? &state->cpu[index] : NULL;
     clocksource_id_t provider=clocksource_current();
     bool fast=provider!=CLOCKSOURCE_HPET;
-    if (fast && (!cpu || provider!=CLOCKSOURCE_KVM ||
+    if (fast && (!cpu || (provider!=CLOCKSOURCE_KVM && provider!=CLOCKSOURCE_TSC) ||
         __atomic_exchange_n(&cpu->reading,1,__ATOMIC_ACQUIRE))) {
         clocksource_invalidate();
         CLOCK_BODY_END();irq_restore(entry_flags);return 0;
@@ -380,18 +382,18 @@ static uint64_t clock_read_ns(bool *valid, uintptr_t site)
 #endif
         sampled=clocksource_read_local(index,&local);
         cpu_slot_t after_slot;
-        if(irq_is_enabled() || !smp_current_cpu_slot(&after_slot) || after_slot!=index) {
+        if(irq_is_enabled() || !cpu_local_current_slot(&after_slot) || after_slot!=index) {
             clocksource_invalidate();sampled=false;
         }
         sample=(clock_raw_sample_t){.ticks=local.counter,.ns=local.ns,.epoch=local.epoch,
-            .retries=local.retries,.source=CLOCKSOURCE_KVM,.valid=sampled};
+            .retries=local.retries,.source=local.source,.valid=sampled && local.source==provider};
 #if defined(HOBBYOS_IRQ_ENTRY_DIAGNOSTIC) && HOBBYOS_IRQ_ENTRY_DIAGNOSTIC
         if(tick_sample) {
             tick_sample->counter_end=irq_latency_read_tsc();
             tick_sample->end=irq_latency_read_tsc();
             tick_sample->ticks=local.counter;tick_sample->mode=0;
             tick_sample->retries=local.retries;tick_sample->valid=sampled;
-            tick_sample->source=CLOCKSOURCE_KVM;tick_sample->source_epoch=local.epoch;
+            tick_sample->source=local.source;tick_sample->source_epoch=local.epoch;
         }
 #endif
     } else if ((flags & (1ULL << 9)) && known && revision != UINT64_MAX) {
@@ -411,7 +413,7 @@ static uint64_t clock_read_ns(bool *valid, uintptr_t site)
             kpanic("CLOCK: state changed during sample");
         }
         cpu_slot_t resumed_slot;
-        bool resumed_known = smp_current_cpu_slot(&resumed_slot) && resumed_slot < HOBBYOS_MAX_CPUS;
+        bool resumed_known = cpu_local_current_slot(&resumed_slot) && resumed_slot < HOBBYOS_MAX_CPUS;
         if (!resumed_known || resumed_slot != index || cpu->read_revision != revision) {
             /* A later local reader can publish while this sample is pending.
                Keep an already provable source failure; otherwise resample once
@@ -454,6 +456,12 @@ static uint64_t clock_read_ns(bool *valid, uintptr_t site)
     }
     clock_stats_max_u64(&state->stats.max_retries, sample.retries);
 
+    /* A global floor cannot legitimize a native CPU outside its admitted skew. */
+    if (provider==CLOCKSOURCE_TSC && sampled &&
+        !tsc_clocksource_global_floor(sample.ns,global_before)) {
+        clocksource_invalidate();sampled=false;sample.valid=0;
+    }
+
     if (!preclassified && !clock_classify_sample(cpu_last_raw_ns, cpu_initialized,
                                global_before, sample.ns, sample.retries,
                                sampled && sample.valid, &decision)) {
@@ -464,7 +472,7 @@ static uint64_t clock_read_ns(bool *valid, uintptr_t site)
         };
     }
 
-    if(cpu && !decision.hard_failure) {
+    if(cpu && !decision.hard_failure && provider!=CLOCKSOURCE_TSC) {
         cpu->stalled_samples=cpu_initialized && sample.ns==cpu_last_raw_ns ? cpu->stalled_samples+1 : 0;
         if(cpu->stalled_samples>=CLOCK_STALLED_SAMPLE_LIMIT) {
             cpu->stalled_samples=CLOCK_STALLED_SAMPLE_LIMIT;
@@ -529,7 +537,7 @@ static uint64_t clock_read_ns(bool *valid, uintptr_t site)
     if (valid) *valid = known && !decision.hard_failure && returned && returned != UINT64_MAX;
     if(fast) {
         if(decision.hard_failure || !returned || returned==UINT64_MAX)clocksource_invalidate();
-        if(valid && clocksource_current()!=CLOCKSOURCE_KVM)*valid=false;
+        if(valid && (clocksource_current()!=provider || sample.epoch!=clocksource_epoch()))*valid=false;
         __atomic_store_n(&cpu->reading,0,__ATOMIC_RELEASE);
     }
     CLOCK_BODY_END();

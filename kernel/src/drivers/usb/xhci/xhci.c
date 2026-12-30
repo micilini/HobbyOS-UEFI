@@ -10,8 +10,10 @@
 #include "../../../drivers/timer.h"
 #include "../../../libc/memory.h"
 #include "../../keyboard.h"
+#include "../../pci.h"
 #include "../../../core/idt.h"
 #include "../../../core/spinlock.h"
+#include "../../../core/semaphore.h"
 #include "../../../core/dpc.h"
 
 /* Physical BAR offsets resolve only through this persistent owned extent. */
@@ -32,7 +34,7 @@ static volatile uint32_t g_cmd_last_cc = 0;
 static volatile uint32_t g_cmd_last_slot = 0;
 static volatile int g_cmd_waiting = 0;
 static usb_ep0_owner_t g_ep0_owner;
-static spinlock_t g_ep0_lock;
+static spinlock_t g_ep0_lock = SPINLOCK_INITIALIZER(LOCK_CLASS_XHCI_EP0);
 
 uint64_t xhci_read64(uint64_t addr);
 void xhci_write64(uint64_t addr, uint64_t value);
@@ -50,8 +52,11 @@ static volatile uint32_t xhci_dbg_last_kbd_processed = 0;
 
 static volatile uint32_t xhci_dbg_no_progress_streak = 0;
 
-static spinlock_t g_xhci_event_lock;
-static spinlock_t g_xhci_cmd_lock;
+static spinlock_t g_xhci_event_lock = SPINLOCK_INITIALIZER(LOCK_CLASS_XHCI_EVENT);
+/* Command submission owns one transaction across timer waits. Event IRQs do
+ * not acquire this semaphore: they publish completion through the existing
+ * event-ring protocol. A preemption-disabling spinlock cannot span the wait. */
+static semaphore_t g_xhci_command_owner;
 static volatile uint32_t xhci_lock_flag = 0;
 
 static volatile uint64_t xhci_dbg_last_kbd_ms[64] = {0};
@@ -459,9 +464,9 @@ int xhci_configure_endpoint_irq(uint8_t slot_id, int port_id, int speed_id,
     link->Status = 0;
 
     uint32_t pcs = (xhci_driver.slot_kbd_cycle[slot_id] & 1u);
+    xhci_dma_write_barrier();
     link->Control = (TRB_TYPE_LINK << 10) | (1u << 1) | pcs;
 
-    __asm__ __volatile__("clflush (%0)" ::"r"(link) : "memory");
     __asm__ __volatile__("mfence" ::: "memory");
 
     for (int q = 0; q < XHCI_KBD_PIPE_DEPTH; q++)
@@ -552,10 +557,6 @@ int xhci_configure_endpoint_irq(uint8_t slot_id, int port_id, int speed_id,
 
     ep_ctx[4] = (avg_trb_len & 0xFFFFu) | ((max_esit_payload & 0xFFFFu) << 16);
 
-    for (uint64_t off = 0; off < in_bytes; off += 64)
-    {
-        __asm__ __volatile__("clflush (%0)" ::"r"((uint8_t *)input_ctx + off) : "memory");
-    }
     __asm__ __volatile__("mfence" ::: "memory");
 
     uint8_t res = xhci_send_command_wait(TRB_TYPE_CONFIG_EP, inp_phys, (slot_id << 24));
@@ -628,7 +629,6 @@ static void __attribute__((unused)) xhci_drain_events(void)
     {
         volatile xhci_trb_t *evt = &xhci_driver.event_ring[xhci_driver.event_ring_dequeue_idx];
 
-        __asm__ volatile("clflush (%0)" ::"r"(evt));
         __asm__ volatile("mfence" ::: "memory");
 
         uint32_t ctrl = evt->Control;
@@ -708,7 +708,7 @@ static int xhci_recover_command_ring(void)
 
     console_write_debug("[XHCI] Command ring lost! Full recovery...\n");
 
-    spin_lock(&g_xhci_cmd_lock);
+    sem_wait(&g_xhci_command_owner);
 
     irq_flags_t irq_flags = irq_save();
 
@@ -786,7 +786,7 @@ static int xhci_recover_command_ring(void)
     xhci_driver.event_ring_cycle_bit = 1;
 
     console_write_debug("[XHCI] Recovery complete!\n");
-    spin_unlock(&g_xhci_cmd_lock);
+    (void)sem_signal(&g_xhci_command_owner);
     return 1;
 }
 
@@ -852,10 +852,12 @@ static void xhci_queue_kbd_request_buf(uint8_t slot, uint8_t *buf)
         ring[0].Parameter = buf_phys;
         ring[0].Status = (8u << 0);
 
+        xhci_dma_write_barrier();
         ring[0].Control = (TRB_TYPE_NORMAL << 10) | (1u << 5) | (cycle & 1u);
 
         ring[255].Parameter = ring_phys;
         ring[255].Status = 0;
+        xhci_dma_write_barrier();
         ring[255].Control = (TRB_TYPE_LINK << 10) | (1u << 1) | (old_cycle & 1u);
 
         xhci_driver.slot_kbd_trb_buf[slot][255] = NULL;
@@ -879,6 +881,7 @@ static void xhci_queue_kbd_request_buf(uint8_t slot, uint8_t *buf)
     ring[idx].Parameter = buf_phys;
     ring[idx].Status = (8u << 0);
 
+    xhci_dma_write_barrier();
     ring[idx].Control = (TRB_TYPE_NORMAL << 10) | (1u << 5) | (cycle & 1u);
 
     xhci_driver.slot_kbd_enqueue[slot] = idx + 1;
@@ -916,7 +919,6 @@ static int xhci_set_leds(uint8_t slot_id, uint8_t interface_num,
     uint8_t *buf = xhci_driver.slot_led_buffer[slot_id];
     *buf = leds_bitmap;
 
-    __asm__ volatile("clflush (%0)" ::"r"(buf));
     __asm__ volatile("mfence" ::: "memory");
 
     usb_setup_packet_t setup;
@@ -1103,7 +1105,6 @@ int xhci_configure_owned_root(int port_id, int speed_id, uint64_t generation)
     uint64_t dev_phys = xhci_dma_address((const void *)dev_ctx, out_bytes);
     memset(dev_ctx, 0, out_bytes);
     xhci_driver.dcbaa[slot_id] = dev_phys;
-    __asm__ volatile("clflush (%0)" ::"r"(&xhci_driver.dcbaa[slot_id]));
     __asm__ volatile("mfence" ::: "memory");
 
     uint64_t in_bytes = ctx_size * 33;
@@ -1129,6 +1130,7 @@ int xhci_configure_owned_root(int port_id, int speed_id, uint64_t generation)
     xhci_trb_t *ring = (xhci_trb_t *)tr_ring;
     ring[255].Parameter = tr_phys;
     ring[255].Status = 0;
+    xhci_dma_write_barrier();
     ring[255].Control = (TRB_TYPE_LINK << 10) | (1 << 1) | 1;
 
     uint16_t initial_mps = (speed_id <= 2) ? 8 : 64;
@@ -1137,8 +1139,6 @@ int xhci_configure_owned_root(int port_id, int speed_id, uint64_t generation)
     ep0_dw[3] = (uint32_t)(tr_phys >> 32);
     ep0_dw[4] = 8;
 
-    for (uint64_t off = 0; off < in_bytes; off += 64)
-        __asm__ volatile("clflush (%0)" ::"r"((uint64_t)input_ctx + off));
     __asm__ volatile("mfence" ::: "memory");
 
     if (speed_id <= 3)
@@ -1549,29 +1549,17 @@ static void xhci_alloc_dcbaa(void)
 
             ((uint64_t *)sp_array_virt)[i] = buf_phys;
 
-            for (uint64_t off = 0; off < 4096; off += 64)
-            {
-                __asm__ volatile("clflush (%0)" ::"r"((uint64_t)buf_virt + off));
-            }
+            xhci_dma_write_barrier();
         }
 
-        for (uint64_t off = 0; off < sp_array_bytes; off += 64)
-        {
-            __asm__ volatile("clflush (%0)" ::"r"((uint64_t)sp_array_virt + off));
-        }
 
         __asm__ volatile("mfence" ::: "memory");
 
         xhci_driver.dcbaa[0] = sp_array_phys;
 
-        __asm__ volatile("clflush (%0)" ::"r"(&xhci_driver.dcbaa[0]));
         __asm__ volatile("mfence" ::: "memory");
     }
 
-    for (uint64_t off = 0; off < size; off += 64)
-    {
-        __asm__ volatile("clflush (%0)" ::"r"((uint64_t)dcbaa_virt + off));
-    }
     __asm__ volatile("mfence" ::: "memory");
 
     xhci_write64((uint64_t)&xhci_driver.op_regs->Dcbaap, (dcbaa_phys & ~0x3FULL));
@@ -1599,12 +1587,9 @@ static void xhci_init_command_ring(void)
     xhci_trb_t *link = &xhci_driver.cmd_ring_base[xhci_driver.cmd_ring_size - 1];
     link->Parameter = phys;
     link->Status = 0;
+    xhci_dma_write_barrier();
     link->Control = (TRB_TYPE_LINK << 10) | (1 << 1) | (xhci_driver.cmd_ring_cycle_bit & 1);
 
-    for (uint64_t off = 0; off < size; off += 64)
-    {
-        __asm__ volatile("clflush (%0)" ::"r"((uint64_t)ptr + off));
-    }
     __asm__ volatile("mfence" ::: "memory");
 
     uint64_t crcr_val = (phys & ~0x3FULL) | 1ULL;
@@ -1641,6 +1626,7 @@ static void xhci_init_event_ring(void)
     xhci_driver.erst[0].BaseAddress = ring_phys;
     xhci_driver.erst[0].Size = xhci_driver.event_ring_size;
 
+    xhci_dma_write_barrier();
     volatile xhci_interrupter_regs_t *intr = &xhci_driver.run_regs->Interrupters[0];
 
     intr->Erstsz = 1;
@@ -1898,6 +1884,17 @@ xhci_event_ring_try_resync(uint64_t ev_ring_phys_base)
     return 1;
 }
 
+static bool xhci_dma_read_event(volatile const xhci_trb_t *event,
+                               uint8_t cycle, xhci_trb_t *out)
+{
+    uint32_t control = event->Control;
+    if ((control & 1u) != cycle) return false;
+    xhci_dma_read_barrier();
+    *out = (xhci_trb_t){.Parameter = event->Parameter,
+                        .Status = event->Status, .Control = control};
+    return true;
+}
+
 void xhci_process_events(void)
 {
     if (!spin_trylock(&g_xhci_event_lock))
@@ -1926,14 +1923,13 @@ void xhci_process_events(void)
         volatile xhci_trb_t *evt = &xhci_driver.event_ring[xhci_driver.event_ring_dequeue_idx];
         __asm__ volatile("lfence" ::: "memory");
 
-        uint32_t ctrl = evt->Control;
-        uint8_t evt_cycle = ctrl & 1;
-
-        if (evt_cycle != xhci_driver.event_ring_cycle_bit)
+        xhci_trb_t event;
+        if (!xhci_dma_read_event(evt, xhci_driver.event_ring_cycle_bit, &event))
             break;
 
-        uint32_t sts = evt->Status;
-        uint64_t param = evt->Parameter;
+        uint32_t ctrl = event.Control;
+        uint32_t sts = event.Status;
+        uint64_t param = event.Parameter;
         uint32_t type = (ctrl >> 10) & 0x3F;
         uint8_t slot = (ctrl >> 24) & 0xFF;
         uint8_t ep_id = (ctrl >> 16) & 0x1F;
@@ -2202,17 +2198,6 @@ static uint32_t xhci_get_ctx_size(void)
     return ctx_size;
 }
 
-static void xhci_clflush_range(const void *ptr, uint64_t bytes)
-{
-
-    const uint8_t *p = (const uint8_t *)ptr;
-    for (uint64_t off = 0; off < bytes; off += 64)
-    {
-        __asm__ __volatile__("clflush (%0)" ::"r"(p + off) : "memory");
-    }
-    __asm__ __volatile__("mfence" ::: "memory");
-}
-
 static void xhci_print_hex64(uint64_t v)
 {
 
@@ -2334,7 +2319,7 @@ xhci_dump_kbd_endpoint_state(uint8_t slot)
         return;
     }
 
-    xhci_clflush_range((const void *)ep, (uint64_t)xhci_get_ctx_size());
+    xhci_dma_read_barrier();
 
     uint32_t dw0 = ep[0];
     uint32_t dw1 = ep[1];
@@ -2486,8 +2471,8 @@ static void xhci_reset_controller(void)
 
 void xhci_init(uint64_t base_address, uint64_t pci_function)
 {
-    spinlock_init(&g_xhci_event_lock);
-    spinlock_init(&g_xhci_cmd_lock);
+    spinlock_init_named(&g_xhci_event_lock, LOCK_CLASS_XHCI_EVENT);
+    sem_init(&g_xhci_command_owner, 1);
 
     console_set_color_debug(CONSOLE_COLOR_CYAN, CONSOLE_COLOR_BLACK);
     console_write_debug("\n=== xHCI DRIVER INITIALIZATION ===\n");
@@ -2571,6 +2556,8 @@ void xhci_init(uint64_t base_address, uint64_t pci_function)
     console_write_debug("\n");
 
     xhci_reset_controller();
+    if (!pci_dma_prepare_coherent(pci_function))
+        kpanic("xHCI coherent DMA configuration failed");
 
     xhci_write32(XHCI_OP_REG(UsbSts), 0xFFFFFFFF);
 
@@ -2683,10 +2670,6 @@ int xhci_evaluate_context(uint8_t slot_id, uint16_t new_mps, int port_id, int sp
 
     ((xhci_endpoint_context_t *)in_ep0)->MaxPacketSize = new_mps;
 
-    for (uint64_t off = 0; off < 4096; off += 64)
-    {
-        __asm__ volatile("clflush (%0)" ::"r"((uint64_t)input_ctx + off));
-    }
     __asm__ volatile("mfence" ::: "memory");
 
     timer_sleep(1);
@@ -2720,9 +2703,9 @@ static uint64_t xhci_queue_trb(uint8_t slot_id, uint32_t p_low,
     ring[idx].Parameter = ((uint64_t)p_high << 32) | p_low;
     ring[idx].Status = status;
 
+    xhci_dma_write_barrier();
     ring[idx].Control = control | cycle;
 
-    __asm__ volatile("clflush (%0)" ::"r"(&ring[idx]));
 
     idx++;
 
@@ -2730,8 +2713,8 @@ static uint64_t xhci_queue_trb(uint8_t slot_id, uint32_t p_low,
     {
 
         xhci_trb_t *link = &ring[255];
+        xhci_dma_write_barrier();
         link->Control = (TRB_TYPE_LINK << 10) | (1 << 1) | cycle;
-        __asm__ volatile("clflush (%0)" ::"r"(link));
 
         idx = 0;
         xhci_driver.slot_ep0_cycle[slot_id] ^= 1;
@@ -2759,7 +2742,7 @@ uint8_t xhci_send_command_wait(uint32_t type, uint64_t param, uint32_t control_b
         return 0;
     }
 
-    spin_lock(&g_xhci_cmd_lock);
+    sem_wait(&g_xhci_command_owner);
 
     uint8_t ret = 0;
 
@@ -2777,11 +2760,11 @@ uint8_t xhci_send_command_wait(uint32_t type, uint64_t param, uint32_t control_b
     cmd->Parameter = param;
     cmd->Status = 0;
     __asm__ volatile("" ::: "memory");
+    xhci_dma_write_barrier();
     cmd->Control = (type << 10) | control_bits | TRB_CTRL_IOC | cycle;
 
     uint64_t cmd_phys = xhci_dma_address((const void *)cmd, sizeof(*cmd)) & ~0xFULL;
 
-    __asm__ volatile("clflush (%0)" ::"r"(cmd));
     __asm__ volatile("mfence" ::: "memory");
 
     idx++;
@@ -2789,9 +2772,9 @@ uint8_t xhci_send_command_wait(uint32_t type, uint64_t param, uint32_t control_b
     {
         volatile xhci_trb_t *link = &xhci_driver.cmd_ring_base[idx];
 
+        xhci_dma_write_barrier();
         link->Control = (TRB_TYPE_LINK << 10) | (1u << 1) | cycle;
 
-        __asm__ volatile("clflush (%0)" ::"r"(link));
         __asm__ volatile("mfence" ::: "memory");
 
         xhci_driver.cmd_ring_enqueue_idx = 0;
@@ -2857,9 +2840,9 @@ uint8_t xhci_send_command_wait(uint32_t type, uint64_t param, uint32_t control_b
                 break;
         }
 
-        spin_unlock(&g_xhci_cmd_lock);
+        (void)sem_signal(&g_xhci_command_owner);
         xhci_process_events();
-        spin_lock(&g_xhci_cmd_lock);
+        sem_wait(&g_xhci_command_owner);
 
         uint64_t ring_phys = xhci_dma_address((const void *)xhci_driver.cmd_ring_base, xhci_driver.cmd_ring_size * sizeof(xhci_trb_t));
         uint64_t new_crcr = (ring_phys + xhci_driver.cmd_ring_enqueue_idx * sizeof(xhci_trb_t));
@@ -2877,7 +2860,7 @@ uint8_t xhci_send_command_wait(uint32_t type, uint64_t param, uint32_t control_b
     ret = 0;
 
 out:
-    spin_unlock(&g_xhci_cmd_lock);
+    (void)sem_signal(&g_xhci_command_owner);
     return ret;
 }
 
@@ -3333,7 +3316,6 @@ int xhci_configure_device_with_context(int port_id, int speed_id, usb_device_con
     uint64_t dev_phys = xhci_dma_address((const void *)dev_ctx, out_bytes);
     memset(dev_ctx, 0, out_bytes);
     xhci_driver.dcbaa[slot_id] = dev_phys;
-    __asm__ volatile("clflush (%0)" ::"r"(&xhci_driver.dcbaa[slot_id]));
     __asm__ volatile("mfence" ::: "memory");
 
     uint64_t in_bytes = ctx_size * 33;
@@ -3375,6 +3357,7 @@ int xhci_configure_device_with_context(int port_id, int speed_id, usb_device_con
     xhci_trb_t *ring = (xhci_trb_t *)tr_ring;
     ring[255].Parameter = tr_phys;
     ring[255].Status = 0;
+    xhci_dma_write_barrier();
     ring[255].Control = (TRB_TYPE_LINK << 10) | (1 << 1) | 1;
 
     uint16_t initial_mps;
@@ -3405,8 +3388,6 @@ int xhci_configure_device_with_context(int port_id, int speed_id, usb_device_con
     ep0_dw[3] = (uint32_t)(tr_phys >> 32);
     ep0_dw[4] = 8;
 
-    for (uint64_t off = 0; off < in_bytes; off += 64)
-        __asm__ volatile("clflush (%0)" ::"r"((uint64_t)input_ctx + off));
     __asm__ volatile("mfence" ::: "memory");
 
     if (speed_id <= 3)

@@ -33,7 +33,7 @@ extern bool xhci_disable_slot(uint8_t slot_id);
 static usb_hub_info_t usb_hub_list[USB_HUB_MAX_HUBS];
 static int usb_hub_count = 0;
 
-static spinlock_t g_usb_hub_lock;
+static spinlock_t g_usb_hub_lock = SPINLOCK_INITIALIZER(LOCK_CLASS_USB_HUB);
 
 static uint8_t g_usb_hub_initializing[USB_HUB_MAX_HUBS];
 static uint8_t g_usb_hub_probing[USB_HUB_MAX_HUBS];
@@ -50,7 +50,7 @@ bool usb_hub_snapshot(unsigned index, usb_hub_info_t *out)
 
 void usb_hub_init(void)
 {
-    spinlock_init(&g_usb_hub_lock);
+    spinlock_init_named(&g_usb_hub_lock, LOCK_CLASS_USB_HUB);
 
     memset(usb_hub_list, 0, sizeof(usb_hub_list));
     memset(g_usb_hub_initializing, 0, sizeof(g_usb_hub_initializing));

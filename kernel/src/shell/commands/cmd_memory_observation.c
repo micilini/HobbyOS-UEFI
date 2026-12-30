@@ -160,10 +160,10 @@ int cmd_cpustate(int argc, char **argv)
     bool ok = true;
     for (uint32_t slot = 0; slot < HOBBYOS_MAX_CPUS; slot++)
     {
-        if (!(c->target_mask & (1u << slot))) continue;
+        if (!smp_has(&c->targets,slot)) continue;
         ok &= record("\n[CPU_CONTROL][TARGET] schema=1 generation=%llu slot=%u apic=%u\n",
                       U64(c->generation), slot, c->apic_ids[slot]);
-        if (!(c->complete_mask & (1u << slot))) continue;
+        if (!smp_has(&c->completions,slot)) continue;
         const cpu_control_sample_t *s = &c->cpus[slot];
         const pt_controls_t *p = &s->paging;
         pat_observed = pat_observed && p->pat_valid;

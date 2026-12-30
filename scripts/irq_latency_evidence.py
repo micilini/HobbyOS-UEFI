@@ -253,7 +253,7 @@ def legacy_calibration_diagnostic(raw, role=0):
         'probes':components,'stress_executed':bool(raw['STRESS']),'timing_acceptance':False}
 
 
-def witness_envelope(witness, cpu, clock):
+def witness_envelope(witness, cpu, clock, *, max_cpus=32, idle_sites=(), mask_sites=()):
     """Bind historical primitive arithmetic without promoting its missing history.
 
     The current source selects the allowance at hard-IRQ close or IRET tail;
@@ -261,6 +261,17 @@ def witness_envelope(witness, cpu, clock):
     coverage is additionally required by the successor's current-role gate.
     """
     begin, end, context = witness[19], witness[20], witness[7]
+    extended = len(witness) == 32
+    complete = len(witness) in (29, 32)
+    transfer = (extended and end == 1 and begin in (0, 2) and context == 1 and
+                32 <= witness[6] <= 255)
+    if transfer:
+        require(witness[5] in mask_sites and witness[6] == witness[31] and
+                0 <= witness[23] <= 4*max_cpus+1536 and witness[24] > 0 and
+                0 <= witness[29] < witness[30] < U64,
+                'software to IRET switch, stack, ELF or vector')
+    elif extended:
+        require(not any(witness[29:32]), 'unexpected IRET transfer evidence')
     require(begin in (0, 1, 2) and end in (0, 1, 3, 4), 'primitive endpoint meaning')
     require(witness[10] == 1 and witness[8] == cpu, 'primitive calibration CPU/epoch')
     if begin == 1:
@@ -277,11 +288,16 @@ def witness_envelope(witness, cpu, clock):
         # Activation inside an already entered IRQ can observe its first masked
         # software save, then close at that IRQ's tail. This partial start is
         # retained only in the excluded EARLY bucket, never a runtime path.
-        early_tail = (len(witness) == 29 and context == 3 and begin == 0 and
+        early_tail = (complete and context == 3 and begin == 0 and
                       witness[2] == witness[3] == 1 and witness[4] == 0 and
                       witness[23] == (1 << 32)-1 and witness[24] == 0 and
                       32 <= witness[6] <= 255)
-        require((begin == 1 or early_tail) and witness[6] <= 255 and witness[17] == witness[1] and
+        # Both IRET and the two IF-clear idle exits use prepare_tail. Only
+        # the latter carry a return PC from the matching scheduler ELF.
+        idle_tail = (complete and witness[6] in idle_sites and
+                     (witness[23]<4*max_cpus or witness[23]==4*max_cpus+1536) and
+                     witness[24]>0 and context in (1,2,3,4,5))
+        require(((begin == 1 or early_tail) and witness[6] <= 255 or idle_tail or transfer) and witness[17] == witness[1] and
                 witness[18] == cpu and not witness[22], 'primitive endpoint meaning')
     elif end == 0:
         require(witness[6] >= 0xffffffff80000000 and witness[17] == witness[1] and
@@ -292,12 +308,12 @@ def witness_envelope(witness, cpu, clock):
         # The first IRQ can interrupt after the raw end read but before its
         # publication. Its endpoint then conservatively exceeds that read.
         if end == 4:
-            require(len(witness) >= 25 and witness[23] < 1665 and witness[24] > 0 and
+            require(len(witness) >= 25 and witness[23] <= 4*max_cpus+1536 and witness[24] > 0 and
                     witness[17] == 0 and witness[18] == (1 << 32)-1,
                     'primitive retired publisher lifetime')
-    expected = 2 * clock[(0, cpu)]['overhead_max'] if end == 1 or (context == 2 and (end != 4 or len(witness) == 29)) else 0
+    expected = 2 * clock[(0, cpu)]['overhead_max'] if end == 1 or (context == 2 and (end != 4 or complete)) else 0
     require(witness[14] == expected, 'primitive/calibration allowance binding')
-    if len(witness) == 29:
+    if complete:
         require(witness[25] == expected, 'frozen close allowance binding')
         if end == 4:
             require(witness[26:29] == [witness[23], witness[24], witness[2]],
@@ -307,15 +323,19 @@ def witness_envelope(witness, cpu, clock):
     return expected
 
 
-def maxima(raw, cpus, clock, *, primitive='ordered-tsc-irq-envelope'):
+def maxima(raw, cpus, clock, *, primitive='ordered-tsc-irq-envelope', max_cpus=32, idle_sites=(), mask_sites=()):
+    require(32 <= max_cpus <= 2048, 'maximum witness stack domain')
     require(primitive in ('ordered-tsc-irq-envelope','intel-local-tsc-irq-envelope-v1'), 'unknown timestamp primitive')
     fields = number(raw['BEGIN'][0], 'witness_cells') if 'witness_cells' in raw['BEGIN'][0] else 23
-    require(fields in (23, 25, 29), 'raw witness schema')
-    if fields == 29:
-        require(raw['BEGIN'][0].get('schema') == '2' and
+    require(fields in (23, 25, 29, 32), 'raw witness schema')
+    if fields in (29, 32):
+        require(raw['BEGIN'][0].get('schema') == ('3' if fields == 32 else '2') and
                 raw['BEGIN'][0].get('primitive') == primitive, 'measurement primitive/schema binding')
+    if fields == 32:
+        require(raw['BEGIN'][0].get('proof_output') == '3' and mask_sites,
+                'serial transfer witness needs a matching kernel ELF')
     if primitive=='intel-local-tsc-irq-envelope-v1':
-        require(fields==29,'local primitive requires complete lifetime witness')
+        require(fields in (29,32),'local primitive requires complete lifetime witness')
         caps=index(raw['CAPABILITY'],('role','cpu'))
         require(set(caps)=={(r,c) for r in (0,1) for c in range(cpus)},'local primitive capability inventory')
         for cap in caps.values():
@@ -372,10 +392,10 @@ def maxima(raw, cpus, clock, *, primitive='ordered-tsc-irq-envelope'):
                 if witness[20] in (3, 4):
                     require(witness[22] == 1 and witness[1] == witness[21], 'IRQ fallback endpoint')
                 if witness[20] == 4:
-                    require(witness[23] < 1665 and witness[24] > 0 and witness[17] == 0 and witness[18] == (1 << 32)-1,
+                    require(witness[23] <= 4*max_cpus+1536 and witness[24] > 0 and witness[17] == 0 and witness[18] == (1 << 32)-1,
                             'retired publisher identity or invented raw endpoint')
                 if kind == 'failure':
-                    witness_envelope(witness, cpu, clock)
+                    witness_envelope(witness, cpu, clock, max_cpus=max_cpus, idle_sites=idle_sites, mask_sites=mask_sites)
                     require(span > 49999*clock[(0, cpu)]['conversion_hz']//1000000000,
                             'valid failure does not violate fixed budget')
                     for path in range(11):
@@ -384,7 +404,7 @@ def maxima(raw, cpus, clock, *, primitive='ordered-tsc-irq-envelope'):
                     continue
                 row = rows[(cpu, at)]
                 require(span == number(row, 'maximum_cycles'), 'maximum differs from raw witness')
-                witness_envelope(witness, cpu, clock)
+                witness_envelope(witness, cpu, clock, max_cpus=max_cpus, idle_sites=idle_sites, mask_sites=mask_sites)
                 if at < 11:
                     require(witness[4] & (1 << at) and witness[7] in (1, 2), 'maximum path/context attribution')
                 else:
@@ -445,11 +465,13 @@ def contention(raw, cpus):
 def components(raw, cpus, clock):
     if not raw['CALLBACK'] and not raw['REQUEST_ELAPSED']:
         return {'available': False, 'reason': 'historical capture has no component witnesses'}
+    operations = number(raw['BEGIN'][0], 'cache_operations') if 'cache_operations' in raw['BEGIN'][0] else 4
+    require(operations in (4, 5), 'component operation contract')
     answer = {'available': True, 'callbacks': [], 'requests': []}
     cutoffs = {number(row, 'cpu'): number(row, 'cutoff') for row in raw['CPU']}
     for kind, key in [('CALLBACK', 'callbacks'), ('REQUEST_ELAPSED', 'requests')]:
         rows = index(raw[kind], ('cpu', 'operation'))
-        require(set(rows) == {(cpu, op) for cpu in range(cpus) for op in range(1, 5)},
+        require(set(rows) == {(cpu, op) for cpu in range(cpus) for op in range(1, operations+1)},
                 'component CPU/operation coverage')
         for (cpu, operation), row in sorted(rows.items()):
             count, invalid, failed = (number(row, n) for n in ('count', 'invalid', 'failures'))
@@ -476,18 +498,19 @@ def components(raw, cpus, clock):
                         'callback conversion or terminal cutoff')
             answer[key].append({'cpu': cpu, 'operation': operation, 'count': count, 'invalid': invalid,
                 'failures': failed, 'maximum_ns': number(row, 'maximum_ns'), 'generation': number(row, 'generation'),
-                'role': 'ORDINARY_MAINTENANCE' if operation in (1, 3) else 'TEST_PROBE'})
+                'role': 'ORDINARY_MAINTENANCE' if operation in (1, 3, 5) else 'TEST_PROBE'})
     return answer
 
 
-def inspect(serial, *, primitive='ordered-tsc-irq-envelope'):
+def inspect(serial, *, primitive='ordered-tsc-irq-envelope', max_cpus=32, idle_sites=(), mask_sites=()):
     raw = records(serial)
     require(len(raw['BEGIN']) == len(raw['TERMINAL']) == len(raw['CALIBRATION_END']) == 1, 'terminal lifecycle coverage')
     cpus = number(raw['BEGIN'][0], 'cpus')
     require(1 <= cpus <= 32 and number(raw['BEGIN'][0], 'budget_ns') == BUDGET_NS and
             raw['BEGIN'][0]['status'] == 'ACTIVE', 'observer activation')
     clock = clocks(raw, cpus)
-    maximum = maxima(raw, cpus, clock, primitive=primitive)
+    maximum = maxima(raw, cpus, clock, primitive=primitive, max_cpus=max_cpus, idle_sites=idle_sites,
+                     mask_sites=mask_sites)
     tickets = contention(raw, cpus)
     quantities = components(raw, cpus, clock)
     terminal = raw['TERMINAL'][0]

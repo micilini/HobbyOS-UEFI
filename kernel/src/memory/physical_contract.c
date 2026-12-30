@@ -20,8 +20,7 @@ bool physical_canonical_range(uint64_t first, uint64_t bytes)
 
 static uint32_t region_kind(uint32_t type)
 {
-    if ((type >= EFI_LOADER_CODE && type <= EFI_CONVENTIONAL_MEMORY) ||
-        type == EFI_ACPI_RECLAIM_MEMORY || type == EFI_ACPI_MEMORY_NVS)
+    if (mmap_is_ram(type))
         return PHYSICAL_RAM | PHYSICAL_FIRMWARE;
     if (type == EFI_RESERVED_MEMORY_TYPE) return PHYSICAL_FIRMWARE;
     if (type == EFI_MEMORY_MAPPED_IO) return PHYSICAL_DEVICE;
@@ -50,7 +49,7 @@ bool physical_contract_init(physical_contract_t *c, const MemoryMap *map,
             d.NumberOfPages > UINT64_MAX / PHYSICAL_PAGE_BYTES ||
             !physical_range_valid(d.PhysicalStart, d.NumberOfPages * PHYSICAL_PAGE_BYTES, &end)) return false;
         /* Match the existing PMM represented span; Reserved is not free RAM. */
-        if (d.Type <= EFI_ACPI_MEMORY_NVS && d.Type != EFI_UNUSABLE_MEMORY && end > highest)
+        if (mmap_is_ram(d.Type) && end > highest)
             highest = end;
         for (uint32_t j = 0; j < i; ++j) {
             EfiMemoryDescriptor prior;

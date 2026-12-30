@@ -4,7 +4,7 @@
 #include "physical_layout.h"
 #include "../../../shared/mem_map.h"
 
-#define PHYSICAL_DESCRIPTOR_CAPACITY 1024u
+#define PHYSICAL_DESCRIPTOR_CAPACITY HOBBYOS_EFI_DESCRIPTORS
 #define PHYSICAL_DEVICE_CAPACITY 256u
 typedef struct {
     uint64_t first, end, attributes;

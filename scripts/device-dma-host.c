@@ -12,7 +12,7 @@
 static uint8_t host_backing[4096 * 512];
 static irq_flags_t host_flags;
 static uint64_t ceiling;
-static unsigned checks;
+static unsigned checks, pmm_acquisitions, pmm_releases;
 #define CHECK(x) do {++checks; assert(x);} while (0)
 uint64_t physical_allocation_ceiling(void) { return ceiling; }
 bool physical_pointer_range(uint64_t physical, size_t bytes, physical_kind_t kind, void **out)
@@ -27,11 +27,16 @@ int ksnprintf(char *out, size_t bytes, const char *format, ...)
 void kpanic(const char *message) { fprintf(stderr, "Unexpected panic: %s\n", message); abort(); }
 irq_flags_t spin_lock_irqsave(spinlock_t *lock)
 {
-    CHECK(!lock->locked); lock->locked=1;
+    CHECK(!lock->word); lock->word=SPINLOCK_HELD;
+    if (lock == &g_pmm_lock) ++pmm_acquisitions;
     irq_flags_t saved=host_flags; host_flags &= ~UINT64_C(512); return saved;
 }
 void spin_unlock_irqrestore(spinlock_t *lock, irq_flags_t flags)
-{ CHECK(lock->locked && !(host_flags & 512)); lock->locked=0; host_flags=flags; }
+{
+    CHECK(lock->word && !(host_flags & 512));
+    if (lock == &g_pmm_lock) ++pmm_releases;
+    lock->word=0; host_flags=flags;
+}
 static void setup(size_t bits, size_t limit)
 {
     g_bitmap = (Bitmap){malloc((bits+7)/8),(bits+7)/8,bits};
@@ -43,8 +48,19 @@ static void setup(size_t bits, size_t limit)
 }
 static void available(size_t frame)
 { bitmap_set(&g_bitmap,frame,false); ++g_free_frames; }
+static bool observed_integrity(void)
+{
+    unsigned before = pmm_acquisitions, after = pmm_releases;
+    bool valid = pmm_validate_integrity();
+    if (g_total_frames == 268435456) {
+        /* One pair per 4096-frame chunk and one for the final directory cut. */
+        CHECK(pmm_acquisitions - before == 65536 + 1);
+        CHECK(pmm_releases - after == 65536 + 1);
+    }
+    return valid;
+}
 static void done(void)
-{ CHECK(pmm_validate_integrity()); free(g_bitmap.buffer);free(g_reserved_bitmap.buffer); }
+{ CHECK(observed_integrity()); free(g_bitmap.buffer);free(g_reserved_bitmap.buffer); }
 static void constrained(void)
 {
     static const size_t limits[]={0,1,7,8,9,63,64,65,127,128,129,511};
@@ -68,8 +84,8 @@ static void constrained(void)
     uint64_t before=g_free_frames;result=0xfeed;
     CHECK(!pmm_alloc_constrained_frames(1,1,UINT64_C(0x100000000),&result));
     CHECK(result==0xfeed && g_free_frames==before && !bitmap_get(&g_bitmap,268435455));
-    CHECK(pmm_validate_integrity());bitmap_set(&g_reserved_bitmap,268435455,true);
-    CHECK(!pmm_validate_integrity());bitmap_set(&g_reserved_bitmap,268435455,false);done();
+    CHECK(observed_integrity());bitmap_set(&g_reserved_bitmap,268435455,true);
+    CHECK(!observed_integrity());bitmap_set(&g_reserved_bitmap,268435455,false);done();
     /* A verified RAM ceiling above four GiB does not raise a device's limit. */
     setup(268435456,0x140000);host_flags=0x245;
     for(unsigned i=0;i<3;++i)available(0x100000+i);
@@ -104,7 +120,12 @@ static void descriptors(void)
     CHECK(dma_buffer_state(buffer.handle,DMA_IN_FLIGHT));
     CHECK(dma_buffer_release(buffer.handle)==MAPPING_QUARANTINED);
     CHECK(dma_buffer_state(buffer.handle,DMA_COMPLETED));
+    unsigned acquired = pmm_acquisitions, released = pmm_releases;
+    CHECK(bitmap_get(&g_bitmap,4) && bitmap_get(&g_bitmap,5));
     CHECK(dma_buffer_release(buffer.handle)==MAPPING_OK);
+    CHECK(pmm_acquisitions - acquired == 1);
+    CHECK(pmm_releases - released == 1);
+    CHECK(!bitmap_get(&g_bitmap,4) && !bitmap_get(&g_bitmap,5));
     CHECK(dma_buffer_release(buffer.handle)==MAPPING_STALE);
     CHECK(xhci_dma_capability_limit(0)==UINT32_MAX && xhci_dma_capability_limit(1)==UINT64_MAX);
     CHECK(xhci_dma_capability_limit(0xfffffffe)==UINT32_MAX);

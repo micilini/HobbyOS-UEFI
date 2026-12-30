@@ -1,0 +1,172 @@
+{
+  "arithmetic_batch": {
+    "boundary": "Clock/cancellation/participation checks only between arithmetic batches.",
+    "function": "xorshift64 (left 13, right 7, left 17), unsigned modulo 2^64",
+    "operations": 8192
+  },
+  "build_input_sha256": "ddaedd3bf082189e4c3312df2610aafd46d7642aca2728d171b8402ab7a23790",
+  "command_order": [
+    "concurrency wake-churn",
+    "concurrency cpu-batch",
+    "concurrency mixed-priority"
+  ],
+  "control": "One fresh boot per environment with identical SELFTEST geometry, CONCURRENCY_WAKE_BATCHES=32 and CONCURRENCY_MEASURE=0; internal metrics unavailable.",
+  "control_candidate": "lock-control-workloads",
+  "environments": [
+    {
+      "accel": "kvm",
+      "cpus": 8,
+      "fresh_boots": 3,
+      "machine": "q35",
+      "required_timing_capacity": 8
+    },
+    {
+      "accel": "kvm",
+      "cpus": 24,
+      "fresh_boots": 3,
+      "machine": "q35",
+      "timing": "Classify independently; oversubscription never hides functional failure."
+    }
+  ],
+  "evidence_series": "per-cpu-runqueue-workloads",
+  "experiments": [
+    {
+      "batches_per_wake": 32,
+      "batches_per_worker": 2048,
+      "class": "NORMAL",
+      "kind": "fixed-work",
+      "metric_applicability": {
+        "actual_migration": "REQUIRED",
+        "irq_accounting": "REQUIRED",
+        "lock_contention": "REQUIRED",
+        "remote_wake": "REQUIRED"
+      },
+      "name": "wake-churn",
+      "required_operations_per_worker": 16777216,
+      "required_sleeps_per_worker": 64,
+      "sleep_ms": "1 + worker_index % 4",
+      "workers": "4 * discovered_cpus"
+    },
+    {
+      "class": "NORMAL",
+      "kind": "fixed-window",
+      "metric_applicability": {
+        "actual_migration": "OBSERVED_NOT_REQUIRED",
+        "irq_accounting": "REQUIRED",
+        "lock_contention": "OBSERVED_NOT_REQUIRED",
+        "remote_wake": "NOT_APPLICABLE"
+      },
+      "name": "cpu-batch",
+      "operation_total": "Observed sum of worker_batches * 8192; no fixed throughput threshold.",
+      "sleeps": 0,
+      "window_ms": 3000,
+      "workers": "min(discovered_cpus,4)"
+    },
+    {
+      "interactive_sleep_ms": "5 + worker_index % 4",
+      "kind": "fixed-window",
+      "metric_applicability": {
+        "actual_migration": "OBSERVED_NOT_REQUIRED",
+        "class_selection": "REQUIRED",
+        "irq_accounting": "REQUIRED",
+        "remote_wake": "OBSERVED"
+      },
+      "name": "mixed-priority",
+      "operation_total": "Observed per-worker batch count * 8192; progress in both classes required.",
+      "window_ms": 3000,
+      "workers": "min(discovered_cpus,4) NORMAL + discovered_cpus INTERACTIVE"
+    }
+  ],
+  "finish": "Cleanup exactly once; three stable exact-handle absence observations with free_inflight=0; contexts quarantined on failure.",
+  "implementation_files": {
+    "kernel/src/core/clocksource.c": "33da1062e727dff525b37f768bac939ccabf4569d0629c94436832207c8947c7",
+    "kernel/src/core/concurrency_measurement.c": "df1263610ed5705fe6c34fe7f062d064bf4bc2b2f1ba30f40ba9778520058c7f",
+    "kernel/src/core/concurrency_measurement.h": "6e9c992958adad8c1d213808d5eba7bad40077ff0023debd7c12aacec5545eb4",
+    "kernel/src/core/pvclock.c": "081677b6889d4fcce00b97d96934479f2286dddefba8d5815ef61cf78b1f6903",
+    "kernel/src/core/pvclock.h": "6734618ff1200f65cc26dc1d3f25fdd4f18e9d2f1d7410c5ddfcbe39b0de8d1b",
+    "kernel/src/core/scheduler.c": "9c72de63dcb6e55eabbf91a4cf16fd35d3d9e8eac60455372e29b390341d4827",
+    "kernel/src/core/scheduler_accounting.c": "2aa151f948068bbe668115797f30d5d932090564358edcb9f2e51831742a966f",
+    "kernel/src/core/scheduler_runqueue.c": "44fd64e1466021b06d034570dd87746a9c2c65f884d4012df2f1b02416b0925c",
+    "kernel/src/core/spinlock.c": "9b11bfabeb0de50b363a3b7ef373fefb4d3c5bc93a5ab50e24db73e3416da00f",
+    "kernel/src/core/task_observation.c": "e0ced952d2056f1ce9cc76ac20cee8b8dbd0cabbff7645be35613cf09eebfeb9",
+    "kernel/src/core/task_observation_cut.c": "e8b7acea79d93877fdfd388b6e88d615c0b0e2de8732896cbd4fd7ab94996111",
+    "kernel/src/core/task_registry.c": "d1070c248152dec7bb874e653b32159b6358c3682713127b1830eb10d8824eba",
+    "kernel/src/core/task_state.c": "a86b76424a58986270350f5e1c639a6fed79e18c65f10bc17fe3c091684ae21d",
+    "kernel/src/core/tsc_clocksource.c": "e1cff7e9d837749a6039906ebbd87e73923a099546ad0ed9222c0e6288a2c737",
+    "kernel/src/core/tsc_qualification.c": "7feae892fba24ec27925bf07996658b45d3121cc93910e90c7e2b5cc6a1acc06",
+    "kernel/src/shell/commands/cmd_concurrency.c": "94b4aaf6b559d75cd256feb23e2a7e5d7b63657e3665f83705f366346fd0bbfb",
+    "kernel/src/timer/hpet.c": "40100f0b999aea928691681a9fb0f83dcd9ba01bedc59be4e04327b741ee7f64"
+  },
+  "measurement_candidate": "lock-observed-workloads",
+  "names": [
+    "wake-churn",
+    "cpu-batch",
+    "mixed-priority"
+  ],
+  "observation_schema": 5,
+  "observation_schema_by_source": {
+    "1": 5,
+    "2": 5,
+    "4": 5
+  },
+  "physical_baseline": "PENDING_PHYSICAL_CAPTURE",
+  "plan_receipt": "per-cpu-runqueue-workload-plan.json",
+  "recording": {
+    "accounting_boundary": "Owner CPU before the preemption gate and queue trylock. Exactly one interval per eligible ready-CPU tick; decision_ticks, gate_skips, no_request and irq_try_misses partition its later queue outcome.",
+    "accounting_capacity_derivation": "Smallest power of two covering the existing 30000-ms completion plus 3000-ms window at the unchanged nominal 1-ms tick. Overflow remains a failed observation.",
+    "accounting_intervals_per_cpu": 65536,
+    "clock": "Qualified native TSC, qualified KVM, or HPET; provider identities remain distinct.",
+    "empty_bracket": "Immediately after each actual accounting interval; never subtracted.",
+    "events": 32768,
+    "mode": "CONCURRENCY_MEASURE=1",
+    "periodic_reference_attempts": 512,
+    "periodic_reference_coverage": "All CPUs for native/KVM sessions lasting at least 2000000000 ns; HPET has no secondary-reference population.",
+    "periodic_reference_rejection": "An uncertain raw interval is rejected, never narrowed or accepted; a fresh full-containment pair is required within four acquisitions against the same predecessor. Exhaustion or malformed/disjoint intervals fail.",
+    "periodic_reference_scope": "All periodic groups admitted during the open session, including their bounded drain tail; bootstrap, initial notified-resume references and internal snapshot retries are distinct populations.",
+    "quantiles": "nearest-rank ceil(p*n), no interpolation",
+    "session": "atomic admission generation; close and drain before export; no storage reset while owned"
+  },
+  "revision_reason": "Unchanged workload bodies, populations, deadlines and recorder; current CPU-owned queues with full stack-canary coverage through bounded integer loads.",
+  "role_flags": {
+    "control": {
+      "CONCURRENCY_MEASURE": 0,
+      "CONCURRENCY_WAKE_BATCHES": 32,
+      "DEBUG_ASSERT": 1,
+      "LOCK_VALIDATOR": 1,
+      "SELFTEST": 1,
+      "SELFTEST_AUTORUN": 0
+    },
+    "measurement": {
+      "CONCURRENCY_MEASURE": 1,
+      "CONCURRENCY_WAKE_BATCHES": 32,
+      "DEBUG_ASSERT": 1,
+      "LOCK_VALIDATOR": 1,
+      "SELFTEST": 1,
+      "SELFTEST_AUTORUN": 0
+    },
+    "ordinary_functional": {
+      "CONCURRENCY_MEASURE": 0,
+      "CONCURRENCY_WAKE_BATCHES": 1,
+      "DEBUG_ASSERT": 1,
+      "LOCK_VALIDATOR": 1,
+      "SELFTEST": 1,
+      "SELFTEST_AUTORUN": 0
+    }
+  },
+  "schema": 1,
+  "seed": 7640891576956012809,
+  "start": "Every published handle observed blocked off-CPU on the semaphore; one token per created worker; one warmup batch before the barrier.",
+  "state": "FROZEN_FOR_COLLECTION",
+  "supported_cpu_slots": 32,
+  "timeout_derivation": "Finite 3-second windows or 64 sleeps <=4ms plus scheduling; separate 30-second bounded lifecycle budgets. Native 180-second framed transport includes raw export. No deadline adjusted after a failed formal sample.",
+  "timeout_ms": {
+    "barrier": 30000,
+    "completion": 30000,
+    "retirement": 30000,
+    "transport": 180000
+  },
+  "version": 15,
+  "wake_batches": 32,
+  "warmup_batches_per_worker": 1,
+  "worker_capacity": 128
+}

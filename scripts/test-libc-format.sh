@@ -281,6 +281,12 @@ import subprocess
 import sys
 
 base = sys.argv[1]
+sys.path.insert(0, str(Path('scripts').resolve()))
+import lock_validator_current as lock_current
+lock_successor = lock_current.enabled()
+if lock_successor:
+    lock_current.contract()
+    base = lock_current.BASE
 output = Path(sys.argv[2])
 rows = []
 for relative in ("kernel/src/graphics/console.c",
@@ -293,10 +299,15 @@ for relative in ("kernel/src/graphics/console.c",
         "base_sha256": hashlib.sha256(original).hexdigest(),
         "current_sha256": hashlib.sha256(current).hexdigest(),
         "only_authorized_include_removed": current == expected,
+        "authorized_console_lock_delta": (lock_successor and current ==
+            lock_current.formatter_include_delta(relative, original)),
     })
-if not all(row["only_authorized_include_removed"] for row in rows):
+if not all(row["only_authorized_include_removed"] or
+           row["authorized_console_lock_delta"] for row in rows):
     raise SystemExit("include-only exception differs from the authorized line")
-output.write_text(json.dumps({"schema": 1, "files": rows, "status": "PASS"},
+output.write_text(json.dumps({"schema": 1, "files": rows, "status": "PASS",
+                             "base_commit": base,
+                             "lock_annotation_contract": lock_successor},
                              indent=2, sort_keys=True) + "\n")
 PY
     python3 - "$evidence/static/result.json" <<'PY'

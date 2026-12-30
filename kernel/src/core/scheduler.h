@@ -2,6 +2,8 @@
 #define SCHEDULER_H
 
 #include "task.h"
+#include "task_state.h"
+#include "scheduler_runqueue.h"
 #include "idt.h"
 #include "../smp/smp_topology.h"
 
@@ -29,6 +31,16 @@ bool scheduler_is_started(void);
 bool scheduler_cpu_is_ready(cpu_slot_t slot);
 bool scheduler_bootstrap_selftest(void);
 
+/* Each row is coherent under its owner queue. Rows collected separately do
+ * not claim a simultaneous system snapshot. Invalid input preserves output. */
+typedef struct {
+    uint64_t generation, enqueued, dequeued, moved_in, moved_out;
+    uint64_t reservations, committed, cancelled, handoffs;
+    task_handle_t current, idle;
+    uint32_t slot, apic, interactive, normal, reserved;
+} scheduler_queue_snapshot_t;
+bool scheduler_queue_snapshot(cpu_slot_t slot, scheduler_queue_snapshot_t *out);
+
 typedef struct
 {
     uint64_t idle_rsp;
@@ -47,6 +59,51 @@ bool scheduler_preemption_snapshot(cpu_slot_t slot,
                                    scheduler_preemption_snapshot_t *out);
 bool scheduler_preemption_gate_selftest(void);
 
+#ifdef HOBBYOS_SELFTEST
+typedef struct {
+    uint64_t task, lifecycle, sequence, received, charged, pending;
+    uint64_t deferred_ticks, deferred_checks, deferred_misses;
+    uint32_t slot, apic, count, need_resched, caller_if;
+    int quantum;
+} scheduler_preempt_sample_t;
+/* Copy only, IF=0. The observation acquires no reference and changes no state. */
+bool scheduler_preempt_sample(scheduler_preempt_sample_t *out);
+typedef struct {
+    uint64_t task, lifecycle, next_task, next_lifecycle, sequence;
+    uint64_t received, charged, pending, checks, misses;
+    uint32_t slot, apic, count, reason;
+    uint32_t state_locks, lock_set_verified;
+} scheduler_preempt_event_t;
+bool scheduler_preempt_watch(task_handle_t task);
+bool scheduler_preempt_watch_result(scheduler_preempt_event_t *out, bool finish);
+typedef struct {
+    task_handle_t task;
+    uint64_t runtime_ns, cpu_ns, events, last_ns;
+    uint64_t received, charged, pending, accounting_ticks, queue_try_misses, state_try_misses;
+    uint32_t slot, apic;
+} scheduler_local_accounting_sample_t;
+bool scheduler_local_accounting_sample(scheduler_local_accounting_sample_t *out);
+bool scheduler_registry_accounting_hold(uint32_t *entered, const uint32_t *release,
+                                         uint32_t *owner_slot, uint64_t deadline_ns, cpu_slot_t target);
+void scheduler_registry_order_fault(void);
+typedef enum {
+    TASK_STATE_TEST_ORDER=1, TASK_STATE_TEST_MISSING_LOCK,
+    TASK_STATE_TEST_WRONG_LIFECYCLE, TASK_STATE_TEST_WRONG_TASK,
+    TASK_STATE_TEST_MISSING_REFERENCE, TASK_STATE_TEST_EXTRA_REFERENCE,
+    TASK_STATE_TEST_DOUBLE_FINISH
+} scheduler_task_state_fault_t;
+void scheduler_task_state_test_fault(scheduler_task_state_fault_t kind);
+/* Dedicated bounded SELFTEST holder; never available to production drivers. */
+bool scheduler_preempt_test_hold(uint32_t *entered, const uint32_t *release,
+                                 uint64_t deadline_ms, cpu_slot_t target);
+#ifdef HOBBYOS_SCHED_NEGATIVE_STALE_SLOT_CAPTURE
+/* One bounded causal preparation for the deliberately unprotected entry. */
+bool scheduler_test_stale_slot_start(void);
+bool scheduler_test_stale_slot_subject(void);
+bool scheduler_test_stale_slot_capture(cpu_slot_t before, cpu_slot_t *destination);
+#endif
+#endif
+
 typedef struct
 {
     const char *name;
@@ -59,8 +116,18 @@ typedef struct
 #ifdef HOBBYOS_SELFTEST
     /* Zero preserves normal scheduling; a nonzero value is slot + 1. */
     uint32_t test_cpu_plus_one;
+    uint8_t test_numa_disable, test_numa_no_hint;
+    /* Explicit laboratory backing; never a forged scheduler node hint. */
+    uint32_t test_stack_node_plus_one;
+    /* Synchronous input only, consumed before scheduler publication. */
+    struct stack_test_batch *test_stack_batch;
 #endif
+    /* NULL permits every admitted participant. Explicit masks are copied. */
+    const cpu_topology_mask_t *affinity;
 } task_create_options_t;
+
+struct numa_plan;
+bool scheduler_numa_publish_boot(const struct numa_plan *plan);
 
 bool thread_create_ex_handle(void (*entry_point)(void *),void *arg,const task_create_options_t *options,task_handle_t *out);
 bool thread_create_named_with_class_flags_handle(void (*entry_point)(void *),void *arg,int task_class,const char *name,uint32_t flags,task_handle_t *out);
@@ -75,6 +142,9 @@ bool thread_create_with_class(void (*entry_point)(void *),void *arg,int task_cla
 bool thread_create_named(void (*entry_point)(void *),void *arg,const char *name);
 bool thread_create(void (*entry_point)(void *),void *arg);
 bool scheduler_current_task_handle(task_handle_t *out);
+/* Emergency IF=0 copy using independent architectural identity, without GS,
+ * locks, allocation or scheduling. No task pointer escapes. */
+bool scheduler_emergency_task_handle(task_handle_t *out);
 
 void thread_set_name(task_t *t, const char *name);
 bool scheduler_set_task_name_by_id(task_id_t id,const char *name);
@@ -88,7 +158,18 @@ void scheduler_account_time(uint64_t now_ns);
 
 void schedule_impl(int voluntary);
 void scheduler_preempt_from_irq(uint64_t now_ns);
+void scheduler_reschedule_irq_receive(void);
+bool scheduler_reschedule_irq_pending(void);
+void scheduler_preempt_reschedule_irq(uint8_t vector, uint64_t interrupted_flags);
+void scheduler_idle_wait(void);
+/* IF=0, no external preemption reference, certified task return boundary. */
+void scheduler_preempt_deferred(void);
 void scheduler_finish_switch(void *cpu_state, uint64_t expected_sequence);
+
+#if defined(HOBBYOS_CONCURRENCY_MEASURE) && HOBBYOS_CONCURRENCY_MEASURE
+bool scheduler_concurrency_measure_activate(void);
+void scheduler_concurrency_measure_resume(void);
+#endif
 
 typedef struct
 {
@@ -124,7 +205,20 @@ typedef struct
     uint64_t wait_generation;
     task_wait_kind_t kind;
     uint8_t prepared;
+    task_state_guard_t state_guard;
+    scheduler_runqueue_guard_t queue_guard;
 } task_block_token_t;
+
+/* Capture before acquiring the wait object's lock. The identity is a value,
+ * not a CPU-local pointer; migration before prepare is allowed. Only the
+ * declared internal object reference may exist when prepare takes its lock. */
+typedef struct {
+    task_handle_t owner;
+    uint32_t object_references;
+    uint8_t admitted;
+} scheduler_wait_admission_t;
+bool scheduler_wait_admit(scheduler_wait_admission_t *admission,
+                          uint32_t object_references);
 
 typedef enum
 {
@@ -144,10 +238,12 @@ typedef struct
 
 bool scheduler_prepare_block(wait_queue_t *wq, task_state_t state,
                              task_wait_kind_t kind, uintptr_t object_key,
-                             task_block_token_t *out_token);
+                             task_block_token_t *out_token,
+                             const scheduler_wait_admission_t *admission);
 scheduler_block_prepare_result_t scheduler_prepare_block_interruptible(
     wait_queue_t *wq, task_state_t state, task_wait_kind_t kind,
-    uintptr_t object_key, task_block_token_t *out_token);
+    uintptr_t object_key, task_block_token_t *out_token,
+    const scheduler_wait_admission_t *admission);
 void scheduler_wait_stats_snapshot(scheduler_wait_stats_t *out);
 typedef struct {
     uint8_t armed, consumed;
@@ -162,12 +258,42 @@ void scheduler_test_preblock_negative_snapshot(scheduler_test_preblock_negative_
 void scheduler_test_clear_preblock_negative(void);
 task_wait_result_t scheduler_commit_block(task_block_token_t *token);
 void scheduler_abort_block(task_block_token_t *token, task_wake_reason_t reason);
-typedef enum { SCHED_WAKE_NO_MATCH = 0, SCHED_WAKE_WON, SCHED_WAKE_FATAL } scheduler_wake_status_t;
+typedef enum { SCHED_WAKE_NO_MATCH = 0, SCHED_WAKE_WON, SCHED_WAKE_FATAL,
+               SCHED_WAKE_REFUSED } scheduler_wake_status_t;
+typedef struct {
+    uint64_t requested, winners, ready, deferred, completed, obsolete;
+    uint64_t completion_references, interactive_pending;
+    uint64_t refused;
+    uint64_t delivery_pins, remote_admitted, remote_ready;
+} scheduler_wake_stats_t;
+void scheduler_wake_stats_snapshot(scheduler_wake_stats_t *);
+#ifdef HOBBYOS_SELFTEST
+/* One bounded causal fixture. The handle and deadline remain immutable while
+ * armed; no pointer or callback is retained. Absent from production. */
+bool scheduler_wake_test_arm(task_handle_t, uint64_t);
+uint32_t scheduler_wake_test_phase(void);
+uint32_t scheduler_wake_test_error(void);
+void scheduler_wake_test_release(uint32_t);
+bool scheduler_wake_test_disarm(void);
+int scheduler_wake_test_run(void);
+#endif
 scheduler_wake_status_t scheduler_wake_task_by_identity(task_id_t id, uint64_t lifecycle_generation,
                                                         uint64_t wait_generation, task_wake_reason_t reason);
 scheduler_wake_status_t scheduler_wake_one_waiter(wait_queue_t *wq, task_wait_kind_t expected_kind,
                                                   uintptr_t object_key, task_wake_reason_t reason);
 bool scheduler_current_context_can_block(void);
+
+typedef enum {
+    TASK_TRANSITION_NONE, TASK_TRANSITION_WAIT, TASK_TRANSITION_EXIT,
+    TASK_TRANSITION_INVALID, TASK_TRANSITION_WAKE
+} task_transition_t;
+#define TASK_SNAPSHOT_SCHEMA 5u
+
+typedef enum {
+    TASK_OBSERVE_OK, TASK_OBSERVE_INVALID, TASK_OBSERVE_CAPACITY,
+    TASK_OBSERVE_CHANGED, TASK_OBSERVE_BUSY, TASK_OBSERVE_EXHAUSTED,
+    TASK_OBSERVE_REGISTRY, TASK_OBSERVE_ACCOUNTING, TASK_OBSERVE_CLOCK
+} task_observation_status_t;
 
 typedef struct
 {
@@ -214,6 +340,14 @@ typedef struct
     uint32_t task_wake_timer_refs;
     uint64_t timer_ref_acquires,timer_ref_releases,reap_defer_mask_last;
     uint64_t zombie_generation, exit_started_ns, cleanup_completed_ns, zombie_entered_ns;
+    /* Copy-only observation of a certified on-CPU commit window. Existing
+     * state/on_cpu fields retain their meanings; invalid tokens are explicit. */
+    uint32_t schema;
+    task_transition_t transition;
+    uint64_t transition_generation;
+    uint32_t runqueue_slot;
+    uint64_t runqueue_generation;
+    task_wake_intent_t wake_intent;
 } task_snapshot_t;
 
 typedef struct
@@ -224,6 +358,10 @@ typedef struct
     uint8_t truncated;
     uint64_t registry_generation;
     uint64_t sample_time_ns;
+    uint32_t schema;
+    task_observation_status_t status, first_status;
+    uint32_t attempts, first_stage;
+    task_handle_t first_task;
 } task_snapshot_result_t;
 
 task_snapshot_result_t scheduler_snapshot_tasks(task_snapshot_t *out_entries,
@@ -252,6 +390,8 @@ typedef struct
     uint64_t pending_overwrite;
     uint64_t pending_cancel_wait_violations;
     uint32_t failure_code;
+    /* Copy-only diagnostic of the bounded observation used by this check. */
+    task_snapshot_result_t snapshot;
 } scheduler_runtime_stats_t;
 bool scheduler_validate_runtime_invariants(scheduler_runtime_stats_t *out_stats);
 typedef enum
@@ -302,6 +442,8 @@ const char *scheduler_task_kill_state_to_string(const task_snapshot_t *task);
 bool scheduler_cancellation_selftest(void);
 int scheduler_current_task_should_exit(void);
 
+/* Return claims submitted, not completed frees. free_inflight includes
+ * queued and running obligations until kfree and completion accounting. */
 uint32_t scheduler_reap_zombies(uint64_t grace_ms);
 
 bool scheduler_task_timer_ref_acquire_by_identity(task_id_t id, uint64_t lifecycle_generation,
@@ -321,14 +463,26 @@ typedef enum {
  TASK_REAP_DEFER_RSP_BOUNDS=1ull<<17,TASK_REAP_DEFER_ALREADY_CLAIMED=1ull<<18,
  TASK_REAP_DEFER_NO_TIMESTAMP=1ull<<19,TASK_REAP_DEFER_CLOCK=1ull<<20,TASK_REAP_DEFER_GRACE=1ull<<21,
  TASK_REAP_DEFER_NOTIFY_NOT_STARTED=1ull<<22,TASK_REAP_DEFER_ZOMBIE_GENERATION=1ull<<23,
- TASK_REAP_DEFER_TIMESTAMP_ORDER=1ull<<24,TASK_REAP_DEFER_TIMER_ACCOUNTING=1ull<<25
+ TASK_REAP_DEFER_TIMESTAMP_ORDER=1ull<<24,TASK_REAP_DEFER_TIMER_ACCOUNTING=1ull<<25,
+ TASK_REAP_DEFER_REGISTRY_REFS=1ull<<26,TASK_REAP_DEFER_REGISTRY_ACCOUNTING=1ull<<27
 } task_reap_defer_mask_t;
 typedef struct {uint64_t scans,batches,candidates,claimed,reaped,current_zombies,max_zombie_backlog;
  uint64_t deferred_safety,deferred_expected,deferred_structural,deferred_grace,deferred_test_hold,deferred_current,deferred_on_cpu,deferred_queue,deferred_wait,deferred_timer_ref;
  uint64_t deferred_notification,deferred_cleanup,deferred_stack,claim_failures,invariant_failures;
  uint64_t timer_ref_underflows,notification_failures,refs_acquired,refs_released,refs_current,max_refs_per_task;
- uint64_t free_inflight,structural_faults;} task_reaper_stats_t;
+ uint64_t free_inflight,structural_faults,deferred_registry_ref;
+ uint64_t retired_pending,free_running,reservation_refusals;} task_reaper_stats_t;
 void scheduler_reaper_stats_snapshot(task_reaper_stats_t *out);
+#ifdef HOBBYOS_SELFTEST
+/* Check after observing all fixture handles absent. The claim transaction
+ * accounts for pending and running destructors before releasing S. */
+static inline bool scheduler_test_retirements_complete(void)
+{
+    task_reaper_stats_t stats;
+    scheduler_reaper_stats_snapshot(&stats);
+    return !stats.free_inflight;
+}
+#endif
 bool scheduler_test_set_reap_grace_hold(task_id_t id,bool hold);
 void scheduler_test_hold_next_zombie_on_cpu(void);
 void scheduler_test_release_zombie_on_cpu(void);

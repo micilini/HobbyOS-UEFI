@@ -15,7 +15,7 @@ static bool delayed;
 bool hpet_is_available(void) {return true;}
 uint64_t hpet_frequency_hz(void) {return 100000000;}
 uint64_t hpet_period_fs(void) {return 10000000;}
-void spinlock_init(spinlock_t *p) {p->locked=0;p->tickets=0;}
+void spinlock_init(spinlock_t *p) {p->word=0;}
 int spin_trylock(spinlock_t *p) {(void)p;return 0;}
 void spin_unlock(spinlock_t *p) {(void)p;}
 __attribute__((noreturn)) void kpanic(const char *s) {fprintf(stderr,"panic %s\n",s);abort();}
@@ -42,7 +42,8 @@ static uint64_t pvclock_test_tsc(void)
 static void pvclock_test_after_delivery(void)
 {
     if(test_case==4)g_source_pages[actor].page.version=3;
-    if(test_case==5)g_source_pages[actor].page.flags=3;
+    if(test_case==5)g_source_pages[actor].page.flags=7;
+    if(test_case==17)g_source_pages[actor].page.flags=3;
     if(test_case==6)g_source_pages[actor].page.multiplier=1;
     if(test_case==7)test_ns=1;
     if(test_case==8){test_ns=g_source_cpu[actor].last_ns;test_step=0;}
@@ -83,7 +84,7 @@ static void run_case(unsigned control)
     assert(flags==514);
     if(control==14) {
         assert(result.status==CPU_REQUEST_UNAVAILABLE && !invocations[0] && !invocations[1] && !g_request.quarantined);
-    } else if(control<=2 || control==15) {
+    } else if(control<=2 || control==15 || control==17) {
         assert(result.status==CPU_REQUEST_OK && result.acknowledged==3 && !g_request.quarantined);
         assert(result.elapsed_ns>0 && result.elapsed_ns<CPU_REQUEST_DEADLINE_NS);
         for(unsigned cpu=0;cpu<2;++cpu) {
@@ -110,7 +111,9 @@ static void run_case(unsigned control)
             assert(cpu_request_run(CPU_REQUEST_INVALIDATE,&interval).status==CPU_REQUEST_QUARANTINED);
         }
     }
-    if(control!=9 && control!=10 && control!=13 && control!=16)assert(!hpet_calls);
+    if(control==17)assert(hpet_calls==1 && g_source_cpu[0].resumes==1 &&
+                         clocksource_current()==CLOCKSOURCE_KVM && clocksource_epoch()==2);
+    else if(control!=9 && control!=10 && control!=13 && control!=16)assert(!hpet_calls);
     if((control>=4 && control<=8) || (control>=11 && control<=14)) {
         assert(clocksource_current()==CLOCKSOURCE_FAILED && clocksource_epoch()==3);
         unsigned before=hpet_calls;uint64_t unchanged=42;
@@ -120,7 +123,7 @@ static void run_case(unsigned control)
 
 int main(void)
 {
-    for(unsigned c=0;c<17;++c) {
+    for(unsigned c=0;c<18;++c) {
         pid_t p=fork();assert(p>=0);
         if(!p){run_case(c);_exit(0);}
         int status;assert(waitpid(p,&status,0)==p);
@@ -128,6 +131,8 @@ int main(void)
             fprintf(stderr,"actual pvclock/request case %u failed\n",c);return 1;
         }
     }
-    puts("Actual KVM clock/request validity: PASS cases=17 ACK=AFTER_OPERATION quarantine=RETAINED");
+    puts("Actual KVM clock/request validity: PASS cases=18 ACK=AFTER_OPERATION quarantine=RETAINED");
     return 0;
 }
+
+#include "tsc-legacy-host.h"

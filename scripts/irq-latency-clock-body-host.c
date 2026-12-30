@@ -41,6 +41,9 @@ bool hpet_read_clock_sample_attributed(hpet_clock_sample_t *sample, uint64_t *co
     return ok;
 }
 bool smp_current_cpu_slot(cpu_slot_t *slot) { *slot=host_cpu;return host_cpu<g_cpu_count; }
+/* Current accessor boundary; historical lookup fixtures remain explicit. */
+bool cpu_local_current_slot(cpu_slot_t *out) { return smp_current_cpu_slot(out); }
+
 uint32_t lapic_get_id(void) { return host_cpu; }
 void spinlock_init(spinlock_t *lock) { memset(lock,0,sizeof(*lock)); }
 int spin_trylock(spinlock_t *lock) { (void)lock;return 0; }
@@ -181,3 +184,5 @@ int main(void)
     puts("IRQ latency actual clock/controller: PASS stalled=RETAINED regression=CLASSIFIED mask=EXACT minimum_only=1");
     return 0;
 }
+
+#include "tsc-legacy-host.h"

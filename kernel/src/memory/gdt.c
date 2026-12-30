@@ -5,6 +5,8 @@
 #include "../memory/heap.h"
 #include "../drivers/serial.h"
 #include "physical_translation.h"
+#include "../smp/cpu_local.h"
+#include "../core/panic.h"
 
 GdtTable g_gdt;
 static GdtPtr g_gdtr;
@@ -46,6 +48,8 @@ static void tss_load(void)
 
 void gdt_flush(uint64_t gdtr_addr)
 {
+    if (!cpu_local_gdt_reload_allowed())
+        kpanic("CPU local: GDT reload after GS binding");
     __asm__ volatile(
         "lgdt (%0)\n\t"
         "pushq $0x08\n\t"

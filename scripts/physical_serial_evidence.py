@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import zlib
 import irq_latency_evidence as V
 import tlb_proof_evidence as P
@@ -41,10 +42,73 @@ def fields(line,prefix,crc=False):
     V.require(all(len(p)==2 for p in pairs),'physical serial field syntax')
     row=dict(pairs);V.require(len(row)==len(pairs),'physical serial repeated field');return row
 
-def transport(data,build_id,version=1):
-    V.require(version in (1,2,3,4,5),"physical expected schema")
+def capacity_profile(lines, version, cpus, begin):
+    """Bind the new stack layout to one complete, default-capacity boot."""
+    rows=[(i,line) for i,line in enumerate(lines) if line.startswith('[SMP][CAPACITY]')]
+    if not rows:
+        V.require(not any(l.startswith('[TSC_SOURCE] ') and 'calibration=2 ' in l for l in lines)
+                  or version not in (5,6), 'missing physical capacity')
+        V.require(version!=6, 'controlled proof requires capacity boot')
+        return 32
+    V.require(version in (5,6) and len(rows)==1 and rows[0][1]==
+              f'[SMP][CAPACITY] detected={cpus} admitted={cpus} excluded=0 unreachable=0 limit=2048',
+              'physical capacity identity')
+    stages=['HobbyOS Started (UEFI Bootloader)',rows[0][1],
+            '[BOOT][SHELL_READY] PASS','[BOOT][TEST_READY] PASS autorun=0 selftests=0']
+    V.require(all(lines.count(stage)==1 for stage in stages) and
+              all(lines.index(a)<lines.index(b) for a,b in zip(stages,stages[1:])) and
+              lines.index(stages[-1])<begin and
+              not any(l.startswith(('[MEASURE]', '[BOOT][IMAGE]') +
+                  (() if version==6 else ('@H2 ', '[SERIAL] ready io='))) for l in lines),
+              'physical proof boot or mixed role')
+    return 2048
+
+def capacity_clock(lines, topology):
+    """Replay the revision-2 clock decision without a historical source preimage."""
+    import clocksource_evidence as K
+    import tsc_evidence as T
+    cpus=len(topology)
+    T.calibration_revision(lines,2)
+    selectors=[fields(l,'[CLOCKSOURCE]') for l in lines if l.startswith('[CLOCKSOURCE]')]
+    V.require(len(selectors)==1 and [c for c,(_,r) in topology.items() if r=='BSP']==[int(selectors[0]['bsp'])],
+              'physical clock BSP')
+    source=int(selectors[0]['source'])
+    if source==4:
+        # The kernel also emits the KVM preparation rows when native TSC wins.
+        candidates=[fields(l,'[CLOCKSOURCE_CPU]') for l in lines if l.startswith('[CLOCKSOURCE_CPU]')]
+        samples=[fields(l,'[CLOCKSOURCE_POINT]') for l in lines if l.startswith('[CLOCKSOURCE_POINT]')]
+        V.require(all(int(r['version'])==3 for r in candidates+samples) and
+                  set(V.index(candidates,('cpu',)))=={(c,) for c in topology} and
+                  all(0<=int(r['points'])<=4 for r in candidates) and
+                  set(V.index(samples,('cpu','index')))=={(int(r['cpu']),i) for r in candidates
+                                                         for i in range(int(r['points']))},
+                  'physical clock preparation')
+        native=T.boot(lines,cpus,4)
+        points=T.records(lines,'[TSC_POINT]')
+        result=dict(status='PASS',contract='native-tsc-timekeeping',source=4,epoch=4,offset=0,
+                    origin_ns=native['configuration']['origin_ns'],timing_acceptance=False,
+                    functional_fallback=False,
+                    cpus=[dict(cpu=c,preparation=r,status=r['status'],reason=r['reason'],
+                               points=sorted((p for p in points if p['cpu']==c),key=lambda p:p['index']))
+                          for c,r in sorted((r['cpu'],r) for r in native['cpus'])])
+    else:
+        result=K.boot('\n'.join(l for l in lines if l.startswith('[CLOCKSOURCE')),cpus)
+        native=T.native_decision(lines,cpus,source,int(selectors[0]['bsp']))
+    V.require({r['cpu']:r['apic'] for r in native['cpus']}=={c:v[0] for c,v in topology.items()},
+              'physical clock topology')
+    return dict(result,native=native)
+
+def transport(data,build_id,version=1,*,control_requests=None):
+    V.require(version in (1,2,3,4,5,6),"physical expected schema")
     V.require(re.fullmatch('[0-9a-f]{16}',build_id) and int(build_id,16),'physical serial expected build')
     V.require(isinstance(data,bytes) and len(data)<=256*1024*1024,'physical serial log cap')
+    control=None
+    if version==6:
+        from serial_proof_control import envelope
+        control=envelope(data,build_id,control_requests)
+    else:
+        V.require(control_requests is None and b'H2_PROOF_CONTROL_V1' not in data,
+                  'controlled proof requires schema 6')
     auxiliary=None
     if version>=3:data,auxiliary,_=auxiliary_frames(data,build_id)
     else:V.require(b'[SERIAL_AUX]' not in data,'auxiliary frames require current schema')
@@ -58,13 +122,13 @@ def transport(data,build_id,version=1):
         int(b['build'],0)==int(e['build'],0)==int(build_id,16) and
         b['role']=='PHYSICAL_DIAGNOSTIC' and b['transport']=='uart-115200-8n1' and
         b['proof_output']=='3' and b['budget_ns']=='50000','physical serial role/build')
-    if version>=3:
-        V.require(b.get('boot_ready') in ('0','1') and auxiliary['before_end']==
-            (int(e['aux_records']),int(e['aux_bytes'])),'physical auxiliary terminal totals')
     V.require(e['timing_acceptance']=='NOT_GRANTED' and
         all(e.get(k)=='0' for k in ('prepared','begin','audit','export')) and
         all(e.get(k) in ('0','1') for k in ('finish','memory','stress')),
         'physical serial incomplete command/export')
+    if version>=3:
+        V.require(b.get('boot_ready') in ('0','1') and auxiliary['before_end']==
+            (int(e['aux_records']),int(e['aux_bytes'])),'physical auxiliary terminal totals')
     workload_complete=e['memory']==e['stress']=='0'
     V.require((e['status']=='CAPTURE_COMPLETE' if workload_complete else
                version>=2 and e['status']=='INCOMPLETE'),'physical workload result changed')
@@ -91,7 +155,7 @@ def transport(data,build_id,version=1):
         qualified=(summary['summary_available']==1 and e['finish']=='0' and
             not any(summary[k] for k in ('missing','invalid','unqualified')))
         below=qualified and not summary['over_budget']
-        if version==5:
+        if version in (5,6):
             V.require(b.get('budget_role')=='REFERENCE_ONLY' and
                 b.get('policy')==e.get('policy')=='linux-comparative-v1', 'physical reference policy identity')
             V.require(e.get('reference')==('UNAVAILABLE' if not qualified else 'EXCEEDED' if summary['over_budget'] else 'BELOW'),
@@ -103,7 +167,13 @@ def transport(data,build_id,version=1):
                 'historical schema cannot select reference policy')
             expected='UNAVAILABLE' if not summary['summary_available'] else 'BELOW_BUDGET_OBSERVED' if below else 'REJECTED'
         V.require(summary['measurement']==expected,'physical summary verdict')
-    rights,bound,capacity=P.bound(cpus,1,int(p['baseline_runs']))
+        if control is not None:
+            V.require(control['handler']==int(not(workload_complete and qualified and
+                      int(e['uart_failed_ports'],16)==0)), 'physical controlled handler verdict')
+    max_cpus=capacity_profile(lines,version,cpus,bi)
+    if max_cpus==2048:
+        V.require(b['boot_ready']=='1', 'physical proof before boot readiness')
+    rights,bound,capacity=P.bound(cpus,1,int(p['baseline_runs']),max_cpus=max_cpus)
     if version>=2:bound+=3;capacity+=3*P.LINE_BYTES
     V.require(int(p['capacity'])==capacity and int(p['record_bound'])==bound and int(p['rights_bound'])==rights and
         int(p['line_bound'])==P.LINE_BYTES and p['owned_until']=='VM_END','physical serial capacity')
@@ -154,6 +224,8 @@ def transport(data,build_id,version=1):
         cpus=cpus,build_id=build_id,bytes=len(raw),records=raw.count(b'\n'),
         fnv1a=s['fnv1a'],sha256=hashlib.sha256(raw).hexdigest(),capacity=capacity,
         service=int(s['service']),finish_status=int(e['finish']),losses=0,auxiliary=auxiliary,
+        **({'max_cpus':max_cpus} if max_cpus!=32 else {}),
+        **({'control':control} if control is not None else {}),
         **({'summary':summary,'uart_failed_ports':int(e['uart_failed_ports'],16)} if version>=4 else {})),raw,lines
 
 def verify_summary(proof,raw,measured):
@@ -170,12 +242,64 @@ def verify_summary(proof,raw,measured):
         maximum_ns=V.number(maximum,'maximum_ns'),maximum_cpu=V.number(maximum,'cpu'),maximum_path=V.number(maximum,'path'))
     V.require(all(s[k]==v for k,v in expected.items()),'physical summary differs from full raw maxima')
 
-def analyze(data,build_id,version=1):
-    proof,payload,lines=transport(data,build_id,version)
+def idle_returns(elf, expected_sha256, build_id):
+    data=elf.read_bytes()
+    V.require(hashlib.sha256(data).hexdigest()==expected_sha256 and
+              int(build_id,16).to_bytes(8,'little') in data, 'physical proof ELF identity')
+    result=subprocess.run(['objdump','-d','--disassemble=scheduler_idle_wait',str(elf.resolve())],
+                          capture_output=True,text=True)
+    sites=set()
+    for line in result.stdout.splitlines():
+        hit=re.fullmatch(r'\s*([0-9a-f]+):\s+e8(?: [0-9a-f]{2}){4}\s+callq?\s+[0-9a-f]+ <irq_latency_idle_prepare>',line)
+        if hit:
+            sites.add(int(hit[1],16)+5)
+    V.require(result.returncode==0 and len(sites)==2 and min(sites)>=0xffffffff80000000,
+              'physical idle return sites')
+    return sorted(sites)
+
+def mask_returns(elf):
+    """Collect direct CALL return addresses from the already authenticated kernel."""
+    result=subprocess.run(['objdump','-d',str(elf.resolve())],capture_output=True,text=True)
+    pattern=re.compile(r'\s*([0-9a-f]+):\s+e8(?: [0-9a-f]{2}){4}\s+callq?\s+[0-9a-f]+ '
+                       r'<(?:irq_save|irq_latency_save|disable_interrupts|irq_latency_disable)>')
+    sites={int(hit[1],16)+5 for line in result.stdout.splitlines() if (hit:=pattern.fullmatch(line))}
+    V.require(result.returncode==0 and sites and min(sites)>=0xffffffff80000000,
+              'software mask return sites')
+    return sites
+
+def analyze(data,build_id,version=1,*,kernel_elf=None,kernel_sha256=None,control_requests=None):
+    V.require(version!=6 or (kernel_elf is not None and kernel_sha256), 'controlled proof ELF required')
+    proof,payload,lines=transport(data,build_id,version,control_requests=control_requests)
     serial='\n'.join(lines)+'\n';raw=V.records(serial);cpus=proof['cpus']
     V.require(len(raw['BEGIN'])==1 and raw['BEGIN'][0]['proof_output']=='3' and
               int(raw['BEGIN'][0]['cpus'])==cpus,'physical serial current observer role')
-    measured=V.inspect(serial,primitive='intel-local-tsc-irq-envelope-v1')
+    limit=proof.get('max_cpus',32)
+    sites=[]
+    if kernel_elf is not None or kernel_sha256 is not None:
+        V.require(limit==2048 and kernel_elf is not None and kernel_sha256, 'physical ELF binding')
+        sites=idle_returns(kernel_elf,kernel_sha256,build_id)
+        header=raw['BEGIN'][0]
+        witness_format=(f"witness_cells={V.number(header,'witness_cells')} "
+                        f"schema={V.number(header,'schema')} primitive={header['primitive']}").encode()
+        binary = kernel_elf.read_bytes()
+        if version==6:
+            V.require(b'H2_PROOF_CONTROL_V1' in binary and
+                      int(proof['control']['source_id'],16).to_bytes(8,'little') in binary,
+                      'controlled proof ELF profile/source')
+        V.require(witness_format in binary, 'raw witness format differs from candidate')
+        import irq_latency_pairs as pairs
+        polling = pairs.polling_summary(raw, cpus, expected=b' waiter=hpet-pause-v1' in binary)
+        if polling is not None:
+            proof['calibration_polling'] = polling
+        proof['idle_returns']=sites
+        proof['kernel_sha256']=kernel_sha256
+    mask_sites=set()
+    if raw['BEGIN'][0].get('schema')=='3':
+        V.require(version in (5,6) and sites, 'transfer records require reference schema and candidate ELF')
+        mask_sites=mask_returns(kernel_elf)
+        proof['mask_return_count']=len(mask_sites)
+    measured=V.inspect(serial,primitive='intel-local-tsc-irq-envelope-v1',max_cpus=limit,
+                       idle_sites=sites,mask_sites=mask_sites)
     verify_summary(proof,raw,measured)
     import irq_latency_workload as W
     import irq_latency_terminal as T
@@ -192,6 +316,16 @@ def analyze(data,build_id,version=1):
         m=re.match(r'\[LOW_ROOT\] ACTIVE root=([0-9a-f]+) ',line)
         if m:roots.append(int(m[1],16))
     V.require(set(topology)==set(range(cpus)) and len(roots)==1,'physical boot topology/root')
+    import irq_latency_sibling as sibling
+    methods = [m for m in (sibling.METHOD, sibling.GUARDED)
+               if kernel_elf is not None and (' sibling='+m).encode() in binary]
+    V.require(len(methods) <= 1, 'ambiguous sibling ELF')
+    recorded = methods[0] if methods else False
+    marker = '[CPU_TOPOLOGY][READY]'
+    ready = [fields(line, marker) for line in lines if line.startswith(marker+' ')] if recorded else []
+    observations = sibling.verify(raw, topology, ready, expected=recorded)
+    if observations is not None:
+        proof['sibling_observations'] = observations
     root=roots[0];decoder=T.tlb()
     V.require(os.environ.get('HOBBYOS_VALIDATION_CONTRACT')=='guarded-kernel-stacks',
               'physical source role must be selected in a dedicated process')
@@ -215,7 +349,7 @@ def analyze(data,build_id,version=1):
     if not proof['workload_complete']:
         components={}
         for name,check in {
-            'workload':lambda:W.verify(raw,cpus,stack_contract=W.STACK_COVERAGE),
+            'workload':lambda:W.verify(raw,cpus,stack_contract=W.STACK_COVERAGE,max_cpus=limit),
             'fixture':lambda:decoder.verify_tlb(fixture_lines,topology,root,'X2APIC' in modes[0],timing_contract=C.CONTRACT),
         }.items():
             try:components[name]=dict(status='RECONSTRUCTED',result=check())
@@ -228,19 +362,37 @@ def analyze(data,build_id,version=1):
             over_budget_cells=sum(not r['below_budget'] for r in measured['maxima']),
             implementation_acceptance=False,complete_portable_acceptance=False,
             authority='Immutable failed fixture bytes and terminal evidence; functional acceptance remains false.')
-    workload=W.verify(raw,cpus,stack_contract=W.STACK_COVERAGE)
+    if kernel_elf is not None:
+        source=kernel_elf.read_bytes()
+        W.integrity_schedule(raw,2*cpus,expected=b'integrity_stride=128 integrity_phases=8' in source)
+        W.dma_schedule(raw,2*cpus,expected=b'dma_stride=64 dma_phases=4' in source)
+    workload=W.verify(raw,cpus,stack_contract=W.STACK_COVERAGE,max_cpus=limit)
     fixture=decoder.verify_tlb(fixture_lines,topology,root,'X2APIC' in modes[0],timing_contract=C.CONTRACT)
     services={int(r['generation']):r for r in raw['SERVICE']}
     for row in decoder.rows(fixture_lines)['SERVICE']:
         V.require(row==services.get(int(row['generation'])),'physical fixture differs from terminal ledger')
-    lifecycle=W.stack_coverage_lifetimes(serial,raw,cpus,W.STACK_COVERAGE,services,int(work['admitted']))
-    selected=K.boot(serial,cpus);clock_terminal=K.terminal(raw,selected)
+    lifecycle=W.stack_coverage_lifetimes(serial,raw,cpus,W.STACK_COVERAGE,services,int(work['admitted']),max_cpus=limit)
+    if limit==2048:
+        import irq_latency_heap
+        import tsc_evidence
+        V.require(raw['BEGIN'][0].get('heap_method')==irq_latency_heap.CONTRACT and
+                  all(V.number(row,'invalid')==0 for kind in ('HEAP_STAGE','HEAP_OPERATION')
+                      for row in raw[kind]), 'physical heap observer')
+        measured['heap_operations']=irq_latency_heap.verify_operation(raw,cpus)
+        selected=capacity_clock(lines,topology)
+        if selected['source']==4:
+            clock_terminal=tsc_evidence.terminal(raw,selected)
+        else:
+            V.require(not raw.get('TSC_TERMINAL') and not raw.get('TSC_REFERENCE'), 'physical mixed terminal')
+            clock_terminal=K.terminal(raw,selected)
+    else:
+        selected=K.boot(serial,cpus);clock_terminal=K.terminal(raw,selected)
     failures=[r for r in measured['maxima'] if not r['below_budget']]
     all_below=(not failures and not measured['missing_runtime_paths'] and not measured['observer_post_failures'] and
                not measured['invalid_cpu_states'] and not measured['invalid_boundaries'])
     return dict(schema='physical-serial-diagnostic-v'+str(version),role=ROLE,proof=proof,measurement=measured,
         observed_all_paths_qualified_below_budget=all_below,over_budget_cells=len(failures),
-        performance_policy='linux-comparative-v1' if version==5 else 'historical-strict-50000ns',
+        performance_policy='linux-comparative-v1' if version in (5,6) else 'historical-strict-50000ns',
         comparative_acceptance='NOT_ESTABLISHED',
         workload=workload,service=service,fixture=fixture,stack_lifetimes=lifecycle,
         request_cycles=C.verify(raw,topology,root),stack_reports=R.verify(serial),warning_reports=Q.verify(serial),

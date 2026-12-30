@@ -1,5 +1,6 @@
 #include "../core/irq_latency.h"
 #include "dma_buffer.h"
+#include "pmem.h"
 #include "mapping_core.h"
 #include "physical_translation.h"
 #include "../core/spinlock.h"
@@ -8,7 +9,8 @@
 #define DMA_BUFFER_CAPACITY 2048u
 typedef struct { dma_buffer_t buffer; dma_lifetime_t state; bool allocated, preparing; } dma_slot_t;
 static dma_slot_t g_dma[DMA_BUFFER_CAPACITY];
-static spinlock_t g_dma_lock;
+static PmmDmaRun g_dma_backing[DMA_BUFFER_CAPACITY];
+static spinlock_t g_dma_lock = SPINLOCK_INITIALIZER(LOCK_CLASS_DMA);
 static uint64_t g_dma_generation;
 #ifdef HOBBYOS_SELFTEST
 #include "mapping_probe.h"
@@ -44,10 +46,10 @@ mapping_status_t dma_buffer_allocate(size_t bytes, size_t alignment,
     uint64_t physical = 0;
     void *cpu = NULL;
     size_t alignment_frames = alignment > PAGE_SIZE ? alignment / PAGE_SIZE : 1;
-    bool ok = pmm_alloc_constrained_frames(extent.pages, alignment_frames, limit, &physical);
+    bool ok = pmm_dma_acquire(&g_dma_backing[slot], extent.pages, alignment_frames, limit, &physical);
     if (ok) ok = physical_pointer_range(physical, extent.pages * PAGE_SIZE, PHYSICAL_RAM, &cpu);
     if (!ok && physical)
-        for (uint64_t i = 0; i < extent.pages; ++i) pmm_free_frame((void *)(uintptr_t)(physical + i * PAGE_SIZE));
+        pmm_dma_release(&g_dma_backing[slot]);
     dma_buffer_t buffer = {handle, cpu, physical, maximum, bytes, extent.pages * PAGE_SIZE, alignment};
     if (ok) memset(cpu, 0, buffer.backing_bytes);
     flags = spin_lock_irqsave(&g_dma_lock);
@@ -71,12 +73,10 @@ mapping_status_t dma_buffer_release(mapping_handle_t handle)
     dma_slot_t *slot = owned(handle);
     mapping_status_t status = !slot ? MAPPING_STALE :
         (slot->state == DMA_OWNED || slot->state == DMA_COMPLETED) ? MAPPING_OK : MAPPING_QUARANTINED;
-    dma_buffer_t buffer = {0};
-    if (status == MAPPING_OK) { buffer = slot->buffer; slot->preparing = true; }
+    if (status == MAPPING_OK) slot->preparing = true;
     spin_unlock_irqrestore(&g_dma_lock, flags);
     if (status != MAPPING_OK) return status;
-    for (size_t i = 0; i < buffer.backing_bytes; i += PAGE_SIZE)
-        pmm_free_frame((void *)(uintptr_t)(buffer.device_address + i));
+    pmm_dma_release(&g_dma_backing[handle.slot]);
     flags = spin_lock_irqsave(&g_dma_lock);
     slot->allocated = slot->preparing = false;
     spin_unlock_irqrestore(&g_dma_lock, flags);

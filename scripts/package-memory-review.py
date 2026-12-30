@@ -190,7 +190,12 @@ def main():
     e=sub.add_parser('export');e.add_argument('--review',type=Path,required=True)
     z=sub.add_parser('archive');z.add_argument('--review',type=Path,required=True);z.add_argument('--output',type=Path,required=True);z.add_argument('--extract',type=Path,required=True)
     v=sub.add_parser('verify');v.add_argument('--archive',type=Path,required=True);v.add_argument('--extract',type=Path,required=True)
+    c=sub.add_parser('compare-reports');c.add_argument('--collected',type=Path,required=True);c.add_argument('--replayed',type=Path,required=True)
     args=p.parse_args();root=Path(__file__).resolve().parent.parent
+    if args.mode=='compare-reports':
+        from review_report import compare_reports
+        print(json.dumps(compare_reports(json.loads(args.collected.read_text()),
+                                        json.loads(args.replayed.read_text())),sort_keys=True));return
     if args.mode=='export':
         actual=Path(subprocess.check_output(['git','rev-parse','--show-toplevel'],cwd=root,text=True).strip())
         args.review.resolve().relative_to(actual/'backups');rows=export(actual,args.review)
