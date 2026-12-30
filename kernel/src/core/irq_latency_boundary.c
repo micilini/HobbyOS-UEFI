@@ -6,6 +6,10 @@
 #include "clocksource.h"
 #include "idt.h"
 #include "interrupt_vectors.h"
+#include "preempt.h"
+#if defined(HOBBYOS_IRQ_SMT_DIAGNOSTIC) && HOBBYOS_IRQ_SMT_DIAGNOSTIC
+#include "irq_latency_sibling.h"
+#endif
 #include "../cpu/cpu.h"
 #include "../memory/kernel_stack.h"
 #include "../smp/smp_topology.h"
@@ -20,11 +24,22 @@ _Static_assert(offsetof(irq_latency_writeback_stamps_t, end) == 8, "Writeback en
 _Static_assert(offsetof(irq_latency_writeback_stamps_t, begin_flags) == 16, "Writeback begin flags offset");
 _Static_assert(offsetof(irq_latency_writeback_stamps_t, end_flags) == 24, "Writeback end flags offset");
 
-static irq_latency_recorder_t g_irq_latency[HOBBYOS_MAX_CPUS];
+#if !__STDC_HOSTED__
+#include "../memory/heap.h"
+#include "../libc/memory.h"
+static uint8_t g_irq_preparing;
+#endif
+static irq_latency_recorder_t *g_irq_latency, *g_irq_calibration_records;
 static irq_latency_scope_state_t g_irq_scopes[STACK_OWNER_COUNT];
 static irq_latency_scope_token_t g_irq_scope_barriers[STACK_OWNER_COUNT][4];
 static uint32_t g_irq_scope_depth[STACK_OWNER_COUNT];
 static uint64_t g_irq_switch_sequence[HOBBYOS_MAX_CPUS];
+#if IRQ_LATENCY_TRANSFER_WITNESS
+/* Opening the IF-clear interval belongs to the CPU. The suspended IRET frame
+ * and its vector follow the stack, including across migration. */
+static struct { uint64_t sequence, switches; } g_irq_mask_open[HOBBYOS_MAX_CPUS];
+static uint64_t g_irq_frame_vector[STACK_OWNER_COUNT][4];
+#endif
 static uint64_t g_irq_entry_sequence[HOBBYOS_MAX_CPUS];
 static uint64_t g_irq_last_exit[HOBBYOS_MAX_CPUS];
 static uint64_t g_irq_last_exit_entry[HOBBYOS_MAX_CPUS];
@@ -36,14 +51,14 @@ static uint64_t g_irq_cutoff[HOBBYOS_MAX_CPUS], g_irq_snapshot_cycles[HOBBYOS_MA
 static uint64_t g_irq_ready, g_irq_early_boundaries, g_irq_invalid_boundaries;
 uint64_t irq_latency_request_epoch(uint32_t cpu)
 {
-    return __atomic_load_n(&g_irq_ready,__ATOMIC_ACQUIRE) && cpu < HOBBYOS_MAX_CPUS ? g_irq_latency[cpu].epoch : 0;
+    return __atomic_load_n(&g_irq_ready,__ATOMIC_ACQUIRE) && cpu < g_cpu_count && cpu < HOBBYOS_MAX_CPUS ? g_irq_latency[cpu].epoch : 0;
 }
 typedef struct __attribute__((aligned(64))) { uint64_t count, mmio_reused, prechecked; } irq_nested_counter_t;
 static irq_nested_counter_t g_irq_nested_elided[HOBBYOS_MAX_CPUS];
 static uint64_t g_irq_invalid_sites[32];
 static uint64_t g_irq_owner_failure[HOBBYOS_MAX_CPUS][4];
-static irq_latency_component_t g_irq_callbacks[HOBBYOS_MAX_CPUS][4];
-static irq_latency_component_t g_irq_requests[HOBBYOS_MAX_CPUS][4];
+static irq_latency_component_t g_irq_callbacks[HOBBYOS_MAX_CPUS][5];
+static irq_latency_component_t g_irq_requests[HOBBYOS_MAX_CPUS][5];
 static uint64_t g_irq_freeze_probe[HOBBYOS_MAX_CPUS][14];
 
 static void boundary_failure(unsigned site)
@@ -54,7 +69,6 @@ static void boundary_failure(unsigned site)
 
 static uint32_t g_irq_identity_leaf;
 uint32_t g_irq_latency_identity_ready;
-static irq_latency_recorder_t g_irq_calibration_records[HOBBYOS_MAX_CPUS];
 static uint64_t g_irq_probe_armed[HOBBYOS_MAX_CPUS], g_irq_probe_active[HOBBYOS_MAX_CPUS];
 static uint64_t g_irq_probe_begin[HOBBYOS_MAX_CPUS], g_irq_probe_tail[HOBBYOS_MAX_CPUS][2];
 #if defined(HOBBYOS_IRQ_ENTRY_DIAGNOSTIC) && HOBBYOS_IRQ_ENTRY_DIAGNOSTIC
@@ -304,10 +318,19 @@ void irq_latency_after_mask(irq_latency_boundary_t *b)
         boundary_failure(31);
     }
     (void)irq_latency_record_drain(r);
+#if IRQ_LATENCY_TRANSFER_WITNESS
+    bool opening = !r->active && r == &g_irq_latency[slot];
+#endif
     if (!irq_latency_record_begin_envelope(r, b->flags, start,
             b->site, paths, context, b->tsc,
             same ? slot : UINT32_MAX, kind))
         boundary_failure(3);
+#if IRQ_LATENCY_TRANSFER_WITNESS
+    else if (opening) {
+        g_irq_mask_open[slot].sequence = r->begin_sequence;
+        g_irq_mask_open[slot].switches = switches;
+    }
+#endif
 }
 
 bool irq_latency_before_restore(irq_latency_boundary_t *b)
@@ -355,6 +378,20 @@ bool irq_latency_before_restore(irq_latency_boundary_t *b)
     return ticket.valid;
 }
 
+irq_latency_pending_t *irq_latency_idle_prepare(void)
+{
+    irq_latency_boundary_t b = {
+        .flags = IRQ_LATENCY_IF, .observed_flags = 0,
+        .site = (uintptr_t)__builtin_return_address(0), .stack_pointer = (uintptr_t)&b
+    };
+    if (!irq_latency_before_restore(&b)) return NULL;
+    irq_latency_ticket_t ticket = {b.ticket_sequence, (uint32_t)b.ticket_slot, b.ready != 0};
+    irq_latency_pending_t *pending = irq_latency_record_prepare_tail(
+        recorder_for(b.cpu), ticket, b.cpu, g_irq_boundary_allowance[b.cpu]);
+    if (!pending) boundary_failure(22);
+    return pending;
+}
+
 void irq_latency_after_restore(irq_latency_boundary_t *b)
 {
     uint32_t slot;
@@ -393,6 +430,24 @@ bool irq_latency_identity_prepare(void)
     if (identity_leaf == 1)
         for (uint32_t slot = 0; slot < g_cpu_count; ++slot)
             if (g_cpus[slot].apic_id > 255) return false;
+#if !__STDC_HOSTED__
+    /* One permanent pair per admitted CPU. Preparation occurs in thread
+     * context with IF set, before publishing either IRQ entry path. */
+    if (__atomic_test_and_set(&g_irq_preparing,__ATOMIC_ACQUIRE))
+        return __atomic_load_n(&g_irq_latency_identity_ready,__ATOMIC_ACQUIRE);
+    size_t bytes = 2u * sizeof(*g_irq_latency) * g_cpu_count;
+    irq_latency_recorder_t *records = kmalloc(bytes);
+    if (!records) {
+        __atomic_clear(&g_irq_preparing,__ATOMIC_RELEASE);
+        return false;
+    }
+    memset(records,0,bytes);
+    g_irq_latency = records;
+    g_irq_calibration_records = records + g_cpu_count;
+#else
+    /* The hosted fixture supplies the same two banks at the live population. */
+    if (!g_irq_latency || !g_irq_calibration_records) return false;
+#endif
     g_irq_identity_leaf = identity_leaf;
     for (uint32_t slot = 0; slot < g_cpu_count; ++slot)
         (void)irq_latency_record_init(&g_irq_calibration_records[slot], slot, 1, UINT64_MAX);
@@ -681,6 +736,8 @@ void irq_latency_heap_end(uintptr_t lock)
         irq_latency_heap_operation_t *w=&g_irq_heap_operation_open[cpu];
         w->parent.end=e->body.end;
         w->next_mark=e->marks && e->mark[e->marks-1].site==IRQ_HEAP_METADATA ? e->mark[e->marks-1].tsc : 0;
+        if (w->next_mark && e->marks>=2 && e->mark[e->marks-2].site==IRQ_HEAP_REFILL)
+            w->next_mark=e->mark[e->marks-2].tsc;
         if (g_irq_heap_operation_state[cpu]!=2 || w->sequence!=e->sequence)
             w->sequence=0;
         if (!irq_latency_heap_operation_record(&g_irq_heap_operation_max[cpu],w)) boundary_failure(31);
@@ -924,7 +981,12 @@ uint64_t irq_latency_interrupt_enter(uint64_t start, uint64_t vector,
     bool scoped = stack < STACK_OWNER_COUNT && g_irq_scope_depth[stack] < 4 &&
         kernel_stack_read(stack, &owner) && irq_latency_scope_interrupt(&g_irq_scopes[stack],
             stack, owner.generation, &g_irq_scope_barriers[stack][g_irq_scope_depth[stack]]);
-    if (scoped) ++g_irq_scope_depth[stack];
+    if (scoped) {
+#if IRQ_LATENCY_TRANSFER_WITNESS
+        g_irq_frame_vector[stack][g_irq_scope_depth[stack]] = vector;
+#endif
+        ++g_irq_scope_depth[stack];
+    }
     else boundary_failure(18);
     irq_latency_recorder_t *r = recorder_for(cpu);
     (void)irq_latency_record_drain(r);
@@ -952,10 +1014,18 @@ irq_latency_tail_t irq_latency_interrupt_exit(uint64_t vector, uint64_t saved_fl
     if (!__atomic_load_n(&g_irq_ready, __ATOMIC_ACQUIRE) && !probe) return tail;
     irq_latency_recorder_t *r = recorder_for(cpu);
     uint32_t stack = stack_slot((uintptr_t)&cpu);
+#if IRQ_LATENCY_TRANSFER_WITNESS
+    uint64_t frame_generation = 0, frame_vector = 0;
+#endif
     if (scoped && stack < STACK_OWNER_COUNT && g_irq_scope_depth[stack]) {
         irq_latency_scope_token_t *token = &g_irq_scope_barriers[stack][g_irq_scope_depth[stack]-1];
-        if (irq_latency_scope_pop(&g_irq_scopes[stack], stack, token->owner_generation, token))
+        if (irq_latency_scope_pop(&g_irq_scopes[stack], stack, token->owner_generation, token)) {
             --g_irq_scope_depth[stack];
+#if IRQ_LATENCY_TRANSFER_WITNESS
+            frame_generation = token->owner_generation;
+            frame_vector = g_irq_frame_vector[stack][g_irq_scope_depth[stack]];
+#endif
+        }
         else boundary_failure(20);
     } else if (scoped)
         boundary_failure(21);
@@ -966,10 +1036,36 @@ irq_latency_tail_t irq_latency_interrupt_exit(uint64_t vector, uint64_t saved_fl
      * observed mask on this CPU opened one. Admitted missing begins still fail. */
     if (!(entry & IRQ_ENTRY_ADMITTED) && !r->active) return tail;
     uint64_t begin = r->begin;
+#if IRQ_LATENCY_TRANSFER_WITNESS
+    bool transfer = !probe && r->active && r->context == IRQ_LATENCY_THREAD;
+    uint64_t switches = g_irq_switch_sequence[cpu];
+    if (transfer) {
+        stack_owner_view_t owner;
+        if (!frame_generation || frame_vector != vector || vector < 32 || vector > 255 ||
+            !kernel_stack_read(stack, &owner) || owner.generation != frame_generation ||
+            g_irq_mask_open[cpu].sequence != r->begin_sequence ||
+            g_irq_mask_open[cpu].switches >= switches || switches == UINT64_MAX) {
+            boundary_failure(30);
+            transfer = false;
+        }
+    }
+    irq_latency_ticket_t ticket = irq_latency_record_close_owned(r, saved_flags, vector,
+        transfer ? stack : UINT32_MAX, transfer ? frame_generation : 0);
+#else
     irq_latency_ticket_t ticket = irq_latency_record_close(r, saved_flags, vector);
+#endif
     tail.pending = irq_latency_record_prepare_tail(r, ticket, cpu,
                                                    probe ? 0 : g_irq_boundary_allowance[cpu]);
     if (!tail.pending) boundary_failure(22);
+#if IRQ_LATENCY_TRANSFER_WITNESS
+    else if (transfer) {
+        /* prepare_tail owns sequence:3 until the assembly tail publishes it. */
+        uint64_t *cells = tail.pending->witness.cells;
+        __atomic_store_n(&cells[IL_SWITCH_BEGIN], g_irq_mask_open[cpu].switches, __ATOMIC_RELAXED);
+        __atomic_store_n(&cells[IL_SWITCH_END], switches, __ATOMIC_RELAXED);
+        __atomic_store_n(&cells[IL_RETURN_VECTOR], frame_vector, __ATOMIC_RELAXED);
+    }
+#endif
     if (probe) {
         __atomic_store_n(&g_irq_probe_begin[cpu], begin, __ATOMIC_RELAXED);
         tail.probe_end = &g_irq_probe_tail[cpu][0];
@@ -998,6 +1094,14 @@ bool irq_latency_irq_probe(irq_latency_irq_probe_t *out)
     if (!out) return false;
     *out = (irq_latency_irq_probe_t){.cpu = UINT32_MAX, .end_cpu = UINT32_MAX};
     if (!irq_is_enabled() || !irq_latency_identity_prepare()) return false;
+    /* The arm, calibration recorder and tail all belong to the same CPU.
+     * Leave IF enabled across the measured interrupt. Even a spurious-vector
+     * epilogue can otherwise consume a pending reschedule and migrate. */
+    preempt_disable();
+#if defined(HOBBYOS_IRQ_SMT_GUARD) && HOBBYOS_IRQ_SMT_GUARD
+    irq_sibling_reservation_t reservation;
+    if (!irq_sibling_reserve(&reservation)) { preempt_enable(); return false; }
+#endif
     uint64_t flags = irq_save();
     bool ok = irq_latency_identity_sample(&out->cpu, &out->switch_before);
     if (ok) {
@@ -1006,10 +1110,26 @@ bool irq_latency_irq_probe(irq_latency_irq_probe_t *out)
         ok = !__atomic_exchange_n(&g_irq_probe_armed[out->cpu], 1, __ATOMIC_ACQ_REL);
     }
     irq_restore(flags);
-    if (!ok) return false;
+    if (!ok) {
+#if defined(HOBBYOS_IRQ_SMT_GUARD) && HOBBYOS_IRQ_SMT_GUARD
+        (void)irq_sibling_release(reservation);
+#endif
+        preempt_enable(); return false;
+    }
+#if defined(HOBBYOS_IRQ_SMT_DIAGNOSTIC) && HOBBYOS_IRQ_SMT_DIAGNOSTIC
+    out->sibling_before = irq_sibling_read(out->cpu);
+#endif
     out->outer_begin = irq_latency_read_tsc();
+#if defined(IRQ_LATENCY_HOSTED_CONTROLLER) && __STDC_HOSTED__
+    extern void irq_latency_host_probe_interrupt(void);
+    irq_latency_host_probe_interrupt();
+#else
     __asm__ volatile("int $0xff" ::: "memory", "cc");
+#endif
     out->outer_end = irq_latency_read_tsc();
+#if defined(HOBBYOS_IRQ_SMT_DIAGNOSTIC) && HOBBYOS_IRQ_SMT_DIAGNOSTIC
+    out->sibling_after = irq_sibling_read(out->cpu);
+#endif
     ok = irq_latency_identity_sample(&out->end_cpu, &out->switch_after);
     __atomic_store_n(&g_irq_probe_armed[out->cpu], 0, __ATOMIC_RELEASE);
     out->sequence_after = __atomic_load_n(&g_irq_probe_sequence[out->cpu], __ATOMIC_ACQUIRE);
@@ -1025,6 +1145,10 @@ bool irq_latency_irq_probe(irq_latency_irq_probe_t *out)
         out->irq_before != UINT64_MAX && out->irq_after == out->irq_before + 1 &&
         out->outer_begin <= out->inner_begin && out->inner_begin < out->inner_end &&
         out->inner_end <= out->outer_end;
+#if defined(HOBBYOS_IRQ_SMT_GUARD) && HOBBYOS_IRQ_SMT_GUARD
+    if (!irq_sibling_release(reservation)) out->valid = 0;
+#endif
+    preempt_enable();
     return out->valid;
 }
 #endif
@@ -1111,7 +1235,7 @@ irq_latency_callback_token_t irq_latency_callback_begin(uint32_t operation, uint
 {
     irq_latency_callback_token_t token = {0};
     if (!__atomic_load_n(&g_irq_ready, __ATOMIC_ACQUIRE)) return token;
-    if (irq_is_enabled() || !masked_slot_now(&token.cpu) || !operation || operation > 4) {
+    if (irq_is_enabled() || !masked_slot_now(&token.cpu) || !operation || operation > 5) {
         boundary_failure(26); return token;
     }
     if (__atomic_load_n(&g_irq_frozen[token.cpu], __ATOMIC_ACQUIRE)) return token;
@@ -1141,7 +1265,7 @@ void irq_latency_request_result(uint32_t operation, uint64_t generation, uint64_
     if (!__atomic_load_n(&g_irq_ready, __ATOMIC_ACQUIRE)) return;
     uint64_t flags = irq_save();
     uint32_t cpu;
-    if (!masked_slot_now(&cpu) || !operation || operation > 4) boundary_failure(28);
+    if (!masked_slot_now(&cpu) || !operation || operation > 5) boundary_failure(28);
     else if (!__atomic_load_n(&g_irq_frozen[cpu], __ATOMIC_ACQUIRE) &&
         !irq_latency_component_add(&g_irq_requests[cpu][operation-1], begin_ns, end_ns,
             generation, root, IRQ_LATENCY_THREAD, (flags & IRQ_LATENCY_IF) != 0, success))
@@ -1152,7 +1276,7 @@ void irq_latency_request_result(uint32_t operation, uint64_t generation, uint64_
 bool irq_latency_components(uint32_t cpu, uint32_t operation,
     irq_latency_component_t *callback, irq_latency_component_t *request)
 {
-    if (cpu >= g_cpu_count || !operation || operation > 4 || !callback || !request ||
+    if (cpu >= g_cpu_count || !operation || operation > 5 || !callback || !request ||
         !__atomic_load_n(&g_irq_frozen[cpu], __ATOMIC_ACQUIRE)) return false;
     *callback = g_irq_callbacks[cpu][operation-1];
     *request = g_irq_requests[cpu][operation-1];

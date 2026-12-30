@@ -19,8 +19,9 @@ def method(raw):
         V.require(not any(raw[k] for k in ('PAIRING','PAIR','POINT_DISPOSITION')), 'legacy method with current pairing records')
         return None
     V.require(name == METHOD and V.number(begin,'calibration_version') == VERSION and
-              V.number(begin,'epoch') == 1 and V.number(begin,'witness_cells') == 29 and
-              begin.get('schema') == '2', 'unknown pairing method/version or downgraded witness')
+              V.number(begin,'epoch') == 1 and
+              (V.number(begin,'witness_cells'),begin.get('schema')) in ((29,'2'),(32,'3')),
+              'unknown pairing method/version or downgraded witness')
     return name
 
 
@@ -78,6 +79,53 @@ def derive(points, cpus):
     return pairs,dispositions
 
 
+def check_polling(row, waiter):
+    """Extra poll counts describe the waiter, independent of endpoint qualification."""
+    if waiter is None:
+        V.require('polls' not in row and 'pause_batches' not in row, 'undeclared HPET polling')
+        return
+    V.require(waiter == 'hpet-pause-v1', 'unknown HPET polling method')
+    V.require({'polls', 'pause_batches'} <= row.keys(), 'missing HPET polling counts')
+    outcome = V.number(row, 'acquisition')
+    polls = V.number(row, 'polls')
+    batches = V.number(row, 'pause_batches')
+    limit = 2_000_000
+    V.require(0 <= batches <= limit // 16384 and batches <= polls <= limit,
+              'HPET polling bounds')
+    if outcome == 2:
+        V.require(polls == 0, 'HPET read after rejected start')
+    elif outcome == 4:
+        V.require(polls == limit, 'HPET poll exhaustion')
+    else:
+        V.require(outcome in (1, 3) and batches < polls, 'HPET terminal sample')
+
+
+def polling_summary(raw, cpus, *, expected):
+    """Check the serial waiter declared by the authenticated candidate."""
+    headers = V.index(raw['PAIRING'], ('role',))
+    if not expected:
+        V.require(all('waiter' not in row for row in headers.values()) and
+                  all('polls' not in row and 'pause_batches' not in row for row in raw['WINDOW']),
+                  'unexpected HPET polling evidence')
+        return None
+    method = 'hpet-pause-v1'
+    V.require(set(headers) == {(0,), (1,)} and
+              all(row.get('waiter') == method for row in headers.values()),
+              'HPET polling method differs from kernel')
+    windows = V.index(raw['WINDOW'], ('role', 'index'))
+    V.require(set(windows) == {(r, i) for r in range(2) for i in range(64 * cpus)},
+              'HPET polling window coverage')
+    roles = []
+    for role in range(2):
+        entries = [windows[role, i] for i in range(64 * cpus)]
+        for row in entries:
+            check_polling(row, method)
+        roles.append(dict(role=role, attempts=len(entries),
+                          polls=sum(V.number(r, 'polls') for r in entries),
+                          pause_batches=sum(V.number(r, 'pause_batches') for r in entries)))
+    return dict(waiter=method, pauses_per_batch=16384, poll_limit=2000000, roles=roles)
+
+
 def ledger(raw,role,cpus):
     V.require(method(raw) == METHOD, 'current pairing required')
     headers = V.index(raw['PAIRING'],('role',))
@@ -87,6 +135,10 @@ def ledger(raw,role,cpus):
                  workers=cpus,target_ns=20000000,deadline_ms=120000,complete=1)
     V.require(header.get('method') == METHOD and all(V.number(header,k)==v for k,v in fixed.items()),
               'pairing plan or complete publication')
+    waiter = header.get('waiter')
+    V.require(waiter in (None, 'hpet-pause-v1') and
+              all(h.get('waiter') == waiter for h in headers.values()),
+              'unknown or mixed HPET polling method')
     select = lambda key: [r for r in raw[key] if V.number(r,'role') == role]
     attempts = V.index(select('WINDOW'),('index',))
     V.require(set(attempts) == {(i,) for i in range(64*cpus)}, 'complete acquisition ledger')
@@ -100,6 +152,7 @@ def ledger(raw,role,cpus):
     for (i,),a in attempts.items():
         V.require(V.number(a,'complete')==1 and V.number(a,'worker')<cpus and
                   V.number(a,'acquisition') in (1,2,3,4), 'acquisition worker/outcome')
+        check_polling(a, waiter)
         try: V.interval(refs[2*i],refs[2*i+1]); valid=1
         except ValueError: valid=0
         V.require(V.number(a,'valid')==valid, 'legacy attempt verdict changed')

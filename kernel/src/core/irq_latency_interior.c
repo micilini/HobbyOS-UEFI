@@ -87,6 +87,8 @@ bool irq_latency_tick_valid(const irq_latency_tick_witness_t *w)
         !((w->sample_source==1 && w->source_epoch==1 && w->sample_mode>=1 && w->sample_mode<=2 &&
            w->sample_retries<=4 && (w->sample_mode!=2 || !w->sample_retries)) ||
           (w->sample_source==2 && w->source_epoch==2 && !w->sample_mode && w->sample_retries<4 &&
+           w->sample_begin<w->sample_ticks && w->sample_ticks<w->counter_end) ||
+          (w->sample_source==4 && w->source_epoch==4 && !w->sample_mode && !w->sample_retries &&
            w->sample_begin<w->sample_ticks && w->sample_ticks<w->counter_end)) ||
         !(w->begin.tsc < w->sample_begin && w->sample_begin < w->counter_end && w->counter_end < w->sample_end &&
           w->sample_end < w->after_clock && w->after_clock < w->after_work &&

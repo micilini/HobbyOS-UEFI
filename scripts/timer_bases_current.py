@@ -1,0 +1,31 @@
+"""Per-CPU timer contract. Keep all placement and lifecycle obligations."""
+import os
+
+import memory_evidence as E
+import load_balance_current as PLACEMENT
+
+NAME = 'per-cpu-timers'
+BASE = '3e7f87cf37d2aaa6614a243f497c970ee3533bef'
+TREE = 'b6b354be32da0389f2e62e709b32d1031364f414'
+BRANCH = PLACEMENT.BRANCH
+FILE = 'scripts/timer-bases-contract.json'
+WORKLOAD = 'scripts/timer-bases-workload-spec.json'
+PREDECESSOR = PLACEMENT.FILE
+LIFETIME = PLACEMENT.LIFETIME
+IDLE = LIFETIME.IDLE
+CLASSES = LIFETIME.CLASSES
+REMOTE = LIFETIME.REMOTE
+COMMANDS = LIFETIME.COMMANDS
+LOADED_COMMANDS = LIFETIME.LOADED_COMMANDS
+LOADED_ITERATIONS = LIFETIME.LOADED_ITERATIONS
+LOADED_WORKERS = LIFETIME.LOADED_WORKERS
+CLASS_COMMANDS = LIFETIME.CLASS_COMMANDS
+CLASS_LOADED = LIFETIME.CLASS_LOADED
+IDLE_COMMANDS = LIFETIME.IDLE_COMMANDS
+
+
+def enabled():
+    selected = os.environ.get('TIMER_BASES_CONTRACT')
+    E.require(selected in (None, NAME), 'TIMER_BASE_UNKNOWN_CONTRACT')
+    E.require(not selected or PLACEMENT.enabled(), 'TIMER_BASE_REQUIRES_PLACEMENT')
+    return selected == NAME

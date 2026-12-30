@@ -1,4 +1,5 @@
 #include "input_router.h"
+#include "../shell/serial_console.h"
 #include "scheduler.h"
 #include "spinlock.h"
 #include "panic.h"
@@ -96,7 +97,7 @@ uint32_t input_debug_get_trace_flags(void)
 
 void input_router_init(void)
 {
-    spinlock_init(&g_router.lock);
+    spinlock_init_named(&g_router.lock, LOCK_CLASS_INPUT_ROUTER);
     g_router.state = INPUT_ROUTE_DEFAULT;
     g_router.generation = 1;
     g_router.dispatch_sequence = 0;
@@ -156,6 +157,10 @@ void input_router_dispatch_event(input_event_t event)
         fatal = true;
     }
     spin_unlock_irqrestore(&g_router.lock, flags);
+#ifdef HOBBYOS_SERIAL_CONSOLE
+    if (destination == INPUT_DEST_DEFAULT && pushed == INPUT_QUEUE_PUSH_OK)
+        serial_console_notify();
+#endif
     router_trace(event, destination, generation);
     if (fatal)
         kpanic("INPUT_ROUTER: destination enqueue failed");

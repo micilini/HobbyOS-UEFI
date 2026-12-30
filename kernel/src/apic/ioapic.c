@@ -134,7 +134,7 @@ bool ioapic_init_all(void)
         controller->id = source.id;
         controller->mmio_base = source.mmio_base;
         controller->gsi_base = source.gsi_base;
-        spinlock_init(&controller->lock);
+        spinlock_init_named(&controller->lock, LOCK_CLASS_IOAPIC);
 
         mmio_origin_t origin;
         if (!mmio_origin_resolve(MMIO_IOAPIC, i + 1, &origin)) return false;

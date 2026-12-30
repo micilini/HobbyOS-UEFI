@@ -8,6 +8,7 @@
 #include <string.h>
 #include "../kernel/src/drivers/usb/xhci/xhci.c"
 #include "../kernel/src/memory/physical_translation.h"
+#include "../kernel/src/memory/pmem.h"
 #define CHECK(x) do { __atomic_add_fetch(&checks,1,__ATOMIC_RELAXED);assert(x); } while(0)
 static unsigned checks, events, waits, entered, simultaneous, active, mode, contended;
 static _Thread_local bool enabled=true;
@@ -19,9 +20,9 @@ static xhci_doorbell_regs_t bells[64];
 static uint64_t last_td;
 void spinlock_init(spinlock_t *p){memset(p,0,sizeof(*p));}
 irq_flags_t spin_lock_irqsave(spinlock_t *p)
-{irq_flags_t old=enabled?512:0;enabled=false;while(__atomic_exchange_n(&p->locked,1,__ATOMIC_ACQUIRE))sched_yield();return old;}
+{irq_flags_t old=enabled?512:0;enabled=false;while(__atomic_exchange_n(&p->word,1,__ATOMIC_ACQUIRE))sched_yield();return old;}
 void spin_unlock_irqrestore(spinlock_t *p,irq_flags_t flags)
-{__atomic_store_n(&p->locked,0,__ATOMIC_RELEASE);enabled=!!(flags&512);}
+{__atomic_store_n(&p->word,0,__ATOMIC_RELEASE);enabled=!!(flags&512);}
 bool irq_is_enabled(void){return enabled;}
 uint64_t physical_allocation_ceiling(void){return 0x100000000;}
 bool pmm_alloc_constrained_frames(size_t count,size_t alignment,uint64_t limit,uint64_t *out)
@@ -32,6 +33,16 @@ bool pmm_alloc_constrained_frames(size_t count,size_t alignment,uint64_t limit,u
  pthread_mutex_unlock(&allocation);return ok;
 }
 void pmm_free_frame(void *physical){CHECK((uintptr_t)physical>=0x200000&&(uintptr_t)physical<0x300000);}
+bool pmm_dma_acquire(PmmDmaRun *run, size_t count, size_t alignment, uint64_t limit, uint64_t *out)
+{
+ if(!pmm_alloc_constrained_frames(count,alignment,limit,out))return false;
+ *run=(PmmDmaRun){NULL,*out,count};return true;
+}
+void pmm_dma_release(PmmDmaRun *run)
+{
+ for(size_t i=0;i<run->pages;i++) pmm_free_frame((void *)(uintptr_t)(run->physical+i*4096));
+ *run=(PmmDmaRun){0};
+}
 bool physical_pointer_range(uint64_t physical,size_t size,physical_kind_t domain,void **out)
 {CHECK(domain==PHYSICAL_RAM&&physical>=0x200000&&size<=0x300000-physical);*out=ram+physical-0x200000;return true;}
 void console_write_debug(const char *s){(void)s;}

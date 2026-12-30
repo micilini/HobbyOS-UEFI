@@ -23,26 +23,27 @@ int main(void)
     /* Zero is a valid physical frame in the checked inverse, regardless of
      * the PMM allocation API's separate null-on-failure convention. */
     stack_handle_t h;
-    CHECK(stack_owner_reserve(&g_stack_owners[128],128,STACK_KIND_TASK,16384,0,true,0,&h));
-    CHECK(stack_owner_mapped(&g_stack_owners[128],h,false));
-    CHECK(stack_owner_bind_task(&g_stack_owners[128],h,123,456,"inverse-owner"));
-    CHECK(stack_owner_publish(&g_stack_owners[128],h));
-    uint64_t guard=STACK_REGION_BASE+128*STACK_SLOT_BYTES,base=guard+4096;
+    const unsigned task_slot=STACK_CPU_SLOTS;
+    CHECK(stack_owner_reserve(&g_stack_owners[task_slot],task_slot,STACK_KIND_TASK,16384,0,true,0,&h));
+    CHECK(stack_owner_mapped(&g_stack_owners[task_slot],h,false));
+    CHECK(stack_owner_bind_task(&g_stack_owners[task_slot],h,123,456,"inverse-owner"));
+    CHECK(stack_owner_publish(&g_stack_owners[task_slot],h));
+    uint64_t guard=STACK_REGION_BASE+task_slot*STACK_SLOT_BYTES,base=guard+4096;
     for(unsigned i=0;i<16384;i+=1023)query(base+i,1,true,i);
     query(base,16384,true,0);query(base+16383,1,true,16383);
     query(base+16384,1,false,0);query(base+16383,2,false,0);
     query(guard,1,false,0);query(base-1,1,false,0);query(base-1,2,false,0);
     query(base,0,false,0);query(base,UINT64_MAX,false,0);
     CHECK(!physical_address_range((void *)(uintptr_t)base,1,NULL));
-    CHECK(stack_owner_begin_retire(&g_stack_owners[128],h,123,456,false));
+    CHECK(stack_owner_begin_retire(&g_stack_owners[task_slot],h,123,456,false));
     query(base,1,false,0);
-    CHECK(stack_owner_finish_retire(&g_stack_owners[128],h,9,true));
+    CHECK(stack_owner_finish_retire(&g_stack_owners[task_slot],h,9,true));
     query(base,1,false,0);
     stack_handle_t replacement;
-    CHECK(stack_owner_reserve(&g_stack_owners[128],128,STACK_KIND_TASK,16384,UINT64_C(0x100004000),true,0,&replacement));
+    CHECK(stack_owner_reserve(&g_stack_owners[task_slot],task_slot,STACK_KIND_TASK,16384,UINT64_C(0x100004000),true,0,&replacement));
     CHECK(replacement.generation>h.generation);
     query(base,1,false,0);
-    CHECK(stack_owner_mapped(&g_stack_owners[128],replacement,false));
+    CHECK(stack_owner_mapped(&g_stack_owners[task_slot],replacement,false));
     query(base,16384,true,UINT64_C(0x100004000));
     g_stack_layout.bsp_guard=KERNEL_IMAGE_OFFSET+0x400000;
     g_physical_contract.ready=true;g_physical_contract.image_first=KERNEL_IMAGE_OFFSET+0x300000;

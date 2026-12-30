@@ -18,6 +18,7 @@ uint64_t paging_tlb_fixture_entry(unsigned window);
 uint32_t paging_tlb_fixture_tables(void);
 bool tlb_fixture_load(const tlb_interval_t *interval, cpu_request_sample_t *sample);
 int tlb_fixture_run(void);
+int tlb_fixture_capacity(void);
 bool tlb_fixture_proof_prepare(bool deferred, uint64_t session, unsigned invocations);
 bool tlb_fixture_proof_export(uint64_t service_generation);
 bool tlb_fixture_proof_configured(void);

@@ -13,8 +13,12 @@ bool irq_latency_heap_valid(const irq_latency_heap_event_t *e)
     for (unsigned i=0;i<e->marks;++i) {
         const irq_latency_heap_mark_t *m=&e->mark[i];
         if (m->tsc<=previous || m->tsc>=e->body.end.tsc || !m->site ||
-            m->site>IRQ_HEAP_INIT || m->site==previous_site || m->work==UINT64_MAX ||
+            m->site>IRQ_HEAP_REFILL || m->site==previous_site || m->work==UINT64_MAX ||
             m->bytes==UINT64_MAX) return false;
+        if (m->site==IRQ_HEAP_REFILL &&
+            ((e->operation!=IRQ_HEAP_ALLOCATE && e->operation!=IRQ_HEAP_RECHECK) ||
+             previous_site!=IRQ_HEAP_FIRST_FIT || !m->work || m->bytes ||
+             i+2!=e->marks || e->mark[i+1].site!=IRQ_HEAP_METADATA)) return false;
         previous=m->tsc;previous_site=m->site;
     }
     return true;

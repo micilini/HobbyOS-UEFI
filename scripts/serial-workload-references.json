@@ -1,0 +1,198 @@
+{
+  "references": {
+    "0797bbbf1232528d6265d37a1150e81ede463afe": {
+      "derivatives": {
+        "f41a3fd9edc73818": {
+          "adaptation_sha256": "116e30421a29d816719244feacc0a4fbb51205cb83886afceaabb044469a2cc3",
+          "build_receipt_sha256": "e4c9627eb01059e5b65d9fcb80723eecc6b1f1512d8222773d5bccef32d7ad08",
+          "validation_extra_files": {
+            "scripts/bootstrap-followup-host.c": "2737991dc59528c68f623c9c2da6d1b820a27592db409dbb05fe6e0d953f570a",
+            "scripts/test-bootstrap-followup.py": "3d885027720b9269fb2515db99b6236dcde284f453e9148e1003d965aa6037ee"
+          }
+        },
+        "a1688b9d361f27b9": {
+          "build_receipt_sha256": "fd0d5e871fd8f2e032c189b6f2a2751cc735986a55c5fe9d7c2e28fc6038f3ea",
+          "adaptation_sha256": "4fb34b26be43388edde40cc363dd8bbefc2b43b05b63d83e3e6640f850798f32",
+          "validation_extra_files": {
+            "scripts/bootstrap-followup-host.c": "2737991dc59528c68f623c9c2da6d1b820a27592db409dbb05fe6e0d953f570a",
+            "scripts/test-bootstrap-followup.py": "3d885027720b9269fb2515db99b6236dcde284f453e9148e1003d965aa6037ee"
+          }
+        },
+        "5c52254f62ed7480": {
+          "build_receipt_sha256": "a607eb81b7140bee92796fa3e2cc4c411f3820fcbd80e397e922bd0eeb9de5a4",
+          "adaptation_sha256": "0bd8f88e508fe6c896723c3ec688bb7bb86c65b09c3d7e923889ca95498df569",
+          "recording_event_capacity": 65536,
+          "validation_extra_files": {
+            "scripts/bootstrap-followup-host.c": "2737991dc59528c68f623c9c2da6d1b820a27592db409dbb05fe6e0d953f570a",
+            "scripts/test-bootstrap-followup.py": "3d885027720b9269fb2515db99b6236dcde284f453e9148e1003d965aa6037ee"
+          }
+        },
+        "8a3af238eab2eedf": {
+          "build_receipt_sha256": "8a9ca0305895b3d14a6119259088c82772f8a2a7f2726929efde4291e44e345d",
+          "adaptation_sha256": "db0b759db71cfdb93d21d9f910edd96f31ab80ff6fddbfc988d18e4a425c6990",
+          "recording_event_capacity": 65536,
+          "validation_extra_files": {
+            "scripts/bootstrap-followup-host.c": "2737991dc59528c68f623c9c2da6d1b820a27592db409dbb05fe6e0d953f570a",
+            "scripts/test-bootstrap-followup.py": "3d885027720b9269fb2515db99b6236dcde284f453e9148e1003d965aa6037ee"
+          }
+        },
+        "b771bd54b54391d3": {
+          "build_receipt_sha256": "a5240aa1cb77f4b4942e14a9b6871be7283e157543c94788c9cfd66f0d53c635",
+          "adaptation_sha256": "151c9fbb30f5827a673a3ab7dea960b7cec6de03b9dd2c3f09b43f88d54762e1",
+          "recording_event_capacity": 65536,
+          "validation_extra_files": {
+            "scripts/bootstrap-followup-host.c": "2737991dc59528c68f623c9c2da6d1b820a27592db409dbb05fe6e0d953f570a",
+            "scripts/test-bootstrap-followup.py": "3d885027720b9269fb2515db99b6236dcde284f453e9148e1003d965aa6037ee"
+          }
+        },
+        "cbb68a62f6a4877e": {
+          "build_receipt_sha256": "b468f3fb5680d3642e3dc681fe4e5cbd5a943b9042c4f6c8243c60b17a1cf37b",
+          "adaptation_sha256": "10e8ec37c97285c866d5f7332e1be2afbc5c9ed62cb3c6fd6bfbe8831472d3fc",
+          "recording_event_capacity": 65536,
+          "measurement_profile": "lock-window-v1",
+          "validation_extra_files": {
+            "scripts/bootstrap-followup-host.c": "2737991dc59528c68f623c9c2da6d1b820a27592db409dbb05fe6e0d953f570a",
+            "scripts/test-bootstrap-followup.py": "3d885027720b9269fb2515db99b6236dcde284f453e9148e1003d965aa6037ee",
+            "scripts/test-workload-measurement.py": "001cf56cd2480a012d9bae11def84da40b9ade6395fdc7328bf4f0d39ca8cac2",
+            "scripts/workload_measurement.py": "b043e1d196a8ffba6b57be35ac86aa75968465dae3f48a7a0abca01296c38f86",
+            "scripts/workload-event-codec-host.c": "dd13bbce2b80b84217112f22db0cac5563766dacd4023e5c16556d5f8ec2a5a7",
+            "scripts/workload-lock-statistics-host.c": "80c58c2b564baf5a76eed9fa729ae76fa7398b774343fb1a2c35f7a240e59641",
+            "scripts/measurement-lock-window-host.c": "6bf27b64b40e460436f7bfb669a6ab52f401e23fd5a6510a43e19f42f449c2c1"
+          }
+        }
+      },
+      "original_manifest_sha256": "20d89c12eee00b5a253c6649fae0c50987aa533c9670952448b3c8b197b778f2",
+      "tree": "355697faa568724198e109952315fb7004c49c37"
+    },
+    "3e7f87cf37d2aaa6614a243f497c970ee3533bef": {
+      "derivatives": {
+        "be4f4451affdc7f9": {
+          "adaptation_sha256": "582b0f0aff9d0c2c95cc02d2d604f374eb5aa6becbe022c56f6845077e046f85",
+          "build_receipt_sha256": "2e87e02342368eaebd71a8035efe1ceadd4a2aabdb4dee05e9785776479311b5",
+          "validation_extra_files": {
+            "scripts/bootstrap-followup-host.c": "2737991dc59528c68f623c9c2da6d1b820a27592db409dbb05fe6e0d953f570a",
+            "scripts/test-bootstrap-followup.py": "3d885027720b9269fb2515db99b6236dcde284f453e9148e1003d965aa6037ee"
+          }
+        },
+        "ad00748db8f1d611": {
+          "build_receipt_sha256": "2cb6edc0769931fd8d6bb60212956e78e1fca6bb4642e6704083ee93f999523e",
+          "adaptation_sha256": "5f798f124c5d6e0b97f852d233d5c9c720d5d7cd4ea91a76bb9e363a939288b6",
+          "validation_extra_files": {
+            "scripts/bootstrap-followup-host.c": "2737991dc59528c68f623c9c2da6d1b820a27592db409dbb05fe6e0d953f570a",
+            "scripts/test-bootstrap-followup.py": "3d885027720b9269fb2515db99b6236dcde284f453e9148e1003d965aa6037ee"
+          }
+        },
+        "ff8a54d7fc4c0cfb": {
+          "build_receipt_sha256": "01f9b597531ef9f4bdba389b2bace292d6b2eec2a5ff939e27835856f2a7baf2",
+          "adaptation_sha256": "65055f9ac8c27a01bc0dc2a067b58895f2adb8e75d18cc6b3ff56455ac9cb13e",
+          "recording_event_capacity": 65536,
+          "validation_extra_files": {
+            "scripts/bootstrap-followup-host.c": "2737991dc59528c68f623c9c2da6d1b820a27592db409dbb05fe6e0d953f570a",
+            "scripts/test-bootstrap-followup.py": "3d885027720b9269fb2515db99b6236dcde284f453e9148e1003d965aa6037ee"
+          }
+        },
+        "a279756158f7e3a1": {
+          "build_receipt_sha256": "f01cca92ebcc6c7116806c059e4c9e9ed72e0372acf5ec3a70960c8322d8da22",
+          "adaptation_sha256": "7707b36eada0a9f7b0fc7304b0d3b842fd771e0cb5674b0b1b6db5e59d89ddcf",
+          "recording_event_capacity": 65536,
+          "validation_extra_files": {
+            "scripts/bootstrap-followup-host.c": "2737991dc59528c68f623c9c2da6d1b820a27592db409dbb05fe6e0d953f570a",
+            "scripts/test-bootstrap-followup.py": "3d885027720b9269fb2515db99b6236dcde284f453e9148e1003d965aa6037ee"
+          }
+        },
+        "ebabc0e7dc1d6beb": {
+          "build_receipt_sha256": "f244d1570e8dfecdd5ecba96ccad417419b8b0a1e602547921426995c658b02a",
+          "adaptation_sha256": "bd1110e428b62a5538e4ee9d0e045796ab30afb046744f8e0c3eeae727c05b69",
+          "recording_event_capacity": 65536,
+          "validation_extra_files": {
+            "scripts/bootstrap-followup-host.c": "2737991dc59528c68f623c9c2da6d1b820a27592db409dbb05fe6e0d953f570a",
+            "scripts/test-bootstrap-followup.py": "3d885027720b9269fb2515db99b6236dcde284f453e9148e1003d965aa6037ee"
+          }
+        },
+        "cb70096e2ef0a5a0": {
+          "build_receipt_sha256": "0279479dabe1a6d05c99c2bdefc97dbdb872797bbf841a8f61a2d244bf882488",
+          "adaptation_sha256": "467fc2c2a752877e906a71e03b82f37b7875ad1acabedd92307e70ae2b461c44",
+          "recording_event_capacity": 65536,
+          "measurement_profile": "lock-window-v1",
+          "validation_extra_files": {
+            "scripts/bootstrap-followup-host.c": "2737991dc59528c68f623c9c2da6d1b820a27592db409dbb05fe6e0d953f570a",
+            "scripts/test-bootstrap-followup.py": "3d885027720b9269fb2515db99b6236dcde284f453e9148e1003d965aa6037ee",
+            "scripts/test-workload-measurement.py": "001cf56cd2480a012d9bae11def84da40b9ade6395fdc7328bf4f0d39ca8cac2",
+            "scripts/workload_measurement.py": "b043e1d196a8ffba6b57be35ac86aa75968465dae3f48a7a0abca01296c38f86",
+            "scripts/workload-event-codec-host.c": "dd13bbce2b80b84217112f22db0cac5563766dacd4023e5c16556d5f8ec2a5a7",
+            "scripts/workload-lock-statistics-host.c": "80c58c2b564baf5a76eed9fa729ae76fa7398b774343fb1a2c35f7a240e59641",
+            "scripts/measurement-lock-window-host.c": "6bf27b64b40e460436f7bfb669a6ab52f401e23fd5a6510a43e19f42f449c2c1"
+          }
+        }
+      },
+      "original_manifest_sha256": "0bfe49c63fc5d1324104ecaa40be248eff1bea3f58565f98d07ba77091e2fbf5",
+      "tree": "b6b354be32da0389f2e62e709b32d1031364f414"
+    },
+    "c9ad7dbb884774e8b4638627bf5e35fb130de1ba": {
+      "derivatives": {
+        "50419d158d2311ea": {
+          "adaptation_sha256": "ea02152bac5e3d87ed762d44e619206feb5f468bfae657b6fd7bf150af0b2668",
+          "build_receipt_sha256": "594b5653a7fd1f32479edb25d3e2fa55953c85bb01a33c493b1ed826a92f24ab",
+          "validation_extra_files": {
+            "scripts/bootstrap-followup-host.c": "2737991dc59528c68f623c9c2da6d1b820a27592db409dbb05fe6e0d953f570a",
+            "scripts/test-bootstrap-followup.py": "3d885027720b9269fb2515db99b6236dcde284f453e9148e1003d965aa6037ee"
+          }
+        },
+        "5f16e80f6c8e8d66": {
+          "build_receipt_sha256": "a81ce4f202f61606fbfa92881a8cf80d2a69ce29f09771d1b9307df69ef3d8b3",
+          "adaptation_sha256": "19ffaaa43fe70ecd0328842ed2d74bc6f7d684b5d1a6db1847e5be60d21d0d42",
+          "validation_extra_files": {
+            "scripts/bootstrap-followup-host.c": "2737991dc59528c68f623c9c2da6d1b820a27592db409dbb05fe6e0d953f570a",
+            "scripts/test-bootstrap-followup.py": "3d885027720b9269fb2515db99b6236dcde284f453e9148e1003d965aa6037ee"
+          }
+        },
+        "4d1234a14bd61586": {
+          "build_receipt_sha256": "0f1ccc205863d5df52076418fe7a829327b07d6d7a216c19df26d7788443746f",
+          "adaptation_sha256": "a2cb93168028f2b59d8951543e7b157a288b095f2d2ed1f21c501ee32b4615e7",
+          "recording_event_capacity": 65536,
+          "validation_extra_files": {
+            "scripts/bootstrap-followup-host.c": "2737991dc59528c68f623c9c2da6d1b820a27592db409dbb05fe6e0d953f570a",
+            "scripts/test-bootstrap-followup.py": "3d885027720b9269fb2515db99b6236dcde284f453e9148e1003d965aa6037ee"
+          }
+        },
+        "516a27a7b0ae5b73": {
+          "build_receipt_sha256": "3a98eb9ecd89dbb5512753597185f05f69c486c5882d256e71f7fdb165c67d60",
+          "adaptation_sha256": "09562322ec17e0444979e6015738cb0fe03f8ca16dacf92fd53804b30f9ff99b",
+          "recording_event_capacity": 65536,
+          "validation_extra_files": {
+            "scripts/bootstrap-followup-host.c": "2737991dc59528c68f623c9c2da6d1b820a27592db409dbb05fe6e0d953f570a",
+            "scripts/test-bootstrap-followup.py": "3d885027720b9269fb2515db99b6236dcde284f453e9148e1003d965aa6037ee"
+          }
+        },
+        "f8aeeb0166b36ad9": {
+          "build_receipt_sha256": "2a126faad8fca3ef00463cb8636c4cc14037d5a7db10623ef561b1faa9b36e59",
+          "adaptation_sha256": "ad847bc7fca445084f03d6a287bd7f8388db2a2f3ace90ac743557f40231997a",
+          "recording_event_capacity": 65536,
+          "validation_extra_files": {
+            "scripts/bootstrap-followup-host.c": "2737991dc59528c68f623c9c2da6d1b820a27592db409dbb05fe6e0d953f570a",
+            "scripts/test-bootstrap-followup.py": "3d885027720b9269fb2515db99b6236dcde284f453e9148e1003d965aa6037ee"
+          }
+        },
+        "eb230ce3b76bfce2": {
+          "build_receipt_sha256": "0e5a18c701f75f54b6d67574e1b78debb7c2c99f80dcc7cd61a8e186a2bade29",
+          "adaptation_sha256": "24e6acc0431672e9e85d4839f5e3287d0668741548bb58ea28c1e701933c0a7f",
+          "recording_event_capacity": 65536,
+          "measurement_profile": "lock-window-v1",
+          "validation_extra_files": {
+            "scripts/bootstrap-followup-host.c": "2737991dc59528c68f623c9c2da6d1b820a27592db409dbb05fe6e0d953f570a",
+            "scripts/test-bootstrap-followup.py": "3d885027720b9269fb2515db99b6236dcde284f453e9148e1003d965aa6037ee",
+            "scripts/test-workload-measurement.py": "001cf56cd2480a012d9bae11def84da40b9ade6395fdc7328bf4f0d39ca8cac2",
+            "scripts/workload_measurement.py": "b043e1d196a8ffba6b57be35ac86aa75968465dae3f48a7a0abca01296c38f86",
+            "scripts/workload-event-codec-host.c": "dd13bbce2b80b84217112f22db0cac5563766dacd4023e5c16556d5f8ec2a5a7",
+            "scripts/workload-lock-statistics-host.c": "80c58c2b564baf5a76eed9fa729ae76fa7398b774343fb1a2c35f7a240e59641",
+            "scripts/measurement-lock-window-host.c": "6bf27b64b40e460436f7bfb669a6ab52f401e23fd5a6510a43e19f42f449c2c1"
+          }
+        }
+      },
+      "original_manifest_sha256": "868f8af664c75a09c5acfae7ad018bad2cdb74fee400d8205f0590886e1a99e3",
+      "tree": "3a9c5bbf4ecafbd28fc3db0127e9570b348f9868"
+    }
+  },
+  "schema": 1,
+  "scope": "Identified historical derivatives; original source-bound readers remain unchanged"
+}

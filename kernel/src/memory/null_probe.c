@@ -1,3 +1,4 @@
+#include "../smp/cpu_local.h"
 #include "null_probe.h"
 #include "paging.h"
 #include "bootstrap_memory.h"
@@ -14,7 +15,7 @@ static uint32_t g_null_owner;
 bool null_probe_fixup(InterruptFrame *frame, uint64_t address, uint64_t error)
 {
     cpu_slot_t slot;
-    if (!smp_current_cpu_slot(&slot) || !frame ||
+    if (!cpu_local_emergency_slot(&slot) || !frame ||
         !null_probe_match(&g_null_probe,frame->rip,address,error,frame->cs,slot,g_null_generation)) return false;
     g_null_probe.fault_rip=frame->rip; g_null_probe.fault_address=address; g_null_probe.fault_error=error;
     g_null_probe.seen=true; g_null_probe.armed=false;
@@ -47,7 +48,7 @@ int null_probe_run(void)
     uint64_t root;
     __asm__ volatile("mov %%cr3,%0" : "=r"(root));
     cpu_slot_t slot;
-    ok=smp_current_cpu_slot(&slot) && root==paging_kernel_root_physical();
+    ok=cpu_local_current_slot(&slot) && root==paging_kernel_root_physical();
     if (ok) {
         ++g_null_generation;
         g_null_probe=(null_probe_state_t){.generation=g_null_generation,.site=(uintptr_t)null_probe_fault,

@@ -19,6 +19,22 @@ failure_snapshot_taken=0
 duration_ms=${DURATION_MS:-300000}
 expected_branch=${HOBBYOS_EXPECTED_BRANCH:-feat/foundation-hardening}
 
+if [[ ${CONCURRENCY_VALIDATION_CONTRACT:-} == functional-regression || ${HOBBYOS_NUMA_INTEGRATION:-} == c16-v1 ]]; then
+    export DEBUG_ASSERT=1 SELFTEST=1 SELFTEST_AUTORUN=0 CONCURRENCY_MEASURE=0
+fi
+
+restore_runtime_image()
+{
+    if [[ ${CONCURRENCY_VALIDATION_CONTRACT:-} == functional-regression || ${HOBBYOS_NUMA_INTEGRATION:-} == c16-v1 ]]; then
+        make image DEBUG_ASSERT=1 SELFTEST=1 SELFTEST_AUTORUN=0 CONCURRENCY_MEASURE=0
+    else
+        make production-image
+    fi
+    if [[ ${HOBBYOS_NUMA_INTEGRATION:-} == c16-v1 ]]; then
+        python3 -B scripts/numa_integration_current.py capture --artifact "$artifact" --role selftest
+    fi
+}
+
 mkdir -p "$artifact" "$qemu_artifact" "$screen_dir" .qemu "$runtime" \
     "$screen_runtime"
 exec 9>.qemu/interrupt-bringup.lock
@@ -170,18 +186,46 @@ capture_when_marker_appears()
 capture_pre_kernel_frame()
 {
     local output=$1 log=$2
-    LC_ALL=C gdb -q -batch kernel.elf \
+    local -a entry=() cleared=() debugger=(gdb)
+    if [[ ${HOBBYOS_NUMA_INTEGRATION:-} == c16-v1 ]]; then
+        # console_clear returns immediately before the kernel repaints the
+        # same spinner as the loader. Sample both boundaries with CPUs stopped.
+        debugger=(timeout 120s gdb -nx)
+        entry=(-ex "shell cp -- '$serial' '$screen_runtime/entry.serial'")
+        cleared=(-ex 'thbreak *boot_activity_begin' -ex continue
+                 -ex "shell cp -- '$serial' '$screen_runtime/clear.serial'"
+                 -ex "monitor screendump $screen_runtime/early-core-cleared.ppm")
+    fi
+    LC_ALL=C "${debugger[@]}" -q -batch kernel.elf \
         -ex 'set confirm off' \
         -ex 'set pagination off' \
         -ex "target remote $gdb_socket" \
         -ex 'thbreak *_start' \
         -ex 'continue' \
+        "${entry[@]}" \
         -ex "monitor screendump $output" \
+        "${cleared[@]}" \
         -ex 'detach' \
         -ex 'quit' >"$log" 2>&1
     grep -Eq 'hit Temporary breakpoint [0-9]+, .* in _start' "$log"
     grep -Fq '[UEFI] Jumping to kernel...' "$serial"
     [[ -s $output ]]
+    if ((${#cleared[@]})); then
+        grep -Eq 'hit Temporary breakpoint [0-9]+, .* in boot_activity_begin' "$log"
+        [[ -s $screen_runtime/early-core-cleared.ppm ]]
+        cp "$screen_runtime/"{entry,clear}.serial "$screen_dir/"
+    fi
+}
+
+capture_splash_hold()
+{
+    local marker='[GRAPHICS][SPLASH] HOLD stage=HOLD'
+    wait_new_marker "$marker" 0 120
+    cp "$serial" "$screen_dir/hold-start.serial"
+    hmp command "screendump $screen_runtime/splash-hold.ppm" >/dev/null
+    cp "$serial" "$screen_dir/hold-end.serial"
+    [[ -s $screen_runtime/splash-hold.ppm ]]
+    cp "$screen_runtime/splash-hold.ppm" "$screen_dir/"
 }
 
 capture_failure_snapshot()
@@ -197,7 +241,7 @@ capture_failure_snapshot()
         -ex 'thread apply all bt 32' \
         -ex 'x/2wx &g_scheduler_lock' \
         -ex 'x/2wx &g_heap_lock' \
-        -ex 'x/2wx &g_timer_lock' \
+        -ex 'x/2wx &g_timer_bases[0].lock' \
         -ex 'x/2wx &g_dpc_lock' \
         -ex 'p g_dpc_sem' \
         -ex 'x/2wx &g_xhci_cmd_lock' \
@@ -236,8 +280,13 @@ start_vm()
         rm -f "$screen_runtime/uefi-before-kernel.ppm" \
             "$screen_runtime/early-core-cleared.ppm" \
             "$screen_runtime/final-shell.ppm"
-        capture_when_marker_appears "[GRAPHICS][EARLY_CLEAR] PASS" \
-            "$screen_runtime/early-core-cleared.ppm" &
+        if [[ ${HOBBYOS_NUMA_INTEGRATION:-} == c16-v1 ]]; then
+            rm -f "$screen_runtime/"{entry.serial,clear.serial,splash-hold.ppm}
+            capture_splash_hold &
+        else
+            capture_when_marker_appears "[GRAPHICS][EARLY_CLEAR] PASS" \
+                "$screen_runtime/early-core-cleared.ppm" &
+        fi
         early_capture_pid=$!
         # The optimized kernel can clear the framebuffer before a host poll of
         # the last UEFI serial marker.  Stop on the ELF entry address instead:
@@ -260,6 +309,9 @@ collect_vm()
     cp "$runtime/commands.tsv" "$dir/commands.tsv"
     mcopy -o -i "$image" ::/kernel.elf "$dir/kernel.payload.elf"
     [[ $(sha "$dir/kernel.payload.elf") == $(sha kernel.elf) ]]
+    if [[ ${HOBBYOS_NUMA_INTEGRATION:-} == c16-v1 ]]; then
+        python3 -B scripts/numa_integration_current.py retain-disk --artifact "$artifact" --image "$image"
+    fi
 }
 
 require_marker()
@@ -410,6 +462,9 @@ write_manifest()
 
 preflight()
 {
+    if [[ ${HOBBYOS_NUMA_INTEGRATION:-} == c16-v1 ]]; then
+        python3 -B scripts/numa_integration_current.py source
+    fi
     local log=$artifact/preflight.log
     local protected=(
         kernel/src/core/modal_session.c kernel/src/core/modal_session.h
@@ -470,14 +525,23 @@ static_gate()
         ! rg -n 'UINT32_MAX - lapic_read\(LAPIC_TCCR\)' \
             kernel/src/apic/lapic.c >/dev/null
         git diff --quiet -- bootloader
-        git diff --quiet -- \
-            kernel/src/shell/commands/cmd_taskman.c \
-            kernel/src/shell/commands/cmd_taskman.h \
-            kernel/src/shell/commands/taskman_view.c \
-            kernel/src/shell/commands/taskman_view.h \
-            kernel/src/core/task_format.c kernel/src/core/task_format.h \
-            kernel/src/core/modal_ui.c kernel/src/core/modal_ui.h \
-            kernel/src/core/modal_session.c kernel/src/core/modal_session.h
+        if [[ ${LOCK_VALIDATOR_CONTRACT:-} == lock-validation ]]; then
+            python3 - <<'PYLOCK'
+import sys
+sys.path.insert(0, 'scripts')
+import lock_validator_current
+lock_validator_current.native_source_guard(['kernel/src/shell/commands/cmd_taskman.c', 'kernel/src/shell/commands/cmd_taskman.h', 'kernel/src/shell/commands/taskman_view.c', 'kernel/src/shell/commands/taskman_view.h', 'kernel/src/core/task_format.c', 'kernel/src/core/task_format.h', 'kernel/src/core/modal_ui.c', 'kernel/src/core/modal_ui.h', 'kernel/src/core/modal_session.c', 'kernel/src/core/modal_session.h'])
+PYLOCK
+        else
+            git diff --quiet -- \
+                kernel/src/shell/commands/cmd_taskman.c \
+                kernel/src/shell/commands/cmd_taskman.h \
+                kernel/src/shell/commands/taskman_view.c \
+                kernel/src/shell/commands/taskman_view.h \
+                kernel/src/core/task_format.c kernel/src/core/task_format.h \
+                kernel/src/core/modal_ui.c kernel/src/core/modal_ui.h \
+                kernel/src/core/modal_session.c kernel/src/core/modal_session.h
+        fi
         local active=(
             kernel/src/apic/legacy_pic.c kernel/src/apic/legacy_pic.h
             kernel/src/core/irq_bootstrap.c kernel/src/core/irq_bootstrap.h
@@ -562,7 +626,7 @@ negatives()
         "[TIMER][NEGATIVE] HPET_IRQ_BOOT_DEPENDENCY_DETECTED"
     negative_one negative-preemption HOBBYOS_IRQ_NEGATIVE_EARLY_PREEMPTION \
         "[IRQ][NEGATIVE] PREEMPTION_BEFORE_HANDOFF_DETECTED"
-    make production-image >"$artifact/normal-after-negatives.log" 2>&1
+    restore_runtime_image >"$artifact/normal-after-negatives.log" 2>&1
     ! strings kernel.elf | grep -Fq '[IRQ][NEGATIVE]'
 }
 
@@ -578,10 +642,14 @@ matrix()
     run_scenario smp8-kvm q35 8 kvm
     run_scenario smp24-kvm q35 24 kvm
     run_scenario pcat pc 4 tcg
-    python3 scripts/verify-early-framebuffer.py \
-        "$screen_dir/uefi-before-kernel.ppm" \
-        "$screen_dir/early-core-cleared.ppm" \
-        "$screen_dir/final-shell.ppm" | tee "$artifact/framebuffer.log"
+    if [[ ${HOBBYOS_NUMA_INTEGRATION:-} == c16-v1 ]]; then
+        python3 -B scripts/boot_display_evidence.py "$artifact" | tee "$artifact/framebuffer.log"
+    else
+        python3 scripts/verify-early-framebuffer.py \
+            "$screen_dir/uefi-before-kernel.ppm" \
+            "$screen_dir/early-core-cleared.ppm" \
+            "$screen_dir/final-shell.ppm" | tee "$artifact/framebuffer.log"
+    fi
 }
 
 soak24()
@@ -676,6 +744,9 @@ final_build()
         cmp -s /tmp/hobbyos-irq-final-j2.elf /tmp/hobbyos-irq-final-jN.elf
         make deps-check
         make production-image
+        if [[ ${HOBBYOS_NUMA_INTEGRATION:-} == c16-v1 ]]; then
+            python3 -B scripts/numa_integration_current.py capture --artifact "$artifact" --role production
+        fi
         # kernel-check is the debug profile while production-image deliberately
         # rebuilds with HOBBYOS_DEBUG_ASSERT=0.  Cross-profile byte equality is
         # therefore not a reproducibility check; the two JOBS builds above are
@@ -700,7 +771,7 @@ report_gate()
     } 2>&1 | tee "$log"
     record_evidence report host 0 none "$(sha kernel.elf)" report \
         "[IRQ][REPORT] PASS" "$log" 0 0
-    if [[ -d artifacts/baremetal/interrupt-bringup-candidate ]]; then
+    if [[ ${HOBBYOS_NUMA_INTEGRATION:-} != c16-v1 && -d artifacts/baremetal/interrupt-bringup-candidate ]]; then
         python3 scripts/verify-interrupt-bringup.py verify all 2>&1 |
             tee "$artifact/evidence-all.log"
     fi

@@ -1,3 +1,4 @@
+#include "../smp/cpu_local.h"
 #include "guard_probe.h"
 #include "stack_internal.h"
 #include "image_walk.h"
@@ -33,7 +34,13 @@ bool stack_test_emit(const char *format,...)
 {
     char line[768];line[0]='\n';va_list args;va_start(args,format);
     int n=kvsnprintf(line+1,sizeof(line)-1,format,args);va_end(args);
+#if defined(HOBBYOS_IRQ_LATENCY) && HOBBYOS_IRQ_LATENCY
+    /* The CRC replaces the final LF. Use the same exact limit as the
+     * checked UART writer, including its private NUL. */
+    if (n<1 || (size_t)n>sizeof(line)-sizeof(" crc=00000000\n") || line[n]!='\n') return false;
+#else
     if (n<1 || (size_t)n>=sizeof(line)-33 || line[n]!='\n') return false;
+#endif
     uint32_t crc=tasktest_transport_crc32(line+1,(uint32_t)n-1);
     int tail=ksnprintf(line+n,sizeof(line)-(size_t)n," crc=%08x\n",crc);
     if (tail<1 || (size_t)tail>=sizeof(line)-(size_t)n) return false;
@@ -50,7 +57,9 @@ bool stack_test_emit_checked(const char *format,...)
 {
     char line[768];line[0]='\n';va_list args;va_start(args,format);
     int n=kvsnprintf(line+1,sizeof(line)-1,format,args);va_end(args);
-    if (n<1 || (size_t)n>=sizeof(line)-33 || line[n]!='\n') return false;
+    /* The suffix overwrites the final newline at line[n]. Reserve its
+     * exact width including the NUL, which is never sent to the UART. */
+    if (n<1 || (size_t)n>sizeof(line)-sizeof(" crc=00000000\n") || line[n]!='\n') return false;
     uint32_t crc=tasktest_transport_crc32(line+1,(uint32_t)n-1);
     int tail=ksnprintf(line+n,sizeof(line)-(size_t)n," crc=%08x\n",crc);
     if (tail<1 || (size_t)tail>=sizeof(line)-(size_t)n) return false;
@@ -125,6 +134,8 @@ typedef struct {
     stack_owner_view_t owner;
     task_handle_t handle;
     uint64_t cpus;
+    uint32_t first_cpu_plus_one;
+    bool migrated;
     uint32_t published,entered,done,released,reaped,index,creator;
 } stack_case_t;
 static stack_case_t g_cases[CHURN_TASKS],g_creators[CHURN_CREATORS];
@@ -142,7 +153,11 @@ static bool sample_cpu(stack_case_t *test)
 {
     scheduler_cpu_pin_t pin={0};if (!scheduler_cpu_pin(&pin)) return false;
     bool ok=pin.slot<HOBBYOS_MAX_CPUS && scheduler_cpu_pin_validate(&pin);
-    if (ok) test->cpus|=UINT64_C(1)<<pin.slot;
+    if (ok) {
+        if (!test->first_cpu_plus_one) test->first_cpu_plus_one = pin.slot + 1;
+        if (test->first_cpu_plus_one != pin.slot + 1) test->migrated = true;
+        if (pin.slot < 64) test->cpus |= UINT64_C(1)<<pin.slot;
+    }
     scheduler_cpu_unpin(&pin);return ok;
 }
 static void churn_child(void *argument)
@@ -305,7 +320,7 @@ static bool churn_workload(uint64_t collection)
     __atomic_store_n(&g_churn_release,1,__ATOMIC_RELEASE);
     if (!drain_cases(CHURN_TASKS,CHURN_CREATORS,collection,deadline) || !kernel_stack_stats(&after)) goto fail;
     unsigned migrated=0;
-    for (unsigned i=0;i<CHURN_TASKS;++i) migrated+=!!(g_cases[i].cpus&(g_cases[i].cpus-1));
+    for (unsigned i=0;i<CHURN_TASKS;++i) migrated+=g_cases[i].migrated;
     bool overlap=true;
     for (unsigned i=0;i<CHURN_CREATORS;++i)
         overlap=overlap && g_creator_retired_last[i]>g_creator_retired_first[i] &&
@@ -386,7 +401,7 @@ void stack_test_retirement_start(const stack_owner_view_t *owner)
     if (!timeout_identity(owner)) return;
     scheduler_cpu_pin_t pin={0};
     if (!scheduler_cpu_pin(&pin)) kpanic("Stack timeout actor identity failed");
-    cpu_slot_t cpu;bool identified=smp_current_cpu_slot(&cpu);
+    cpu_slot_t cpu;bool identified=cpu_local_current_slot(&cpu);
     scheduler_cpu_unpin(&pin);
     if (!identified || g_cpu_count<2) kpanic("Stack timeout requires a remote target");
     g_timeout_target=(cpu+1)%g_cpu_count;
@@ -416,7 +431,7 @@ void stack_test_retirement_failed(const stack_owner_view_t *owner,const cpu_requ
         ++pages;
     }
     bool ok=retained && delayed && delivery==LAPIC_DELIVERY_SUBMITTED &&
-        result->status==CPU_REQUEST_TIMEOUT && result->missing==(1u<<g_timeout_target) &&
+        result->status==CPU_REQUEST_TIMEOUT && result->missing_count==1 && result->missing==smp_low_bit(g_timeout_target) &&
         result->elapsed_ns>=CPU_REQUEST_DEADLINE_NS && result->elapsed_ns<2*CPU_REQUEST_DEADLINE_NS &&
         reuse.status==CPU_REQUEST_QUARANTINED;
     (void)stack_test_emit("[STACK_GUARD][TIMEOUT] slot=%u generation=%llu task=%llu lifecycle=%llu request=%llu requested=%x acknowledged=%x missing=%x result=%u elapsed_ns=%llu withheld=%u late_delivery=%u reuse_result=%u physical=%016llx retained_pages=%u absent_pages=%u state=QUARANTINED status=%s\n",

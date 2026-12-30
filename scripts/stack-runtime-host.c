@@ -5,7 +5,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <setjmp.h>
+#ifdef STACK_BATCH_HOST
+#include SUBJECT
+#else
 #include "../kernel/src/memory/kernel_stack.c"
+#endif
 
 static unsigned checks;
 #define CHECK(x) do { ++checks; if (!(x)) { fprintf(stderr,"stack runtime check %u line %u: %s\n",checks,__LINE__,#x);exit(1); } } while(0)
@@ -33,9 +37,9 @@ void kpanic(const char *reason)
 bool irq_is_enabled(void) {return host_if;}
 void spinlock_init(spinlock_t *lock) {memset(lock,0,sizeof(*lock));}
 irq_flags_t spin_lock_irqsave(spinlock_t *lock)
-{CHECK(!lock->locked);irq_flags_t before=host_if;host_if=false;lock->locked=1;++held_locks;return before;}
+{CHECK(!lock->word);irq_flags_t before=host_if;host_if=false;lock->word=SPINLOCK_HELD;++held_locks;return before;}
 void spin_unlock_irqrestore(spinlock_t *lock,irq_flags_t flags)
-{CHECK(lock->locked && held_locks);lock->locked=0;--held_locks;host_if=flags;}
+{CHECK(lock->word && held_locks);lock->word=0;--held_locks;host_if=flags;}
 void *pmm_alloc_contiguous_frames(size_t pages)
 {
     CHECK(pages==4 || pages==8);
@@ -70,7 +74,11 @@ bool tss_install_guarded_ist(const uint64_t tops[3])
 bool cpu_request_mapping_context_allowed(void) {return host_if && !held_locks && context_allowed;}
 bool kernel_tlb_bootstrap_invalidate(uint64_t first,uint64_t bytes)
 {CHECK(!host_if && g_stack_phase==STACK_BOOT_ACTIVE && first>=STACK_REGION_BASE && bytes);++local_flushes;return true;}
+#ifdef STACK_BATCH_HOST
+static cpu_request_result_t invalidate_single_stack(uint64_t first,uint64_t bytes)
+#else
 cpu_request_result_t kernel_mapping_invalidate(uint64_t first,uint64_t bytes)
+#endif
 {
     CHECK(host_if && !held_locks && g_stack_phase==STACK_RUNTIME);
     unsigned slot=(unsigned)((first-STACK_REGION_BASE)/STACK_SLOT_BYTES);
@@ -82,7 +90,8 @@ cpu_request_result_t kernel_mapping_invalidate(uint64_t first,uint64_t bytes)
     ++waits;
     cpu_request_result_t result={.status=wait_fail ? CPU_REQUEST_TIMEOUT : CPU_REQUEST_OK,
         .generation=++request_generation,.requested=0xffffff,.acknowledged=wait_fail ? 0x7fffff : 0xffffff,
-        .missing=wait_fail ? 0x800000 : 0};
+        .missing=wait_fail ? 0x800000 : 0,
+        .target_count=24,.ack_count=wait_fail ? 23 : 24,.missing_count=wait_fail ? 1 : 0};
     if (!wait_fail && v.state==STACK_RETIRING) blocks[i].ack=true;
     return result;
 }

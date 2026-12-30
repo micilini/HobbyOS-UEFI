@@ -4,6 +4,8 @@
 #include "irq_latency_time.h"
 
 #define IRQ_LATENCY_REFERENCE_POLL_LIMIT 2000000u
+#define IRQ_LATENCY_REFERENCE_PAUSES 16384u
+#define IRQ_LATENCY_REFERENCE_BATCH_LIMIT (IRQ_LATENCY_REFERENCE_POLL_LIMIT / IRQ_LATENCY_REFERENCE_PAUSES)
 #define IRQ_LATENCY_REFERENCE_TARGET_NS UINT64_C(20000000)
 
 bool irq_latency_read_capabilities(irq_latency_capabilities_t *out);

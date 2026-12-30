@@ -1,5 +1,6 @@
 #include "gop.h"
 #include "serial.h"
+#include "../../shared/boot_spinner.h"
 
 static EFI_GRAPHICS_OUTPUT_PROTOCOL *gop = NULL;
 static Framebuffer framebuffer;
@@ -73,6 +74,21 @@ static void gop_clear_screen_black()
         gop->Mode->Info->HorizontalResolution,
         gop->Mode->Info->VerticalResolution,
         0);
+}
+
+void gop_begin_handoff(void)
+{
+    static uint32_t tile[BOOT_SPINNER_SIZE * BOOT_SPINNER_SIZE];
+    uint32_t x, y;
+    if (!gop || !gop->Blt || !gop->Mode || !gop->Mode->Info ||
+        !boot_spinner_position(gop->Mode->Info->HorizontalResolution,
+                               gop->Mode->Info->VerticalResolution, &x, &y))
+        return;
+    gop_clear_screen_black();
+    boot_spinner_frame(tile, 0);
+    uefi_call_wrapper(gop->Blt, 10, gop,
+        (EFI_GRAPHICS_OUTPUT_BLT_PIXEL *)tile, EfiBltBufferToVideo,
+        0, 0, x, y, BOOT_SPINNER_SIZE, BOOT_SPINNER_SIZE, 0);
 }
 
 Framebuffer *get_framebuffer(BootInfo *boot_info)

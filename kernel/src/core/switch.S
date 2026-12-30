@@ -40,6 +40,10 @@ switch_context:
     ret
 
 thread_wrapper:
+#if defined(HOBBYOS_LOCK_VALIDATOR) && HOBBYOS_LOCK_VALIDATOR
+    mov rdi, 512
+    call lock_validator_irqs_enabling
+#endif
 #if defined(HOBBYOS_IRQ_LATENCY) && HOBBYOS_IRQ_LATENCY
     call irq_latency_enable
 #else

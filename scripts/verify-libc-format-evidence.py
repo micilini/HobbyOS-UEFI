@@ -79,12 +79,19 @@ def paging_diagnostics(source, direct=False):
         image=os.environ.get('HOBBYOS_VALIDATION_CONTRACT') in ('kernel-image-protection','guarded-kernel-stacks')
         counts={'init_paging':7,'paging_bootstrap_create':1,'paging_bootstrap_depart':1,'paging_bootstrap_retire':1}
         if image:counts.update(init_paging=8,paging_image_boot_check=1)
+        if image and __import__('tsc_current').enabled():
+            counts['paging_image_boot_check']=2
+            audit=functions.get('paging_image_boot_check','')
+            if not (audit.count('"[IMAGE_PROTECTION] OBSERVATION ')==1 and
+                    audit.count('"[IMAGE_PROTECTION] SCAN ')==1 and
+                    audit.count('serial_write_all(line);')==2):
+                return False
         return (source.count('ksnprintf(')==sum(counts.values()) and
             all(functions.get(name,'').count('ksnprintf(')==count for name,count in counts.items()) and
             body.count('ksnprintf(reason, sizeof(reason),')==3 and
             len(re.findall(r'\bksnprintf\s*\(\s*line\s*,\s*sizeof\s*\(\s*line\s*\)\s*,',body))==(5 if image else 4) and
             all(len(re.findall(r'\bksnprintf\s*\(\s*line\s*,\s*sizeof\s*\(\s*line\s*\)\s*,',
-                functions[name]))==1 for name in counts if name!='init_paging') and
+                functions[name]))==count for name,count in counts.items() if name!='init_paging') and
             all(body.count('"[RAM_MAP] '+name+' ')==1 for name in ('REJECT','CACHE_INPUT','INPUT_REGION','PRELOAD','ACTIVE')))
     return (source.count("ksnprintf(") == body.count("ksnprintf(") == 5 and
             body.count("ksnprintf(reason, sizeof(reason),") == 3 and
@@ -286,7 +293,7 @@ def verify_source(root, result, errors):
         successor = (os.environ.get('HOBBYOS_VALIDATION_CONTRACT') in ('owned-device-mapping','verified-ram-direct-map','low-address-isolation','kernel-image-protection','guarded-kernel-stacks') and
                      path_text == "scripts/verify-libc-format-evidence.py" and
                      row.get("sha256") == "5d5010938475c17ecff1bfdec514b4c4a9d91eb7475227aea02e733860f588b3")
-        if (os.environ.get('HOBBYOS_VALIDATION_CONTRACT') in ('verified-ram-direct-map','low-address-isolation','kernel-image-protection','guarded-kernel-stacks') and
+        if (not __import__('concurrency_current').enabled() and os.environ.get('HOBBYOS_VALIDATION_CONTRACT') in ('verified-ram-direct-map','low-address-isolation','kernel-image-protection','guarded-kernel-stacks') and
                 path_text == "scripts/verify-libc-format-evidence.py"):
             import direct_current
             anchor = direct_current.contract()['promoted_sources'][path_text]
@@ -294,6 +301,11 @@ def verify_source(root, result, errors):
         if successor:
             import device_current
             device_current.contract()
+        successor = successor or __import__('concurrency_current').formatter_capture_predecessor(
+            path_text, row.get('sha256'))
+        if path_text == 'scripts/verify-libc-format-evidence.py' and __import__('tsc_current').enabled():
+            anchor = __import__('tsc_current').contract()['promoted_sources'].get(path_text)
+            successor = successor or bool(anchor and row.get('sha256') == anchor['baseline_sha256'])
         if not checkout.is_file() or (sha256(checkout) != row.get("sha256") and not successor):
             errors.append(f"evidence belongs to another source: {path_text}")
     if set(by_path) != set(SOURCE_FILES):
@@ -1638,6 +1650,23 @@ def run_fixtures(output_dir):
             (direct and (paging_diagnostics(paging.replace('sizeof(line),', '319,', 1), True) or
                          paging_diagnostics(paging.replace('[RAM_MAP] PRELOAD ', '[RAM_MAP] OTHER ', 1), True)))):
         raise EvidenceError("paging diagnostic exact-function positive/negative invariant")
+    snapshot_controls = []
+    if direct and __import__('tsc_current').enabled():
+        audit = tlb_current.functions(paging)['paging_image_boot_check']
+        variants = {
+            'unbounded-observation': audit.replace('line,sizeof(line),', 'line,896,', 1),
+            'unbounded-scan': audit.replace('int n=ksnprintf(line,sizeof(line),', 'int n=ksnprintf(line,896,', 1),
+            'missing-observation': audit.replace('[IMAGE_PROTECTION] OBSERVATION ', '[IMAGE_PROTECTION] OTHER ', 1),
+            'missing-scan': audit.replace('[IMAGE_PROTECTION] SCAN ', '[IMAGE_PROTECTION] OTHER ', 1),
+            'missing-publication': audit.replace('serial_write_all(line);', '', 1),
+            'duplicate-publication': audit.replace('serial_write_all(line);', 'serial_write_all(line); serial_write_all(line);', 1),
+        }
+        for name, mutated in variants.items():
+            changed = paging.replace(audit, mutated, 1)
+            if mutated == audit or paging_diagnostics(changed, True):
+                raise EvidenceError('snapshot diagnostic control was not rejected: ' + name)
+            snapshot_controls.append({'name': name, 'status': 'NEGATIVE_DETECTED',
+                                      'source_sha256': hashlib.sha256(changed.encode()).hexdigest()})
     write_fixture(valid)
     valid_errors = verify_evidence(valid)
     records = [{"name": "valid", "expected": "PASS",
@@ -1853,6 +1882,7 @@ def run_fixtures(output_dir):
         "schema": 1,
         "valid_controls": 1,
         "negative_controls": len(fixtures),
+        "snapshot_diagnostic_controls": snapshot_controls,
         "records": records,
         "status": "PASS",
     }

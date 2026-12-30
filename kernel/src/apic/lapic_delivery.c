@@ -11,6 +11,7 @@ lapic_delivery_result_t lapic_delivery_encode(bool x2, uint32_t destination,
     switch (message) {
     case LAPIC_MESSAGE_FIXED:
         if (vector != INT_VECTOR_RUNTIME_RENDEZVOUS_WAKE &&
+            vector != INT_VECTOR_RESCHEDULE &&
             vector != INT_VECTOR_CPU_REQUEST && vector != INT_VECTOR_LEGACY_HALT)
             return LAPIC_DELIVERY_INVALID;
         low = 0x4000u | vector;

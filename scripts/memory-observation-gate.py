@@ -57,12 +57,27 @@ def run(evidence, subject, argv, environment=None):
     receipt = {'schema': 2, 'argv': [str(a) for a in argv], 'cwd': str(ROOT), 'start_utc': stamp(),
                'started_ns': time.monotonic_ns(), 'environment': environment or {},
                'build_input_sha256': E.identity(E.manifest()), 'harness_sha256': E.identity(E.manifest(harness=True))}
-    env = dict(os.environ, PYTHONDONTWRITEBYTECODE='1', **(environment or {}))
+    env = dict(os.environ, **(environment or {}))
+    env['PYTHONDONTWRITEBYTECODE'] = '1'
     with (attempt / 'stdout.log').open('w') as out:
         proc = subprocess.run(argv, cwd=ROOT, stdout=out, stderr=subprocess.STDOUT, env=env)
         out.flush(); os.fsync(out.fileno())
     receipt.update(exit_status=proc.returncode, end_utc=stamp(), finished_ns=time.monotonic_ns(), stdout_sha256=sha(attempt / 'stdout.log'))
     write(attempt / 'command.json', receipt)
+    if not proc.returncode and 'stack-check' in argv and __import__('concurrency_current').enabled():
+        role = subject.split('-stack',1)[0]
+        if role in ('measurement', 'control'):
+            specification = json.loads((ROOT/(str(__import__('tsc_current').workload_spec_path(ROOT)) if
+                __import__('tsc_current').enabled() else 'scripts/lock-workload-spec.json' if
+                __import__('lock_validator_current').enabled() else 'scripts/per-cpu-workload-spec.json' if
+                __import__('per_cpu_current').enabled() else 'scripts/concurrency-workload-spec.json')).read_text())
+            role = specification[role+'_candidate']
+        candidate = evidence/'candidates'/role
+        if (candidate/'kernel.elf').is_file():
+            E.require(sha(ROOT/'kernel.elf')==sha(candidate/'kernel.elf'), 'stack rebuild ELF differs from frozen candidate')
+            write(candidate/'stack-usage.json', {'files':{p.relative_to(ROOT).as_posix():p.read_text()
+                for p in (ROOT/'kernel').rglob('*.su')}, 'command_receipt':str(attempt/'command.json'),
+                'command_sha256':sha(attempt/'command.json'), 'elf_sha256':sha(ROOT/'kernel.elf')})
     print(json.dumps({'command': subject, 'exit_status': proc.returncode, 'attempt': str(attempt)}), flush=True)
     if proc.returncode: raise RuntimeError(f'{subject} failed; see {attempt}')
     return attempt
@@ -121,6 +136,8 @@ def save_candidate(directory, profile, inputs_before, build_attempts):
     info['build_receipt_sha256'] = E.identity(receipt)
     E.write(directory / 'candidate.json', info)
     E.verify_candidate(info, receipt)
+    import concurrency_current as functional
+    if functional.enabled(): functional.freeze_build_details(directory, profile)
     return info
 
 
@@ -282,8 +299,12 @@ def code_generation(directory):
         path = directory / (function + '.disassembly.txt')
         path.write_text(text)
         results[function] = sha(path)
-    E.write(directory / 'integrity-codegen.json', {'status': 'PASS', 'elf_sha256': sha(directory / 'kernel.elf'),
-            'undefined_symbols': [], 'disassembly': results})
+    result = {'status': 'PASS', 'elf_sha256': sha(directory / 'kernel.elf'),
+              'undefined_symbols': [], 'disassembly': results}
+    receipt = directory / 'integrity-codegen.json'
+    if __import__('concurrency_current').enabled() and receipt.exists():
+        E.require(json.loads(receipt.read_text()) == result, 'replayed integrity code generation differs')
+    else: E.write(receipt, result)
 
 
 def adopt_build(evidence, origin):
@@ -315,6 +336,26 @@ def adopt_build(evidence, origin):
     E.write(evidence / 'build.json', original)
 
 
+def equivalent_build_role(saved, expected):
+    """Compare assignments and source-checked defaults, retaining input receipts."""
+    def normalize(flags):
+        values = dict(flag.split('=', 1) for flag in flags)
+        E.require(len(values) == len(flags), 'ambiguous build role assignments')
+        for name in ('SELFTEST_AUTORUN', 'IRQ_LATENCY'):
+            E.require(re.search(r'^'+name+r'\s*\?=\s*0\s*$', (ROOT/'makefile').read_text(), re.M),
+                      'canonical build role default changed')
+            values.setdefault(name, os.environ.get(name, '0'))
+        if __import__('task_state_current').enabled():
+            source=(ROOT/'makefile').read_text()
+            E.require(re.search(r'^LOCK_VALIDATOR\s*\?=\s*\$\(DEBUG_ASSERT\)\s*$',source,re.M) and
+                      re.search(r'^DEBUG_ASSERT\s*\?=\s*1\s*$',source,re.M),
+                      'canonical validator role default changed')
+            debug=values.get('DEBUG_ASSERT',os.environ.get('DEBUG_ASSERT','1'))
+            values.setdefault('LOCK_VALIDATOR',os.environ.get('LOCK_VALIDATOR',debug))
+        return values
+    return normalize(saved) == normalize(expected)
+
+
 def build(evidence, run_host=True):
     run(evidence, 'deps-check', ['make', 'deps-check'])
     if run_host: host(evidence)
@@ -323,6 +364,26 @@ def build(evidence, run_host=True):
                         ('selftest', ['DEBUG_ASSERT=1', 'SELFTEST=1', 'SELFTEST_AUTORUN=0'])]:
         import irq_latency_current as observer
         flags += observer.build_flags(name)
+        directory = evidence / 'candidates' / name
+        if __import__('concurrency_current').enabled() and directory.exists():
+            identity = verify_local_candidate(directory)
+            saved = json.loads((directory / 'candidate.json').read_text())
+            E.require(equivalent_build_role(saved['profile'], flags), 'resumed candidate role differs')
+            stack = json.loads((directory / 'stack-usage.json').read_text())
+            receipt_path = Path(stack['command_receipt'])
+            E.require(sha(receipt_path) == stack['command_sha256'] and
+                      json.loads(receipt_path.read_text())['exit_status'] == 0 and
+                      'stack-check: PASS' in receipt_path.with_name('stdout.log').read_text(),
+                      'resumed candidate lacks successful stack evidence')
+            code_generation(directory)
+            if name != 'selftest': absent(directory, name == 'debug')
+            resumed = {'status': 'REPLAYED', 'candidate_id': identity,
+                'fresh_builds': 0, 'reason': 'Complete unchanged candidate replayed after a downstream harness correction.'}
+            prior = directory / 'build-resume.json'
+            if prior.exists():
+                E.require(json.loads(prior.read_text()) == resumed, 'resumed build receipt changed')
+            else: write(prior, resumed)
+            continue
         inputs_before = E.identity(E.manifest())
         attempts = [run(evidence, name + '-clean', ['make', 'clean'])]
         if name == 'production':
@@ -335,7 +396,11 @@ def build(evidence, run_host=True):
         code_generation(directory)
         if name != 'selftest': write(directory / 'absence.json', absent(directory, name == 'debug'))
         run(evidence, name + '-stack', ['make', 'stack-check', 'JOBS=4', *flags])
-    write(evidence / 'build.json', {'status': 'PASS', 'candidates': ['debug', 'production', 'selftest']})
+    result = {'status': 'PASS', 'candidates': ['debug', 'production', 'selftest']}
+    receipt = evidence / 'build.json'
+    if __import__('concurrency_current').enabled() and receipt.exists():
+        E.require(json.loads(receipt.read_text()) == result, 'replayed build role inventory differs')
+    else: write(receipt, result)
 
 
 def runtime_command_arguments(commands, scope, serial_backend):
@@ -376,6 +441,9 @@ def runtime(evidence, baseline=False, nx_disabled=False, candidate=None, validat
         if start_path.name.endswith('.result.json'): continue
         start = json.loads(start_path.read_text())
         finish = json.loads(start_path.with_suffix('.result.json').read_text())
+        import concurrency_current as functional
+        finish = functional.replay_attempt(evidence,start_path,finish,
+            validation or (lambda p: verifier.verify_run(p/'qemu-serial.log')),publish=True)
         E.require(start['candidate_id'] == candidate_id and finish['start_sha256'] == sha(start_path),
                   'resumed attempt candidate or start receipt differs')
         attempt = dict(start, status=finish['status'], finished_ns=finish['finished_ns'],
@@ -413,9 +481,13 @@ def runtime(evidence, baseline=False, nx_disabled=False, candidate=None, validat
             E.write(start_path, start)
             finish = {'start_sha256': sha(start_path), 'status': 'FAIL'}
             try:
+                environment = None
+                if scope == 'tlb-matrix' and profile == 'q35-tcg-smp2' and __import__('timer_bases_current').enabled():
+                    import timer_emulator
+                    environment = timer_emulator.environment(evidence, E, candidate_id, commands, repeat, sequence)
                 run(evidence, name, ['python3', 'scripts/memory-qemu.py', '--evidence', str(directory),
                     '--candidate', str(candidate), '--machine', machine, '--accel', accel, '--smp', str(smp),
-                    '--control-profile', control_profile, *command_args])
+                    '--control-profile', control_profile, *command_args], environment)
                 validated = verifier.verify_run(directory / 'qemu-serial.log')
                 if validation is not None: validation(directory)
                 validated['path'] = relative

@@ -454,8 +454,22 @@ def main() -> int:
                             default="physical")
     candidate_parser = subparsers.add_parser("candidate")
     candidate_parser.add_argument("directory", type=pathlib.Path)
+    for parser_ in (log_parser, candidate_parser):
+        parser_.add_argument("--schema-version", type=int, choices=(1, 2), default=1)
+        parser_.add_argument("--source-id", help="Expected frozen source ID for schema 2")
     subparsers.add_parser("fixtures")
     args = parser.parse_args()
+    if getattr(args, "schema_version", 1) == 2:
+        import bare_metal_v2
+        try:
+            bare_metal_v2.main(args)
+        except (ValueError, OSError, RuntimeError, KeyError, TypeError, IndexError,
+                OverflowError, subprocess.SubprocessError) as error:
+            print(f"[BARE_METAL][VERIFY] FAIL schema=2 detail={error}", file=sys.stderr)
+            return 1
+        return 0
+    if getattr(args, "source_id", None) is not None:
+        parser.error("--source-id requires --schema-version 2")
     try:
         if args.command == "log":
             require(args.serial.is_file(), "SERIAL_MISSING", str(args.serial))

@@ -18,7 +18,12 @@ REQUIRED={'traversal','duplicate-destination','conflicting-reference','unlisted-
           'hash-substitution','logical-expansion','chunk-expansion','unknown-type','wrong-mode',
           'unconsumed-object','source-substitution','inside-extraction','existing-scratch','ancestor-symlink',
           'compressed-expansion','compressed-codec','whole-history-selection','unbound-dependency',
-          'archive-expansion','archive-mode','scratch-exhaustion'}
+          'archive-expansion','archive-mode','scratch-exhaustion','privileged-input-mode',
+          'group-mode-outside-source','source-mode-substitution','world-writable-source',
+          'history-wrong-role','history-nested-script','history-binary',
+          'history-mode-substitution','history-privileged','history-world-writable'}
+LEGACY_REQUIRED=REQUIRED-{'history-wrong-role','history-nested-script','history-binary',
+                          'history-mode-substitution','history-privileged','history-world-writable'}
 
 def run(output):
     output=Path(output);output.mkdir(parents=True,exist_ok=False);cases=[]
@@ -38,11 +43,38 @@ def run(output):
         store.add(original,'evidence/alias.log','current-raw',['byte-replay'])
         store.add(second,'evidence/cumulative.log','current-raw',['byte-replay'])
         store.add(source,'baseline-source/input.txt','prior-source',['source-tree'])
+        private_inputs=[]
+        for permissions in (0o444,0o640,0o700):
+            private=root/('private-'+oct(permissions));private.write_text('Literal mode '+oct(permissions)+'\n')
+            os.chmod(private,permissions)
+            name='evidence/'+private.name
+            store.add(private,name,'private-native-input',['mode-replay'])
+            private_inputs.append((private,name,permissions))
+        for permissions in (0o664,0o775):
+            captured=root/('captured-source-'+oct(permissions))
+            captured.write_text('Literal native source mode '+oct(permissions)+'\n')
+            os.chmod(captured,permissions)
+            name='evidence/current-campaign/regression-attempts/native/evidence/source/'+captured.name
+            store.add(captured,name,'native-source-snapshot',['mode-replay'])
+            private_inputs.append((captured,name,permissions))
+        for role in ('installed-consumer-history','installed-lock-progress-consumers'):
+            for permissions,suffix in ((0o664,'.py'),(0o775,'.sh')):
+                captured=root/(role+suffix)
+                captured.write_text(role+' literal historical consumer mode '+oct(permissions)+'\n')
+                os.chmod(captured,permissions)
+                name='preservation/planning/'+role+'/scripts/consumer'+suffix
+                store.add(captured,name,'historical-consumer-source',['mode-replay'])
+                private_inputs.append((captured,name,permissions))
         store.finish([]);pristine=json.loads((package/'transport-manifest.json').read_text())
         R.materialize(package,root/'restored')
         E.require((root/'restored/evidence/original.log').read_bytes()==original.read_bytes() and
                   (root/'restored/evidence/cumulative.log').read_bytes()==second.read_bytes(),
                   'positive lossless byte reconstruction failed')
+        for private,name,permissions in private_inputs:
+            restored=root/'restored'/name
+            E.require(restored.read_bytes()==private.read_bytes() and
+                      stat.S_IMODE(restored.stat().st_mode)==permissions,
+                      'private native input permissions changed')
         def manifest(value):
             (package/'transport-manifest.json').write_bytes(E.canonical(value))
             (package/'content-selection.json').write_bytes(E.canonical({'schema':2,'manifest':'transport-manifest.json',
@@ -55,8 +87,42 @@ def run(output):
             cases.append({'name':name,'synthetic':True,'expected_boundary':reason,'actual_reason':actual.replace(str(root),'<SCRATCH>'),
                           'exit_status':1})
         selected=copy.deepcopy(pristine)
+        privileged=root/'privileged-input';privileged.write_text('Rejected mode\n');os.chmod(privileged,0o4755)
+        reject('privileged-input-mode','transport input mode',lambda:store.add(
+            privileged,'evidence/privileged','invalid-permissions',['negative']))
+        group_source=root/'captured-source-0o664'
+        reject('group-mode-outside-source','transport input mode',lambda:store.add(
+            group_source,'evidence/unclassified-source','invalid-permissions',['negative']))
+        world_source=root/'world-source';world_source.write_text('Rejected source mode\n')
+        os.chmod(world_source,0o666)
+        reject('world-writable-source','transport input mode',lambda:store.add(
+            world_source,'evidence/current-campaign/regression-attempts/native/evidence/source/world.c',
+            'native-source-snapshot',['negative']))
+        changed_mode=copy.deepcopy(pristine)
+        mode_row=next(r for r in changed_mode['raw'] if r['os_permissions']==0o775)
+        mode_row['os_permissions']=0o664
+        manifest(changed_mode)
+        reject('source-mode-substitution','transport mode/size limit',lambda:R.validate(package))
+        manifest(pristine)
+        history_prefix='preservation/planning/installed-consumer-history/scripts/'
+        for name,destination in (
+            ('history-wrong-role','preservation/planning/unclassified/scripts/consumer.py'),
+            ('history-nested-script',history_prefix+'nested/consumer.py'),
+            ('history-binary',history_prefix+'kernel.elf')):
+            reject(name,'transport input mode',lambda destination=destination:store.add(
+                group_source,destination,'invalid-history-role',['negative']))
+        for name,rejected_input in (('history-privileged',privileged),
+                                    ('history-world-writable',world_source)):
+            reject(name,'transport input mode',lambda rejected_input=rejected_input:store.add(
+                rejected_input,history_prefix+'consumer.py','invalid-history-mode',['negative']))
+        changed_mode=copy.deepcopy(pristine)
+        mode_row=next(r for r in changed_mode['raw'] if r['path']==history_prefix+'consumer.sh')
+        mode_row['os_permissions']=0o664
+        manifest(changed_mode)
+        reject('history-mode-substitution','transport mode/size limit',lambda:R.validate(package))
+        manifest(pristine)
         for row in selected['raw']:
-            if row['path'].startswith('evidence/'):
+            if row['path'].startswith('evidence/') and not row['path'].startswith('evidence/current-campaign/'):
                 row['path']=row['path'].replace('evidence/','evidence/current-campaign/',1)
         R.selection_audit(selected)
         historical=copy.deepcopy(selected);historical['raw'][0]['path']='evidence/retired/entire-campaign/capture.log'
@@ -116,17 +182,79 @@ def run(output):
         E.require(sum(g['attributed_stored_chunk_bytes'] for g in report['purpose_groups'].values())==
                   sum(p.stat().st_size for p in (package/'objects').iterdir()),
                   'stored group attribution duplicates or omits bytes')
-    value={'schema':1,'status':'PASS','positive':['exact-bytes','current-source-direct','whole-file-dedup','prefix-chunks','immutable-originals',
-           'small-synthetic-payload-retained','full-vm-image-local','nonoverlapping-size-attribution'],
+    value={'schema':2,'status':'PASS','positive':['exact-bytes','current-source-direct','whole-file-dedup','prefix-chunks','immutable-originals',
+           'small-synthetic-payload-retained','full-vm-image-local','nonoverlapping-size-attribution',
+           'literal-private-input-modes','literal-native-source-modes',
+           'literal-historical-consumer-source-modes'],
            'cases':cases}
+    legacy=copy.deepcopy(value);legacy['schema']=1
+    legacy['cases']=[row for row in legacy['cases'] if row['name'] in LEGACY_REQUIRED]
+    legacy['positive'].remove('literal-historical-consumer-source-modes')
+    verify(legacy)
     verify(value);E.write(output/'results.json',value);return value
 
 def verify(value):
-    E.require(value['status']=='PASS' and len(value['cases'])==len(REQUIRED) and
-              {r['name'] for r in value['cases']}==REQUIRED,'transport fixture coverage')
+    # Historical reports retain the original population. New source-mode
+    # controls require their own schema and do not relabel old executions.
+    required={1:LEGACY_REQUIRED,2:REQUIRED}.get(value.get('schema'))
+    E.require(required is not None and value['status']=='PASS' and
+              len(value['cases'])==len(required) and
+              {r['name'] for r in value['cases']}==required,'transport fixture coverage')
     for row in value['cases']:
         E.require(row['synthetic'] and row['exit_status']==1 and row['expected_boundary'] in row['actual_reason'],
                   'transport fixture wrong boundary')
+
+
+
+def compiler_source_modes():
+    """Exercise literal modes for the four retained compiler-failure sources."""
+    paths={
+        'kernel/src/memory/image_walk.c':0o664,
+        'kernel/src/memory/image_walk.h':0o664,
+        'scripts/memory-current-regression.py':0o664,
+        'scripts/test-panic-lock-contention.sh':0o775,
+    }
+    prefix='preservation/panic-production-ice-original/'
+    negatives=[]
+    with tempfile.TemporaryDirectory(prefix='compiler-source-mode-controls-') as temporary:
+        root=Path(temporary);package=root/'package';(package/'source').mkdir(parents=True)
+        current=package/'source/input.txt';current.write_text('Direct source.\n')
+        E.write(package/'source-manifest.json',{'files':[{'path':'input.txt',
+            'size':current.stat().st_size,'sha256':E.sha(current),'mode':'100644'}]})
+        store=R.Store(package);inputs=[]
+        for index,(name,mode) in enumerate(paths.items()):
+            source=root/('source-'+str(index));source.write_text('Retained source fixture '+name+'\n')
+            os.chmod(source,mode);store.add(source,prefix+name,'compiler-source-fixture',['literal-mode-replay'])
+            inputs.append((source,prefix+name,mode))
+        cases=[('unknown-script',0o775,prefix+'scripts/unknown.sh'),
+            ('unknown-core-source',0o664,prefix+'kernel/src/memory/unknown.c'),
+            ('nested-script',0o664,prefix+'scripts/nested/memory-current-regression.py'),
+            ('other-history-role',0o664,'preservation/other-history/scripts/memory-current-regression.py'),
+            ('binary-in-history',0o664,prefix+'kernel.elf'),
+            ('executable-c-source',0o775,prefix+'kernel/src/memory/image_walk.c'),
+            ('changed-shell-mode',0o664,prefix+'scripts/test-panic-lock-contention.sh'),
+            ('privileged-source',0o4664,prefix+'kernel/src/memory/image_walk.c'),
+            ('world-writable-source',0o666,prefix+'kernel/src/memory/image_walk.c')]
+        bad=root/'rejected-source';bad.write_text('Never selected.\n')
+        for name,mode,destination in cases:
+            os.chmod(bad,mode)
+            try:store.add(bad,destination,'rejected-mode-fixture',['literal-mode-replay'])
+            except ValueError as error:
+                E.require(str(error)=='transport input mode','compiler source unrelated rejection: '+name)
+            else:raise ValueError('compiler source mode accepted: '+name)
+            negatives.append(dict(name=name,reason='transport input mode'))
+        for name,mode in paths.items():
+            E.require(not R.supported_input_mode(mode,prefix+name,mode^0o010),
+                      'compiler source original mode substitution accepted')
+            negatives.append(dict(name='original-mode:'+name,reason='literal origin mode differs'))
+        store.finish([]);restored=root/'restored';R.materialize(package,restored)
+        for source,name,mode in inputs:
+            target=restored/name
+            E.require(target.read_bytes()==source.read_bytes() and
+                stat.S_IMODE(target.stat().st_mode)==mode,'compiler source bytes/mode changed')
+    return dict(schema=1,status='PASS',positive=4,negative=negatives,
+        transport_sha256=E.sha(Path(R.__file__)),new_guest_boots=0,
+        authority='Actual transport store, validator and reconstruction with synthetic source fixtures. No compiler, kernel or VM execution.')
 
 if __name__=='__main__':
     p=argparse.ArgumentParser(description=__doc__);p.add_argument('--output',type=Path,required=True)

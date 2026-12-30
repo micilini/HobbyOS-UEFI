@@ -1,4 +1,5 @@
 #include "pci.h"
+#include "pci_dma.h"
 #include "pci_descriptors.h"
 #include "../memory/mmio_mapping.h"
 #include "../memory/physical_translation.h"
@@ -75,6 +76,23 @@ static void pci_progress(const char *stage, const char *detail)
     *p++ = '\n';
     *p = 0;
     serial_write_all(line);
+}
+
+bool pci_dma_prepare_coherent(uint64_t device_addr)
+{
+    pci_dma_coherence_t state;
+    if (!pci_dma_require_snoop(pci_pointer(device_addr, 256), 256, &state)) return false;
+    char line[160];
+    char *p = pci_progress_append_text(line, "[PCI][DMA] policy=coherent-snooped capability=");
+    p = pci_progress_append_u64(p, state.capability);
+    p = pci_progress_append_text(p, " before=");
+    p = pci_progress_append_u64(p, state.before);
+    p = pci_progress_append_text(p, " after=");
+    p = pci_progress_append_u64(p, state.after);
+    p = pci_progress_append_text(p, " status=PASS\n");
+    *p = 0;
+    serial_write_all(line);
+    return true;
 }
 
 static inline void outl(uint16_t port, uint32_t val)

@@ -36,10 +36,11 @@ pvclock_status_t pvclock_interpolate(const pvclock_page_t *page,
     return PVCLOCK_OK;
 }
 
-pvclock_status_t pvclock_snapshot(const volatile pvclock_page_t *page,
+pvclock_status_t pvclock_snapshot(volatile pvclock_page_t *page,
                                   pvclock_sample_t *out)
 {
     if (!page || !out) return PVCLOCK_INVALID;
+    bool stopped = false;
     for (unsigned attempt = 0; attempt < PVCLOCK_SNAPSHOT_ATTEMPTS; ++attempt) {
         uint32_t first = __atomic_load_n(&page->version, __ATOMIC_ACQUIRE);
         if (!first || (first & 1)) continue;
@@ -54,10 +55,19 @@ pvclock_status_t pvclock_snapshot(const volatile pvclock_page_t *page,
         if (__atomic_load_n(&page->version, __ATOMIC_ACQUIRE) != first) continue;
         uint64_t ns;
         pvclock_status_t status = pvclock_interpolate(&copy, tsc, &ns);
+        if (status == PVCLOCK_STOPPED) {
+            /* KVM's host-pause notification is guest-acknowledged. Preserve
+               other flag bits and obtain a fresh versioned sample afterward.
+               This does not reset the controller's clock validity history. */
+            __atomic_fetch_and(&page->flags, (uint8_t)~PVCLOCK_FLAG_STOPPED,
+                               __ATOMIC_ACQ_REL);
+            stopped = true;
+            continue;
+        }
         if (status != PVCLOCK_OK) return status;
         *out = (pvclock_sample_t){.tsc=tsc,.ns=ns,.version=first,
             .multiplier=copy.multiplier,.shift=copy.shift,.flags=copy.flags,
-            .retries=attempt};
+            .retries=attempt,.stopped=stopped};
         return PVCLOCK_OK;
     }
     return PVCLOCK_BUSY;
@@ -146,4 +156,61 @@ bool pvclock_reference_rate(const pvclock_reference_t *a,
         b->ns-a->ns<=UINT64_C(100000000) &&
         a->after.ns-a->before.ns<=UINT64_C(100000) &&
         b->after.ns-b->before.ns<=UINT64_C(100000);
+}
+
+pvclock_reference_status_t pvclock_reference_classify(
+    const pvclock_reference_t *a, const pvclock_reference_t *b)
+{
+    if (pvclock_reference_drift(a,b)) return PVCLOCK_REFERENCE_ACCEPTED;
+    int64_t lo,hi;
+    if (!pvclock_reference_bounds(a,&lo,&hi) ||
+        !pvclock_reference_bounds(b,&lo,&hi) || a->mode!=b->mode ||
+        a->period_fs!=b->period_fs || b->ticks<=a->ticks ||
+        b->ns<=a->ns || b->before.ns<=a->after.ns ||
+        b->before.tsc<=a->after.tsc ||
+        a->before.multiplier!=b->before.multiplier || a->before.shift!=b->before.shift)
+        return PVCLOCK_REFERENCE_INVALID;
+    uint64_t delta=b->ns-a->ns;
+    uint64_t uncertainty=2*((a->period_fs+999999)/1000000);
+    if (delta<=uncertainty) return PVCLOCK_REFERENCE_INVALID;
+    const uint64_t divisor=1000000u/PVCLOCK_RATE_PPM;
+    uint64_t high=delta+uncertainty,low=delta-uncertainty;
+    uint64_t lower=high-high/divisor,upper=low+low/divisor;
+    uint64_t minimum=b->before.ns-a->after.ns;
+    uint64_t maximum=b->after.ns-a->before.ns;
+    /* Overlap is not acceptance. It only permits another bounded acquisition
+       against the same last accepted reference; no endpoint is narrowed. */
+    return lower<=upper && maximum>=lower && minimum<=upper
+        ? PVCLOCK_REFERENCE_UNCERTAIN : PVCLOCK_REFERENCE_MISMATCH;
+}
+
+bool pvclock_reference_resume(const pvclock_reference_t *a,
+                              const pvclock_reference_t *b)
+{
+    int64_t lower, upper, current_lower, current_upper;
+    if (!a || !b || !pvclock_reference_bounds(a,&lower,&upper) ||
+        !pvclock_reference_bounds(b,&current_lower,&current_upper) ||
+        a->mode != b->mode || a->period_fs != b->period_fs ||
+        b->ticks <= a->ticks || b->ns <= a->ns ||
+        b->before.ns <= a->after.ns || b->before.tsc <= a->after.tsc ||
+        a->before.multiplier != b->before.multiplier ||
+        a->before.shift != b->before.shift)
+        return false;
+    /* A notified suspension stops HPET and pvclock at different boundaries.
+       Their relative phase across that interval is not a running-rate test.
+       Neither may advance faster than the already qualified local counter;
+       the next running-rate interval starts with this fresh reference. */
+    pvclock_page_t elapsed = {.version=a->before.version,
+        .tsc_anchor=a->before.tsc,.multiplier=a->before.multiplier,
+        .shift=a->before.shift,.flags=PVCLOCK_FLAG_STABLE};
+    uint64_t duration;
+    if (pvclock_interpolate(&elapsed,b->after.tsc,&duration)!=PVCLOCK_OK)
+        return false;
+    const uint64_t divisor=1000000u/PVCLOCK_RATE_PPM;
+    uint64_t reserve=duration/divisor+(duration%divisor!=0);
+    uint64_t uncertainty=2*((a->period_fs+999999)/1000000);
+    if (duration>UINT64_MAX-reserve || duration+reserve>UINT64_MAX-uncertainty)
+        return false;
+    uint64_t maximum=duration+reserve+uncertainty;
+    return b->after.ns-a->before.ns<=maximum && b->ns-a->ns<=maximum;
 }

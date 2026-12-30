@@ -23,6 +23,9 @@ uint64_t clock_monotonic_ns(void)
 void irq_stats_record(uint8_t vector) { CHECK(vector==INT_VECTOR_LAPIC_TIMER); }
 void lapic_timer_record_irq_at(uint64_t now) { CHECK(now==123456); }
 bool smp_current_cpu_slot(cpu_slot_t *slot) { *slot=host_cpu;return true; }
+/* Current accessor boundary; historical lookup fixtures remain explicit. */
+bool cpu_local_current_slot(cpu_slot_t *out) { return smp_current_cpu_slot(out); }
+
 cpu_slot_t smp_bsp_cpu_slot(void) { return 0; }
 void timer_clockevent_on_lapic_tick(cpu_slot_t slot,uint64_t now)
 {

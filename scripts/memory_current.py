@@ -55,7 +55,8 @@ def source_manifest(path, root=ROOT):
         actual = E.sha(root / name)
         if actual == digest: continue
         E.require(name in contract['allowed_paths'] and name not in linked and
-                  (name.startswith(('scripts/', 'docs/memory/')) or name == 'docs/foundation/validation-policy.md'),
+                  (name.startswith(('scripts/', 'docs/memory/')) or name == 'docs/foundation/validation-policy.md' or
+                   (__import__('concurrency_current').enabled() and name.startswith('docs/concurrency/'))),
                   'current linked/protected source drift: ' + name)
         revisions.append({'path': name, 'captured_sha256': digest, 'replay_sha256': actual})
     E.require(seen, 'current source anchors empty')

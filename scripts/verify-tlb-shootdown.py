@@ -9,6 +9,7 @@ import struct
 import sys
 import zlib
 import memory_evidence as E
+import device_cache_current as CACHE
 import kernel_image_current as WX
 import stack_current as STACK
 import request_local_cycles as CYCLES
@@ -112,8 +113,8 @@ def verify_service_sequence(services,topology,root,first,last):
         E.require(n(row,'sent')&~targets==0 and n(row,'notifications')==n(row,'sent').bit_count() and
             n(row,'elapsed_ns')<1000000000,'TLB service notification/deadline')
         operation,mapping=n(row,'operation'),n(row,'mapping')
-        E.require(mapping in (0,1) and operation in (1,2,3,4) and
-            (operation not in (2,4) or mapping==0) and (operation!=3 or mapping==1),'TLB service operation/domain')
+        E.require(mapping in (0,1) and operation in ((1,2,3,4,5) if CACHE.enabled() else (1,2,3,4)) and
+            (operation not in (2,4) or mapping==0) and (operation not in (3,5) or mapping==1),'TLB service operation/domain')
         if operation==4:
             E.require(all(n(row,k)==0 for k in ('first','last','pages','strategy')),'TLB protection interval')
         else:
@@ -121,6 +122,8 @@ def verify_service_sequence(services,topology,root,first,last):
             E.require(pages>0 and begin%4096==0 and end==begin+(pages-1)*4096 and
                 n(row,'strategy')==(1 if pages<=64 else 2),'TLB service normalized interval')
             E.require(operation!=3 or (begin==end==0 and pages==1),'TLB cache interval')
+            E.require(operation!=5 or (begin>=0xffff800000000000 and pages<=64),
+                      'TLB cache range linear operand/bound')
     return dict(first=first,last=last,count=len(services),notifications=sum(n(r,'notifications') for r in services))
 
 def verify_tlb(lines,topology,root,actual_x2,previous_generation=0,*,timing_contract=None):
@@ -209,7 +212,7 @@ def verify_tlb(lines,topology,root,actual_x2,previous_generation=0,*,timing_cont
             E.require(n(service,'sent')&~targets==0 and n(service,'notifications')==n(service,'sent').bit_count() and
                       n(service,'elapsed_ns')<1000000000, 'TLB service notification/deadline')
             operation=n(service,'operation'); mapping=n(service,'mapping')
-            E.require(mapping in (0,1) and operation in ((1,2,3,4) if WX.enabled() else (1,2,3)), 'TLB service operation/domain')
+            E.require(mapping in (0,1) and operation in ((1,2,3,4,5) if CACHE.enabled() else (1,2,3,4) if WX.enabled() else (1,2,3)), 'TLB service operation/domain')
             if generation in generations:
                 request=requests[generations[generation]]
                 E.require(before<generation<=after and mapping==0 and
@@ -222,7 +225,7 @@ def verify_tlb(lines,topology,root,actual_x2,previous_generation=0,*,timing_cont
                     E.require(mapping==0 and generation<=before and all(n(service,k)==0 for k in ('first','last','pages','strategy')),
                         'TLB invalid fixed protection service interval')
                     continue
-                E.require(mapping==1 and operation in (1,3), 'TLB unexplained service generation')
+                E.require(mapping==1 and operation in ((1,3,5) if CACHE.enabled() else (1,3)), 'TLB unexplained service generation')
                 pages=n(service,'pages'); first=n(service,'first'); last=n(service,'last')
                 E.require(pages>0 and not first%4096 and last==first+(pages-1)*4096 and
                           n(service,'strategy')==(1 if pages<=64 else 2), 'TLB maintenance normalized interval')
@@ -351,6 +354,49 @@ def trace_blocks(directory):
     E.require(start==len(raw) and blocks,'TLB debug-console trace incomplete')
     return blocks
 
+def image_export_observations(serial_segment,data):
+    """Bind current staged exports to the unchanged accepted trace rows."""
+    fields=('schema invocation stage status attempts first_status first_stage first_reason consistency '
+            'root expected_root epoch_before epoch_after owner generation sequence_before sequence_after '
+            'last_status last_reason leaves owners capacity').split()
+    records=[]
+    for line in serial_segment:
+        if not line.startswith('[IMAGE_EXPORT]'):continue
+        parts=line.split()
+        E.require(parts[0]=='[IMAGE_EXPORT][OBSERVATION]' and len(parts)==len(fields)+1,
+                  'IMAGE_EXPORT_RECORD_FORMAT')
+        values={}
+        for key,token in zip(fields,parts[1:]):
+            prefix=key+'=';E.require(token.startswith(prefix),'IMAGE_EXPORT_RECORD_FORMAT')
+            raw=token[len(prefix):]
+            E.require(re.fullmatch(r'0x[0-9a-f]+' if key in ('root','expected_root') else r'[0-9]+',raw),
+                      'IMAGE_EXPORT_RECORD_FORMAT')
+            values[key]=int(raw,16 if key in ('root','expected_root') else 10)
+        E.require(values['schema']==1 and values['status']==0 and values['last_status']==0 and
+                  values['last_reason']==0 and values['capacity']==0 and 1<=values['attempts']<=4,
+                  'IMAGE_EXPORT_COMPLETE_CAPTURE')
+        if values['attempts']==1:
+            E.require(values['first_reason']==values['first_status']==values['consistency']==0,
+                      'IMAGE_EXPORT_FIRST_CAUSE')
+        else:
+            E.require(values['first_status']==1 and 1<=values['first_reason']<=21 and
+                      (values['first_reason']==4 or values['consistency'] in (5,6,7,8)),
+                      'IMAGE_EXPORT_FIRST_CAUSE')
+        records.append(values)
+    cpus=n(data['BEGIN'][0],'cpus')
+    E.require(cpus>0,'IMAGE_EXPORT_CPU_POPULATION')
+    expected_stages=[0,1,2] if cpus>1 else [0,2]
+    E.require([r['stage'] for r in records]==expected_stages,'IMAGE_EXPORT_STAGE_POPULATION')
+    invocation=n(data['BEGIN'][0],'invocation')
+    for row in records:
+        stage=row['stage']
+        E.require(row['invocation']==invocation and
+                  row['leaves']==sum(n(r,'stage')==stage for r in data['RIGHTS']) and
+                  row['owners']==sum(n(r,'stage')==stage for r in data['STACK']) and
+                  0<row['leaves']<=8192 and 0<row['owners']<=1665,
+                  'IMAGE_EXPORT_TRACE_RECONCILIATION')
+    return records
+
 def bind_trace(serial_segment,raw,proof_policy=None):
     E.require(proof_policy in (None,'immutable-tlb-proof-v2'),'unknown TLB proof policy')
     receipts=[line for line in serial_segment if line.startswith('[TLB_TRACE]')]
@@ -366,7 +412,15 @@ def bind_trace(serial_segment,raw,proof_policy=None):
     lines=raw.decode('ascii').splitlines();data=rows(lines)
     E.require(len(data['BEGIN'])==1 and n(data['BEGIN'][0],'invocation')==int(match[1]),
               'TLB trace invocation mismatch')
+    if __import__('runqueue_current').enabled():image_export_observations(serial_segment,data)
     return lines
+
+def candidate_timing_contract(directory):
+    candidate=json.loads((directory/'candidate.json').read_text())
+    local_inputs=[r for r in candidate['build_inputs']['files'] if r['path']=='kernel/src/smp/cpu_request_timing.h']
+    E.require(len(local_inputs)<=1,'TLB source timing identity')
+    if local_inputs:E.require(local_inputs[0]['sha256']==E.sha(ROOT/'kernel/src/smp/cpu_request_timing.h'),'TLB current cycle source mismatch')
+    return CYCLES.CONTRACT if local_inputs else None
 
 def verify_run(directory):
     policy=module('verify-cpu-control-state');base=policy.verify_run(directory)
@@ -376,11 +430,7 @@ def verify_run(directory):
         if match:topology[int(match[1])]=(int(match[2]),match[3])
     modes=[line for line in lines if re.fullmatch(r'\[LAPIC\] System using X2?APIC',line)]
     E.require(len(modes)==1,'TLB actual APIC mode unavailable')
-    candidate=json.loads((directory/'candidate.json').read_text())
-    local_inputs=[r for r in candidate['build_inputs']['files'] if r['path']=='kernel/src/smp/cpu_request_timing.h']
-    E.require(len(local_inputs)<=1,'TLB source timing identity')
-    timing_contract=CYCLES.CONTRACT if local_inputs else None
-    if local_inputs:E.require(local_inputs[0]['sha256']==E.sha(ROOT/'kernel/src/smp/cpu_request_timing.h'),'TLB current cycle source mismatch')
+    timing_contract=candidate_timing_contract(directory)
     observed=policy.observation();previous=0;workloads=[]
     blocks=[] if base['observation'].get('production') else trace_blocks(directory)
     for line in (directory/'framed.jsonl').read_text().splitlines():
@@ -430,6 +480,16 @@ def production_payload(strings):
     for text in ('[TLB]', '[TLB_TRACE]', '[TLB_FAILURE]', 'tlbtest',
                  'context-failure', 'delayed-response'):
         E.require(text not in strings,'TLB production test marker present: '+text)
+
+def context_assertion_site(fields):
+    """Bind the current terminal guard to its real producer callsite."""
+    source=ROOT/'kernel/src/smp/cpu_request.c'
+    sites=[number for number,line in enumerate(source.read_text().splitlines(),1)
+           if re.fullmatch(r'\s*KBUG_ON\(!context\);\s*',line)]
+    E.require(len(sites)==1 and n(fields,'line')==sites[0],
+              'context assertion source line')
+    return {'path':source.relative_to(ROOT).as_posix(),'line':sites[0],'sha256':E.sha(source)}
+
 
 def failure_records(directory,lines,ends,topology,commands,kind,result):
     O=module('verify-memory-observation');P=module('verify-cpu-control-state')
@@ -485,6 +545,7 @@ def failure_records(directory,lines,ends,topology,commands,kind,result):
     for key,text in [('file','kernel/src/smp/cpu_request.c'),('expression','!context')]:
         E.require(fields[key+'_hex']==text.encode().hex() and n(fields,key+'_bytes')==len(text) and
                   n(fields,key+'_valid')==1 and n(fields,key+'_truncated')==0,'context assertion callsite')
+    if __import__('per_cpu_current').enabled():context_assertion_site(fields)
     slot=n(fields,'cpu_slot');cpu=n(fields,'cpu_id')
     E.require(slot in topology and topology[slot][0]==cpu and all(n(fields,k)==1 for k in
               ('cpu_valid','slot_valid','task_valid')) and n(fields,'task_id')>0 and n(fields,'task_generation')>0,

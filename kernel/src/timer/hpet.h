@@ -141,6 +141,11 @@ hpet_split_result_t hpet_counter64_combine(uint32_t high_before,
                                             uint32_t high_after,
                                             uint64_t *out);
 bool hpet_read_counter_sample(hpet_counter_sample_t *out);
+/* Requires the native reader's Intel TSC/SSE2 capability check. The endpoints
+ * bracket the successful low read; both high reads still validate its epoch.
+ * The 32-bit extension is deliberately unsupported by this lock-free path. */
+bool hpet_read_counter_tsc_bracket(hpet_counter_sample_t *out,
+                                   uint64_t *before, uint64_t *after);
 void hpet_counter_stats_snapshot(hpet_counter_stats_t *out);
 void hpet_counter_test_stats_reset(void);
 uint64_t hpet_read_counter(void);

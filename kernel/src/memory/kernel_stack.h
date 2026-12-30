@@ -4,6 +4,18 @@
 
 /* These handles own stacks, never arbitrary virtual ranges or caller sizes. */
 bool kernel_stack_acquire(stack_handle_t *handle, void **base);
+#ifdef HOBBYOS_SELFTEST
+/* Zero-initialized, single-use storage owned by one synchronous creator. */
+typedef struct stack_test_batch {
+    stack_handle_t handles[HOBBYOS_MAX_CPUS];
+    unsigned count, next;
+    uint64_t request;
+} stack_test_batch_t;
+bool kernel_stack_test_batch_prepare(stack_test_batch_t *batch,unsigned count);
+bool kernel_stack_test_batch_take(stack_test_batch_t *batch,stack_handle_t *handle,void **base);
+void kernel_stack_test_batch_close(stack_test_batch_t *batch);
+bool kernel_stack_test_acquire_node(uint32_t node,stack_handle_t *handle,void **base);
+#endif
 bool kernel_stack_bind_task(stack_handle_t handle, uint64_t id, uint64_t lifecycle, const char *name);
 bool kernel_stack_publish(stack_handle_t handle);
 void kernel_stack_discard(stack_handle_t handle);

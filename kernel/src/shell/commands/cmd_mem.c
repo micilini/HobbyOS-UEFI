@@ -5,6 +5,7 @@
 #include "../../libc/string.h"
 #include "../../memory/pmem.h"
 #include "../../memory/heap.h"
+#include "../../acpi/numa_topology.h"
 
 static void print_bytes_mib(uint64_t bytes)
 {
@@ -26,11 +27,15 @@ static void print_bytes_mib(uint64_t bytes)
     console_write(" MiB)");
 }
 
-static void print_pages(uint64_t bytes)
+static void print_page_count(uint64_t pages)
 {
-    uint64_t pages = bytes / PAGE_SIZE;
     console_print_dec(pages);
     console_write(" pages");
+}
+
+static void print_pages_from_bytes(uint64_t bytes)
+{
+    print_page_count(bytes / PAGE_SIZE);
 }
 
 int cmd_mem(int argc, char **argv)
@@ -43,28 +48,36 @@ int cmd_mem(int argc, char **argv)
     console_set_color(CONSOLE_COLOR_WHITE, CONSOLE_COLOR_HOBBYOS_BLUE);
 
     uint64_t total = pmm_get_total_memory();
-    uint64_t free = pmm_get_free_memory();
+    PmmReachability reach = {0};
+    bool physical_ok = pmm_get_reachability(&reach);
+    uint64_t free = (reach.free_frames + reach.cached_frames) * PAGE_SIZE;
     uint64_t used = (total >= free) ? (total - free) : 0;
 
     console_write("\n[PMM]\n");
     console_write("  Total: ");
     print_bytes_mib(total);
     console_write(" | ");
-    print_pages(total);
+    print_pages_from_bytes(total);
     console_write("\n");
     console_write("  Free : ");
     print_bytes_mib(free);
     console_write(" | ");
-    print_pages(free);
+    print_pages_from_bytes(free);
     console_write("\n");
     console_write("  Used : ");
     print_bytes_mib(used);
     console_write(" | ");
-    print_pages(used);
+    print_pages_from_bytes(used);
     console_write("\n");
 
-    HeapStats hs = {0};
-    bool heap_available = heap_get_stats(&hs);
+    console_write("  Global free: ");
+    print_page_count(reach.free_frames);
+    console_write(" | cached: ");
+    print_page_count(reach.cached_frames);
+    console_write("\n");
+    HeapCensus census = {0};
+    bool heap_available = heap_cache_census(&census);
+    HeapStats hs = census.logical;
     if (heap_available)
     {
         console_write("\n[HEAP]\n");
@@ -78,6 +91,11 @@ int cmd_mem(int argc, char **argv)
         print_bytes_mib(hs.free_bytes);
         console_write("\n");
 
+        console_write("  Global payload: ");
+        print_bytes_mib(census.global_payload_bytes);
+        console_write(" | cached: ");
+        print_bytes_mib(census.cached_bytes);
+        console_write("\n");
         console_write("  Blocks total: ");
         console_print_dec(hs.blocks_total);
         console_write(" | free: ");
@@ -97,7 +115,7 @@ int cmd_mem(int argc, char **argv)
 
     console_write("\n");
 
-    bool pmm_ok = total != 0 && free <= total && used == total - free &&
+    bool pmm_ok = physical_ok && total != 0 && free <= total && used == total - free &&
                   pmm_validate_integrity();
     bool heap_ok = heap_available && hs.total_bytes != 0 &&
                    hs.used_bytes <= hs.total_bytes &&
@@ -107,6 +125,17 @@ int cmd_mem(int argc, char **argv)
                    heap_validate_integrity();
     bool ok = pmm_ok && heap_ok;
     char record[512];
+    int n = ksnprintf(record, sizeof(record),
+        "[MEM][RESERVES] global_frames=%llu eligible_free=%llu cached_frames=%llu "
+        "clients=%llu eligible=%llu global_payload=%llu cached_bytes=%llu headers=%llu "
+        "cached_blocks=%u registered=%u\n",
+        (unsigned long long)reach.free_frames, (unsigned long long)reach.eligible_free_frames,
+        (unsigned long long)reach.cached_frames, (unsigned long long)reach.client_frames,
+        (unsigned long long)reach.eligible_frames, (unsigned long long)census.global_payload_bytes,
+        (unsigned long long)census.cached_bytes, (unsigned long long)census.metadata_bytes,
+        census.cached_blocks, census.registered_blocks);
+    if (n < 0 || (size_t)n >= sizeof(record)) return 1;
+    serial_write_all(record);
     int required = ksnprintf(
         record, sizeof(record),
         "[MEM][SUMMARY] %s pmm_total=%llu pmm_free=%llu pmm_used=%llu "
@@ -128,5 +157,12 @@ int cmd_mem(int argc, char **argv)
         return 1;
     }
     serial_write_all(record);
-    return ok ? 0 : 1;
+    PmmNumaInfo locality = pmm_numa_info();
+    required = ksnprintf(record,sizeof(record),
+        "[NUMA_ALLOC][SUMMARY] schema=1 active=%u reason=%u nodes=%u cpus=%u metadata_bytes=%llu\n",
+        locality.nodes != 0,locality.reason,locality.nodes,locality.cpus,
+        (unsigned long long)locality.metadata_bytes);
+    if (required < 0 || (size_t)required >= sizeof(record)) return 1;
+    serial_write_all(record);
+    return ok && numa_topology_report(false) ? 0 : 1;
 }

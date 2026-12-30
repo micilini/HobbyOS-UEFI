@@ -5,11 +5,13 @@
 #include <stdint.h>
 #include "../smp/smp_topology.h"
 #include "pvclock.h"
+#include "tsc_qualification.h"
 
 typedef enum {
     CLOCKSOURCE_HPET = 1,
     CLOCKSOURCE_KVM = 2,
-    CLOCKSOURCE_FAILED = 3
+    CLOCKSOURCE_FAILED = 3,
+    CLOCKSOURCE_TSC = 4
 } clocksource_id_t;
 
 typedef struct {
@@ -33,6 +35,9 @@ typedef struct {
     uint64_t reads, references, maximum_reference_ns, last_tsc, last_ns, epoch;
     uint32_t source, reason, busy, registered;
     pvclock_reference_t maximum, previous;
+    tsc_reference_t native_maximum, native_previous;
+    tsc_conversion_t native_conversion;
+    uint32_t native_result;
 } clocksource_terminal_t;
 bool clocksource_terminal_capture(cpu_slot_t slot);
 const clocksource_terminal_t *clocksource_terminal_read(cpu_slot_t slot);

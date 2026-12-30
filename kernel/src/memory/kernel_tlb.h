@@ -15,6 +15,10 @@ void kernel_tlb_close_bootstrap(void);
  * aliases and completed translation invalidation before this operation. */
 bool kernel_cache_bootstrap_writeback(void);
 cpu_request_result_t kernel_cache_writeback(void);
+/* Internal owned-range operation. The complete VA-to-physical translation is
+ * checked before admission. Caller pins it through all ACKs and retains it
+ * forever on failure, including a handler already claimed at timeout. */
+cpu_request_result_t kernel_cache_range(uint64_t virtual_first, uint64_t bytes, uint64_t physical);
 cpu_request_result_t kernel_mapping_invalidate(uint64_t start, uint64_t length);
 bool kernel_tlb_runtime_init(void);
 

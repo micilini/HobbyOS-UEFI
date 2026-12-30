@@ -29,6 +29,12 @@ LDSCRIPT = $(EFILIB)/elf_$(ARCH)_efi.lds
 # Flags Bootloader
 EFIINCS = -I$(EFIINC) -I$(EFIINC)/$(ARCH) -I$(EFIINC)/protocol
 CFLAGS_EFI = $(EFIINCS) -std=gnu11 -MMD -MP -fno-stack-protector -fpic -fshort-wchar -mno-red-zone -DEFI_FUNCTION_WRAPPER -Wall
+BOOT_MENU ?= 0
+ifeq ($(BOOT_MENU),1)
+CFLAGS_EFI += -DHOBBYOS_BOOT_MENU=1
+else ifneq ($(BOOT_MENU),0)
+$(error BOOT_MENU must be 0 or 1)
+endif
 # Note que removemos o script do LDFLAGS aqui para colocar na regra de compilação explicitamente
 LDFLAGS_EFI = -nostdlib -znocombreloc -shared -Bsymbolic -L $(EFILIB) -L /usr/lib -lgnuefi -lefi
 
@@ -39,8 +45,56 @@ KERNEL_WARNING_FLAGS = -Wall -Wextra -Wundef -Wmissing-prototypes -Wvla -Wframe-
 KERNEL_EXTRA_CFLAGS ?=
 SELFTEST ?= 0
 SELFTEST_AUTORUN ?= 0
+TSC_CLOCK_TEST ?= 0
+ifneq ($(filter $(TSC_CLOCK_TEST),0 1 2),$(TSC_CLOCK_TEST))
+$(error TSC_CLOCK_TEST must be 0, 1 or 2)
+endif
+ifneq ($(TSC_CLOCK_TEST),0)
+ifneq ($(SELFTEST),1)
+$(error TSC_CLOCK_TEST requires SELFTEST=1)
+endif
+endif
+CONCURRENCY_MEASURE ?= 0
+CONCURRENCY_WAKE_BATCHES ?= 1
+ifeq ($(CONCURRENCY_WAKE_BATCHES),32)
+ifneq ($(SELFTEST),1)
+$(error CONCURRENCY_WAKE_BATCHES=32 requires SELFTEST=1)
+endif
+else ifneq ($(CONCURRENCY_WAKE_BATCHES),1)
+$(error CONCURRENCY_WAKE_BATCHES must be 1 or 32)
+endif
+CONCURRENCY_MEASUREMENT_SRCS =
+ifeq ($(CONCURRENCY_MEASURE),1)
+ifneq ($(SELFTEST),1)
+$(error CONCURRENCY_MEASURE=1 requires SELFTEST=1)
+endif
+CONCURRENCY_MEASUREMENT_SRCS += $(KERNEL_DIR)/src/core/concurrency_measurement.c
+else ifneq ($(CONCURRENCY_MEASURE),0)
+$(error CONCURRENCY_MEASURE must be 0 or 1)
+endif
 SERIAL_PROOF_DIAGNOSTIC ?= 0
 SERIAL_PROOF_ID ?= 0
+SERIAL_CONSOLE ?= 0
+SERIAL_CONSOLE_IO ?= 0
+SERIAL_PROOF_CONTROL ?= 0
+ifeq ($(SERIAL_PROOF_CONTROL),1)
+ifneq ($(SELFTEST)$(SERIAL_CONSOLE)$(SERIAL_PROOF_DIAGNOSTIC),111)
+$(error SERIAL_PROOF_CONTROL=1 requires SELFTEST=1 SERIAL_CONSOLE=1 SERIAL_PROOF_DIAGNOSTIC=1)
+endif
+else ifneq ($(SERIAL_PROOF_CONTROL),0)
+$(error SERIAL_PROOF_CONTROL must be 0 or 1)
+endif
+ifeq ($(SERIAL_CONSOLE),1)
+ifneq ($(SELFTEST),1)
+$(error SERIAL_CONSOLE=1 requires SELFTEST=1)
+endif
+ifneq ($(SERIAL_PROOF_DIAGNOSTIC),$(SERIAL_PROOF_CONTROL))
+$(error Combining serial console and proof requires SERIAL_PROOF_CONTROL=1)
+endif
+SERIAL_CONSOLE_SRCS = $(KERNEL_DIR)/src/shell/serial_console.c
+else ifneq ($(SERIAL_CONSOLE),0)
+$(error SERIAL_CONSOLE must be 0 or 1)
+endif
 ifeq ($(SERIAL_PROOF_DIAGNOSTIC),1)
 ifneq ($(SELFTEST)$(IRQ_LATENCY),11)
 $(error SERIAL_PROOF_DIAGNOSTIC=1 requires SELFTEST=1 IRQ_LATENCY=1)
@@ -50,10 +104,36 @@ $(error SERIAL_PROOF_DIAGNOSTIC must be 0 or 1)
 endif
 FORMAT_TEST ?= 0
 DEBUG_ASSERT ?= 1
+LOCK_VALIDATOR ?= $(DEBUG_ASSERT)
+LOCK_VALIDATOR_SRCS =
+ifeq ($(LOCK_VALIDATOR),1)
+ifneq ($(DEBUG_ASSERT),1)
+$(error LOCK_VALIDATOR=1 requires DEBUG_ASSERT=1)
+endif
+LOCK_VALIDATOR_SRCS += $(KERNEL_DIR)/src/core/lock_graph.c $(KERNEL_DIR)/src/core/lock_validator.c
+else ifneq ($(LOCK_VALIDATOR),0)
+$(error LOCK_VALIDATOR must be 0 or 1)
+endif
 IRQ_LATENCY ?= 0
 IRQ_ENTRY_DIAGNOSTIC ?= 0
 IRQ_LATENCY_DETAILS ?= 1
 IRQ_LOCAL_TSC_ORDER ?= 0
+IRQ_SMT_DIAGNOSTIC ?= 0
+IRQ_SMT_GUARD ?= 0
+ifeq ($(IRQ_SMT_GUARD),1)
+ifneq ($(IRQ_SMT_DIAGNOSTIC),1)
+$(error IRQ_SMT_GUARD=1 requires IRQ_SMT_DIAGNOSTIC=1)
+endif
+else ifneq ($(IRQ_SMT_GUARD),0)
+$(error IRQ_SMT_GUARD must be 0 or 1)
+endif
+ifeq ($(IRQ_SMT_DIAGNOSTIC),1)
+ifneq ($(SERIAL_PROOF_DIAGNOSTIC)$(IRQ_ENTRY_DIAGNOSTIC)$(IRQ_LOCAL_TSC_ORDER),111)
+$(error IRQ_SMT_DIAGNOSTIC=1 requires SERIAL_PROOF_DIAGNOSTIC=1 IRQ_ENTRY_DIAGNOSTIC=1 IRQ_LOCAL_TSC_ORDER=1)
+endif
+else ifneq ($(IRQ_SMT_DIAGNOSTIC),0)
+$(error IRQ_SMT_DIAGNOSTIC must be 0 or 1)
+endif
 ifeq ($(IRQ_LOCAL_TSC_ORDER),1)
 ifneq ($(IRQ_LATENCY)$(SELFTEST),11)
 $(error IRQ_LOCAL_TSC_ORDER=1 requires IRQ_LATENCY=1 SELFTEST=1)
@@ -79,6 +159,9 @@ IRQ_LATENCY_SRCS =
 ifeq ($(IRQ_LATENCY),1)
 ifneq ($(DEBUG_ASSERT),1)
 $(error IRQ_LATENCY=1 requires DEBUG_ASSERT=1)
+endif
+ifeq ($(IRQ_SMT_DIAGNOSTIC),1)
+IRQ_LATENCY_SRCS += $(KERNEL_DIR)/src/core/irq_latency_sibling.c
 endif
 IRQ_LATENCY_SRCS += $(KERNEL_DIR)/src/core/irq_latency_interior.c
 ifeq ($(IRQ_ENTRY_DIAGNOSTIC),1)
@@ -137,11 +220,76 @@ else ifneq ($(ARCH_NEGATIVE_GP),0)
 $(error ARCH_NEGATIVE_GP must be 0 or 1)
 endif
 SELFTEST_CFLAGS =
+MEASUREMENT_PLAN ?= 0
+SERIAL_WORKLOAD_CONTROL ?= 0
+SERIAL_WORKLOAD_IO ?= 0
+SERIAL_WORKLOAD_MEASURE ?= 0
+ifeq ($(SERIAL_WORKLOAD_MEASURE),1)
+ifneq ($(SERIAL_WORKLOAD_CONTROL),1)
+$(error SERIAL_WORKLOAD_MEASURE requires SERIAL_WORKLOAD_CONTROL=1)
+endif
+SELFTEST_CFLAGS += -DHOBBYOS_SERIAL_WORKLOAD_MEASURE=1
+else ifneq ($(SERIAL_WORKLOAD_MEASURE),0)
+$(error SERIAL_WORKLOAD_MEASURE must be 0 or 1)
+endif
+SERIAL_WORKLOAD_REBOOT ?= 0
+ifeq ($(SERIAL_WORKLOAD_REBOOT),1)
+ifneq ($(SERIAL_WORKLOAD_CONTROL),1)
+$(error SERIAL_WORKLOAD_REBOOT requires SERIAL_WORKLOAD_CONTROL=1)
+endif
+SELFTEST_CFLAGS += -DHOBBYOS_SERIAL_WORKLOAD_REBOOT=1
+else ifneq ($(SERIAL_WORKLOAD_REBOOT),0)
+$(error SERIAL_WORKLOAD_REBOOT must be 0 or 1)
+endif
+ifeq ($(SERIAL_WORKLOAD_CONTROL),1)
+ifneq ($(SELFTEST)$(DEBUG_ASSERT)$(LOCK_VALIDATOR)$(CONCURRENCY_MEASURE)$(CONCURRENCY_WAKE_BATCHES),111132)
+$(error SERIAL_WORKLOAD_CONTROL requires SELFTEST=1 DEBUG_ASSERT=1 LOCK_VALIDATOR=1 CONCURRENCY_MEASURE=1 CONCURRENCY_WAKE_BATCHES=32)
+endif
+ifneq ($(SERIAL_CONSOLE)$(SERIAL_PROOF_DIAGNOSTIC)$(IRQ_LATENCY)$(MEASUREMENT_PLAN)$(SELFTEST_AUTORUN)$(TSC_CLOCK_TEST)$(ASSERT_TEST)$(FORMAT_TEST)$(ARCH_TEST),000000000)
+$(error SERIAL_WORKLOAD_CONTROL requires an exclusive three-workload SELFTEST build)
+endif
+SELFTEST_CFLAGS += -DHOBBYOS_SERIAL_WORKLOAD_CONTROL=1 -DHOBBYOS_SERIAL_WORKLOAD_IO=$(SERIAL_WORKLOAD_IO)
+CONCURRENCY_MEASUREMENT_SRCS += $(KERNEL_DIR)/src/shell/serial_workload_control.c
+else ifneq ($(SERIAL_WORKLOAD_CONTROL),0)
+$(error SERIAL_WORKLOAD_CONTROL must be 0 or 1)
+endif
+ifeq ($(MEASUREMENT_PLAN),1)
+ifneq ($(SELFTEST)$(DEBUG_ASSERT)$(LOCK_VALIDATOR)$(CONCURRENCY_MEASURE)$(CONCURRENCY_WAKE_BATCHES),11111)
+$(error MEASUREMENT_PLAN requires SELFTEST=1 DEBUG_ASSERT=1 LOCK_VALIDATOR=1 CONCURRENCY_MEASURE=1 CONCURRENCY_WAKE_BATCHES=1)
+endif
+ifneq ($(SERIAL_CONSOLE)$(SERIAL_PROOF_DIAGNOSTIC)$(IRQ_LATENCY)$(SELFTEST_AUTORUN)$(TSC_CLOCK_TEST)$(ASSERT_TEST)$(FORMAT_TEST)$(ARCH_TEST),00000000)
+$(error MEASUREMENT_PLAN requires an exclusive TX-only measurement build)
+endif
+SELFTEST_CFLAGS += -DHOBBYOS_MEASUREMENT_PLAN=1
+CONCURRENCY_MEASUREMENT_SRCS += $(KERNEL_DIR)/src/shell/measurement_plan.c
+else ifneq ($(MEASUREMENT_PLAN),0)
+$(error MEASUREMENT_PLAN must be 0 or 1)
+endif
+ifeq ($(SERIAL_CONSOLE),1)
+SELFTEST_CFLAGS += -DHOBBYOS_SERIAL_CONSOLE=1 -DHOBBYOS_SERIAL_IO=$(SERIAL_CONSOLE_IO)
+endif
+ifeq ($(SERIAL_PROOF_CONTROL),1)
+SELFTEST_CFLAGS += -DHOBBYOS_SERIAL_PROOF_CONTROL=1
+endif
+SELFTEST_CFLAGS += -DHOBBYOS_TSC_CLOCK_TEST=$(TSC_CLOCK_TEST)
+ifeq ($(CONCURRENCY_WAKE_BATCHES),32)
+SELFTEST_CFLAGS += -DHOBBYOS_CONCURRENCY_WAKE_BATCHES=32
+endif
+ifeq ($(CONCURRENCY_MEASURE),1)
+SELFTEST_CFLAGS += -DHOBBYOS_CONCURRENCY_MEASURE=1
+endif
 ifeq ($(SERIAL_PROOF_DIAGNOSTIC),1)
 SELFTEST_CFLAGS += -DHOBBYOS_SERIAL_PROOF_DIAGNOSTIC=1
+ifeq ($(IRQ_SMT_DIAGNOSTIC),1)
+SELFTEST_CFLAGS += -DHOBBYOS_IRQ_SMT_DIAGNOSTIC=1
+ifeq ($(IRQ_SMT_GUARD),1)
+SELFTEST_CFLAGS += -DHOBBYOS_IRQ_SMT_GUARD=1
+endif
+endif
 SELFTEST_CFLAGS += -DHOBBYOS_SERIAL_PROOF_ID=$(SERIAL_PROOF_ID)
 endif
 SELFTEST_CFLAGS += -DHOBBYOS_DEBUG_ASSERT=$(DEBUG_ASSERT)
+SELFTEST_CFLAGS += -DHOBBYOS_LOCK_VALIDATOR=$(LOCK_VALIDATOR)
 SELFTEST_CFLAGS += -DHOBBYOS_IRQ_LATENCY=$(IRQ_LATENCY)
 SELFTEST_CFLAGS += -DHOBBYOS_IRQ_ENTRY_DIAGNOSTIC=$(IRQ_ENTRY_DIAGNOSTIC)
 SELFTEST_CFLAGS += -DHOBBYOS_IRQ_LATENCY_DETAILS=$(IRQ_LATENCY_DETAILS)
@@ -176,7 +324,22 @@ ARCH_TEST_SRCS += $(KERNEL_DIR)/src/cpu/arch_selftest.c
 endif
 DIAGNOSTIC_COMMAND_SRCS =
 ifeq ($(SELFTEST),1)
+ifeq ($(LOCK_VALIDATOR),1)
+DIAGNOSTIC_COMMAND_SRCS += $(KERNEL_DIR)/src/shell/commands/cmd_lockdiag.c
+endif
 DIAGNOSTIC_COMMAND_SRCS += $(KERNEL_DIR)/src/core/selftest.c \
+                         $(KERNEL_DIR)/src/core/scheduler_registry_test.c \
+                         $(KERNEL_DIR)/src/core/scheduler_runqueue_test.c \
+                         $(KERNEL_DIR)/src/core/scheduler_wake_test.c \
+                         $(KERNEL_DIR)/src/core/remote_wake_test.c \
+                         $(KERNEL_DIR)/src/core/rcu_test.c \
+                         $(KERNEL_DIR)/src/core/registry_contention_test.c \
+                         $(KERNEL_DIR)/src/core/timer_test.c \
+                         $(KERNEL_DIR)/src/core/load_balance_test.c \
+                         $(KERNEL_DIR)/src/core/reschedule_ipi_test.c \
+                         $(KERNEL_DIR)/src/core/scheduler_entry_test.c \
+                         $(KERNEL_DIR)/src/shell/commands/cmd_clockdiag.c \
+                         $(KERNEL_DIR)/src/shell/commands/cmd_concurrency.c \
                          $(KERNEL_DIR)/src/shell/commands/cmd_panic.c \
                          $(KERNEL_DIR)/src/shell/commands/cmd_irq.c \
                          $(KERNEL_DIR)/src/shell/commands/cmd_usbdiag.c \
@@ -205,9 +368,13 @@ MEMORY_OBSERVATION_SRCS += $(KERNEL_DIR)/src/memory/memory_observe_decode.c \
                           $(KERNEL_DIR)/src/memory/memory_observation.c \
                           $(KERNEL_DIR)/src/shell/commands/cmd_memory_observation.c
 MEMORY_OBSERVATION_SRCS += $(KERNEL_DIR)/src/memory/tlb_fixture.c \
+                          $(KERNEL_DIR)/src/smp/cpu_request_pair.c \
                           $(KERNEL_DIR)/src/memory/tlb_proof.c \
                           $(KERNEL_DIR)/src/shell/commands/cmd_tlbtest.c
 MEMORY_OBSERVATION_SRCS += $(KERNEL_DIR)/src/memory/mapping_probe.c \
+                          $(KERNEL_DIR)/src/memory/device_mapping_benchmark.c \
+                          $(KERNEL_DIR)/src/memory/mapping_reuse_probe.c \
+                          $(KERNEL_DIR)/src/memory/cache_mapping_probe.c \
                           $(KERNEL_DIR)/src/memory/mapping_probe_match.c \
                           $(KERNEL_DIR)/src/memory/mapping_probe_read.S \
                           $(KERNEL_DIR)/src/shell/commands/cmd_mappingtest.c
@@ -219,7 +386,8 @@ MEMORY_OBSERVATION_SRCS += $(KERNEL_DIR)/src/memory/null_probe.c \
                           $(KERNEL_DIR)/src/memory/null_probe_match.c \
                           $(KERNEL_DIR)/src/memory/null_probe_read.S \
                           $(KERNEL_DIR)/src/shell/commands/cmd_lowmap.c
-MEMORY_OBSERVATION_SRCS += $(KERNEL_DIR)/src/memory/protection_probe.c \
+MEMORY_OBSERVATION_SRCS += $(KERNEL_DIR)/src/memory/image_snapshot_test.c \
+                          $(KERNEL_DIR)/src/memory/protection_probe.c \
                           $(KERNEL_DIR)/src/memory/protection_probe_match.c \
                           $(KERNEL_DIR)/src/memory/protection_probe_access.S \
                           $(KERNEL_DIR)/src/shell/commands/cmd_wxtest.c
@@ -235,15 +403,19 @@ MEMORY_OBSERVATION_SRCS += $(KERNEL_DIR)/src/memory/irq_latency_test.c \
                           $(KERNEL_DIR)/src/memory/irq_latency_stress.c \
                           $(KERNEL_DIR)/src/shell/commands/cmd_irqlatency.c
 endif
-LOCK_TEST_SRCS += $(KERNEL_DIR)/src/shell/commands/cmd_locktest.c
+LOCK_TEST_SRCS += $(KERNEL_DIR)/src/shell/commands/cmd_locktest.c \
+                  $(KERNEL_DIR)/src/shell/commands/cmd_cpulocal.c
 ALLOC_TEST_SRCS += $(KERNEL_DIR)/src/shell/commands/cmd_alloctest.c
+ALLOC_TEST_SRCS += $(KERNEL_DIR)/src/memory/numa_allocation_test.c
+ALLOC_TEST_SRCS += $(KERNEL_DIR)/src/core/numa_scheduler_test.c
 BUILD_PROFILE_TEST_SRCS += $(KERNEL_DIR)/src/shell/commands/cmd_profiletest.c
 endif
 ifeq ($(ARCH_NEGATIVE_GP),1)
 SELFTEST_CFLAGS += -DHOBBYOS_ARCH_NEGATIVE_GP=1
 endif
-CFLAGS_KERNEL = $(KERNEL_COMMON_FLAGS) $(KERNEL_C_POLICY_FLAGS) -std=gnu11 -MMD -MP $(KERNEL_WARNING_FLAGS) -Werror=implicit-function-declaration -Werror=incompatible-pointer-types -Werror=int-conversion $(KERNEL_EXTRA_CFLAGS) $(SELFTEST_CFLAGS)
-ASFLAGS_KERNEL = $(KERNEL_COMMON_FLAGS) -DHOBBYOS_DEBUG_ASSERT=$(DEBUG_ASSERT) -DHOBBYOS_IRQ_LATENCY=$(IRQ_LATENCY) -DHOBBYOS_IRQ_ENTRY_DIAGNOSTIC=$(IRQ_ENTRY_DIAGNOSTIC) -DHOBBYOS_IRQ_LOCAL_TSC_ORDER=$(IRQ_LOCAL_TSC_ORDER)
+MAX_CPUS ?= 2048
+CFLAGS_KERNEL = -DHOBBYOS_MAX_CPUS=$(MAX_CPUS)u $(KERNEL_COMMON_FLAGS) $(KERNEL_C_POLICY_FLAGS) -std=gnu11 -MMD -MP $(KERNEL_WARNING_FLAGS) -Werror=implicit-function-declaration -Werror=incompatible-pointer-types -Werror=int-conversion $(KERNEL_EXTRA_CFLAGS) $(SELFTEST_CFLAGS)
+ASFLAGS_KERNEL = $(KERNEL_COMMON_FLAGS) -DHOBBYOS_LOCK_VALIDATOR=$(LOCK_VALIDATOR) -DHOBBYOS_DEBUG_ASSERT=$(DEBUG_ASSERT) -DHOBBYOS_IRQ_LATENCY=$(IRQ_LATENCY) -DHOBBYOS_IRQ_ENTRY_DIAGNOSTIC=$(IRQ_ENTRY_DIAGNOSTIC) -DHOBBYOS_IRQ_LOCAL_TSC_ORDER=$(IRQ_LOCAL_TSC_ORDER)
 LDFLAGS_KERNEL = -T $(KERNEL_DIR)/link.ld -static -Bsymbolic -nostdlib -z max-page-size=0x1000
 
 # Cores COnfiguration for SMP
@@ -289,11 +461,18 @@ BOOTX64.EFI: bootx64.so
 
 # --- Kernel ---
 KERNEL_SRCS = $(KERNEL_DIR)/src/core/entry.S \
+			  $(KERNEL_DIR)/src/smp/cpu_topology.c \
+			  $(KERNEL_DIR)/src/smp/cpu_topology_decode.c \
+			  $(KERNEL_DIR)/src/smp/cpu_topology_boot.c \
+			  $(KERNEL_DIR)/src/smp/cpu_topology_x86.c \
+			  $(KERNEL_DIR)/src/smp/cpu_topology_report.c \
 			  $(KERNEL_DIR)/kernel.c \
               $(KERNEL_DIR)/src/core/kernel_init.c \
               $(KERNEL_DIR)/src/core/panic.c \
               $(KERNEL_DIR)/src/core/clock.c \
               $(KERNEL_DIR)/src/core/clocksource.c \
+              $(KERNEL_DIR)/src/core/tsc_clocksource.c \
+              $(KERNEL_DIR)/src/core/tsc_qualification.c \
               $(KERNEL_DIR)/src/core/pvclock.c \
               $(KERNEL_DIR)/src/core/task_metrics.c \
 			  $(KERNEL_DIR)/src/core/task_format.c \
@@ -304,10 +483,12 @@ KERNEL_SRCS = $(KERNEL_DIR)/src/core/entry.S \
               $(KERNEL_DIR)/src/utils/bitmap.c \
               $(KERNEL_DIR)/src/memory/gdt.c \
               $(KERNEL_DIR)/src/memory/pmem.c \
+              $(KERNEL_DIR)/src/memory/numa_alloc.c \
               $(KERNEL_DIR)/src/memory/physical_contract.c \
               $(KERNEL_DIR)/src/memory/physical_translation.c \
               $(KERNEL_DIR)/src/memory/boot_address.c \
               $(KERNEL_DIR)/src/memory/mapping_core.c \
+              $(KERNEL_DIR)/src/memory/cache_alias_history.c \
               $(KERNEL_DIR)/src/memory/owned_mapping.c \
 			  $(KERNEL_DIR)/src/memory/device_origin.c \
               $(KERNEL_DIR)/src/memory/dma_buffer.c \
@@ -336,9 +517,13 @@ KERNEL_SRCS = $(KERNEL_DIR)/src/core/entry.S \
               $(KERNEL_DIR)/src/memory/heap.c \
               $(KERNEL_DIR)/src/graphics/graphics.c \
               $(KERNEL_DIR)/src/acpi/acpi.c \
+              $(KERNEL_DIR)/src/acpi/numa_plan.c \
+              $(KERNEL_DIR)/src/acpi/numa_topology.c \
+              $(KERNEL_DIR)/src/acpi/numa_report.c \
               $(KERNEL_DIR)/src/acpi/madt.c \
               $(KERNEL_DIR)/src/apic/legacy_pic.c \
               $(KERNEL_DIR)/src/cpu/cpu.c \
+              $(KERNEL_DIR)/src/cpu/cache_maintenance.c \
               $(KERNEL_DIR)/src/cpu/control_policy.c \
               $(KERNEL_DIR)/src/cpu/mmio.c \
               $(KERNEL_DIR)/src/apic/lapic.c \
@@ -359,7 +544,7 @@ KERNEL_SRCS = $(KERNEL_DIR)/src/core/entry.S \
 				  $(FORMAT_TEST_SRCS) \
 				  $(ASSERT_TEST_SRCS) \
 				  $(ARCH_TEST_SRCS) \
-			  $(KERNEL_DIR)/src/shell/shell.c \
+			  $(KERNEL_DIR)/src/shell/shell.c $(SERIAL_CONSOLE_SRCS) \
 			  $(KERNEL_DIR)/src/shell/diagnostic_result.c \
 			  $(KERNEL_DIR)/src/shell/commands/registry.c \
 			  $(KERNEL_DIR)/src/shell/commands/cmd_help.c \
@@ -380,12 +565,15 @@ KERNEL_SRCS = $(KERNEL_DIR)/src/core/entry.S \
 			  $(BUILD_PROFILE_TEST_SRCS) \
 			  $(MEMORY_OBSERVATION_SRCS) \
 			  $(IRQ_LATENCY_SRCS) \
+			  $(CONCURRENCY_MEASUREMENT_SRCS) \
+              $(LOCK_VALIDATOR_SRCS) \
 			  $(KERNEL_DIR)/src/core/irq_stats.c \
 			  $(KERNEL_DIR)/src/power/power.c \
 			  $(KERNEL_DIR)/src/shell/commands/cmd_power.c \
 			  $(KERNEL_DIR)/src/acpi/sleep.c \
 			  $(KERNEL_DIR)/src/drivers/timer.c \
 			  $(KERNEL_DIR)/src/drivers/pci.c \
+			  $(KERNEL_DIR)/src/drivers/pci_dma.c \
 			  $(KERNEL_DIR)/src/drivers/pci_descriptors.c \
 			  $(KERNEL_DIR)/src/drivers/watchdog/intel_tco.c \
 			  $(KERNEL_DIR)/src/cpu/tss.c \
@@ -398,10 +586,22 @@ KERNEL_SRCS = $(KERNEL_DIR)/src/core/entry.S \
 			  $(KERNEL_DIR)/src/drivers/usb/xhci/usb_hub.c \
 			  $(KERNEL_DIR)/src/drivers/usb/xhci/usb_hotplug.c \
 			  $(KERNEL_DIR)/src/core/spinlock.c \
+              $(KERNEL_DIR)/src/core/preempt.c \
+              $(KERNEL_DIR)/src/smp/cpu_local.c \
 			  $(KERNEL_DIR)/src/core/timers.c \
 			  $(KERNEL_DIR)/src/core/dpc.c \
 			  $(KERNEL_DIR)/src/core/switch.S \
 			  $(KERNEL_DIR)/src/core/scheduler.c \
+			  $(KERNEL_DIR)/src/core/reschedule_ipi.c \
+			  $(KERNEL_DIR)/src/core/rcu.c \
+			  $(KERNEL_DIR)/src/core/rcu_runtime.c \
+			  $(KERNEL_DIR)/src/core/task_registry.c \
+			  $(KERNEL_DIR)/src/core/task_state.c \
+			  $(KERNEL_DIR)/src/core/scheduler_selection.c \
+			  $(KERNEL_DIR)/src/core/scheduler_runqueue.c \
+			  $(KERNEL_DIR)/src/core/task_observation.c \
+			  $(KERNEL_DIR)/src/core/task_observation_cut.c \
+			  $(KERNEL_DIR)/src/core/scheduler_accounting.c \
 			  $(KERNEL_DIR)/src/core/semaphore.c \
 			  $(KERNEL_DIR)/src/drivers/serial.c \
 			  $(KERNEL_DIR)/src/smp/smp_boot.c \
@@ -430,6 +630,50 @@ $(KERNEL_DIR)/src/graphics/graphics.o: CFLAGS_KERNEL += -Wno-missing-prototypes
 $(KERNEL_DIR)/src/libc/memory.o: CFLAGS_KERNEL += -fno-tree-loop-distribute-patterns
 
 # Regra para compilar .c
+# Changing lab UART or returning to TX-only must invalidate old objects
+# even on an incremental image build. Keep the stamp outside the inputs.
+.PHONY: serial-profile-check
+artifacts/build/serial-profile: serial-profile-check
+	@mkdir -p $(@D)
+	@printf '%s\n' '$(SERIAL_CONSOLE) $(SERIAL_CONSOLE_IO) $(SELFTEST) $(DEBUG_ASSERT) $(SERIAL_PROOF_DIAGNOSTIC) $(SERIAL_PROOF_CONTROL) $(SERIAL_WORKLOAD_CONTROL) $(SERIAL_WORKLOAD_IO) $(SERIAL_WORKLOAD_REBOOT)' > $@.tmp
+	@cmp -s $@.tmp $@ && rm -f $@.tmp || mv $@.tmp $@
+
+artifacts/build/cpu-profile: serial-profile-check
+	@mkdir -p $(@D)
+	@printf '%s\n' '$(MAX_CPUS)' > $@.tmp
+	@cmp -s $@.tmp $@ && rm -f $@.tmp || mv $@.tmp $@
+
+artifacts/build/boot-profile: serial-profile-check
+	@mkdir -p $(@D)
+	@printf '%s\n' '$(BOOT_MENU)' > $@.tmp
+	@cmp -s $@.tmp $@ && rm -f $@.tmp || mv $@.tmp $@
+
+$(BOOT_OBJS): artifacts/build/boot-profile
+
+artifacts/build/measurement-profile: serial-profile-check
+	@mkdir -p $(@D)
+	@printf '%s\n' '$(MEASUREMENT_PLAN) $(SERIAL_WORKLOAD_MEASURE) $(LOCK_VALIDATOR) $(CONCURRENCY_MEASURE) $(CONCURRENCY_WAKE_BATCHES) $(IRQ_LATENCY) $(SERIAL_PROOF_ID) $(IRQ_SMT_DIAGNOSTIC) $(IRQ_SMT_GUARD)' > $@.tmp
+	@cmp -s $@.tmp $@ && rm -f $@.tmp || mv $@.tmp $@
+
+$(KERNEL_OBJS): artifacts/build/serial-profile artifacts/build/cpu-profile artifacts/build/measurement-profile
+
+ifneq ($(filter 00 11,$(SELFTEST)$(MEASUREMENT_PLAN)),)
+$(KERNEL_DIR)/kernel.o: CFLAGS_KERNEL += -DHOBBYOS_IMAGE_SOURCE=\"$(shell python3 -B scripts/serial-build-id.py)\"
+$(KERNEL_DIR)/kernel.o: serial-profile-check
+endif
+
+ifeq ($(SERIAL_CONSOLE),1)
+SERIAL_BUILD_ID := $(shell python3 -B scripts/serial-build-id.py)
+$(KERNEL_DIR)/src/shell/serial_console.o: CFLAGS_KERNEL += -DHOBBYOS_SERIAL_BUILD=0x$(SERIAL_BUILD_ID)ULL
+$(KERNEL_DIR)/src/shell/serial_console.o: serial-profile-check
+endif
+
+ifeq ($(SERIAL_WORKLOAD_CONTROL),1)
+WORKLOAD_BUILD_ID := $(shell python3 -B scripts/serial-build-id.py)
+$(KERNEL_DIR)/src/shell/serial_workload_control.o: CFLAGS_KERNEL += -DHOBBYOS_WORKLOAD_BUILD=0x$(WORKLOAD_BUILD_ID)ULL
+$(KERNEL_DIR)/src/shell/serial_workload_control.o: serial-profile-check
+endif
+
 $(KERNEL_DIR)/%.o: $(KERNEL_DIR)/%.c
 	$(CC) $(CFLAGS_KERNEL) -c $< -o $@
 
@@ -491,11 +735,18 @@ HOBBYOS_VALIDATION_CONTRACT ?= guarded-kernel-stacks
 
 image: hobbyos.img
 
+# Assemble already-qualified role payloads into a separate GRUB test image.
+# This target never invokes grub-install and never names a block device.
+.PHONY: grub-test-image
+grub-test-image:
+	@test -n "$(GRUB_MENU_ROLES)" -a -n "$(GRUB_MENU_OUTPUT)" -a -n "$(GRUB_MENU_UART)"
+	python3 -B scripts/build-grub-workload-menu.py --roles "$(GRUB_MENU_ROLES)" --output "$(GRUB_MENU_OUTPUT)" --physical-uart "$(GRUB_MENU_UART)"
+
 production-image:
 	+$(MAKE) clean
 	+$(MAKE) hobbyos.img SELFTEST=0 SELFTEST_AUTORUN=0 FORMAT_TEST=0 \
 		ASSERT_TEST=0 ARCH_TEST=0 ARCH_NEGATIVE_GP=0 DEBUG_ASSERT=0 IRQ_LATENCY=0 \
-		SERIAL_PROOF_DIAGNOSTIC=0 KERNEL_EXTRA_CFLAGS=
+		SERIAL_CONSOLE=0 SERIAL_PROOF_DIAGNOSTIC=0 SERIAL_PROOF_CONTROL=0 SERIAL_WORKLOAD_CONTROL=0 SERIAL_WORKLOAD_MEASURE=0 SERIAL_WORKLOAD_REBOOT=0 MEASUREMENT_PLAN=0 CONCURRENCY_MEASURE=0 LOCK_VALIDATOR=0 TSC_CLOCK_TEST=0 KERNEL_EXTRA_CFLAGS=
 	@HOBBYOS_VALIDATION_CONTRACT='$(HOBBYOS_VALIDATION_CONTRACT)' bash scripts/verify-production-test-policy.sh
 
 production-test-policy:

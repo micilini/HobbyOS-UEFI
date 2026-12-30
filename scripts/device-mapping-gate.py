@@ -213,6 +213,12 @@ def production(evidence):
         rejected+=(['lowmap','lowmap crash'] if contract in ('low-address-isolation','kernel-image-protection','guarded-kernel-stacks') else [])
         rejected+=(['wxtest'] if contract in ('kernel-image-protection','guarded-kernel-stacks') else [])
         rejected+=(['stacktest','stacktest overflow','stacktest timeout'] if contract=='guarded-kernel-stacks' else [])
+        if __import__('concurrency_current').enabled():
+            rejected += ['irq controllers', 'irq routes', 'irq boot', 'int', 'concurrency', 'concurrency wake-churn']
+        if __import__('device_cache_current').enabled():
+            rejected += list(__import__('device_cache_current').LABORATORY_COMMANDS)
+        if __import__('per_cpu_current').enabled():
+            rejected += list(__import__('per_cpu_current').LABORATORY_COMMANDS)
         for command in rejected+['ptinspect','cpustate','memmap','tlbtest','phystest','mappingtest','mem','cpu','irq check']:
             argv+=['--command',command]
         G.run(evidence,'production-'+directory.name,argv)

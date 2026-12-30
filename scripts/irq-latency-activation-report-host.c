@@ -17,6 +17,14 @@ bool stack_report_enqueue(const char *line,size_t bytes)
 { (void)line;(void)bytes;assert(false);return false; }
 void serial_write_all(const char *line)
 { assert(strlen(line)<sizeof(captured));strcpy(captured,line);if(strstr(line,"[BEGIN]"))strcpy(activation,line);++printed; }
+#if IRQ_LATENCY_TRANSFER_WITNESS
+bool serial_proof_record(const void *bytes,size_t length)
+{
+    assert(strlen(bytes)==length && length<sizeof(captured));
+    serial_write_all(bytes);
+    return true;
+}
+#endif
 int kvsnprintf(char *out,size_t size,const char *fmt,va_list ap)
 { return vsnprintf(out,size,fmt,ap); }
 int ksnprintf(char *out,size_t size,const char *fmt,...)
@@ -29,7 +37,12 @@ int main(void)
     for(unsigned i=0;i<4;++i)for(unsigned valid=0;valid<2;++valid){
         g_cpu_count=cpus[i];unsigned before=printed;
         assert(activation_report(valid) && printed==before+2);
-        assert(strstr(activation," proof_output=2 ") && strstr(activation," crc="));
+#if IRQ_LATENCY_TRANSFER_WITNESS
+        assert(strstr(activation," proof_output=3 ") && strstr(activation," witness_cells=32 schema=3 "));
+#else
+        assert(strstr(activation," proof_output=2 ") && strstr(activation," witness_cells=29 schema=2 "));
+#endif
+        assert(strstr(activation," crc="));
         assert(strstr(captured,"[STACK_COVERAGE_METHOD] version=1 ") && strstr(captured," epoch=1 crc="));
         assert(strstr(activation,valid ? "status=ACTIVE" : "status=UNAVAILABLE_TIMEBASE"));
     }
@@ -50,5 +63,13 @@ int main(void)
     unsigned before=printed;char excess[756];memset(excess,'x',sizeof(excess));
     excess[sizeof(excess)-2]='\n';excess[sizeof(excess)-1]=0;
     assert(!stack_test_emit("%s",excess) && printed==before);
+#if IRQ_LATENCY_TRANSFER_WITNESS
+    assert(!stack_test_emit_checked("%s",excess) && printed==before);
+#endif
+    excess[753]=0;excess[752]='\n';
+    assert(stack_test_emit("%s",excess) && printed==before+1);
+#if IRQ_LATENCY_TRANSFER_WITNESS
+    assert(stack_test_emit_checked("%s",excess) && printed==before+2);
+#endif
     puts("IRQ activation actual formatter: PASS bounded_record=CHECKED refusal=RETAINED");
 }

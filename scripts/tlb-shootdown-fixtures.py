@@ -134,7 +134,8 @@ def run(evidence,output):
     topology={int(m[1]):(int(m[2]),m[3]) for line in lines if
               (m:=re.fullmatch(r'\[SMP\]\[CPU\] ONLINE slot=(\d+) apic=(\d+) role=(BSP|AP)',line))}
     root=V.module('verify-cpu-control-state').verify_run(base)['root']
-    V.verify_tlb(raw_segment,topology,root,True)
+    timing_contract=V.candidate_timing_contract(base)
+    V.verify_tlb(raw_segment,topology,root,True,timing_contract=timing_contract)
     with tempfile.TemporaryDirectory(prefix='tlb-trace-fixture-') as temp:
         missing=Path(temp)
         reject('trace-missing','TLB debug-console trace missing',lambda:V.trace_blocks(missing),
@@ -153,7 +154,7 @@ def run(evidence,output):
         if line.startswith('[TLB][C] '):
             damaged[index]=line.replace('entries=0:', 'entries=9:',1);break
     reject('trace-record-checksum','TLB record checksum mismatch',
-           lambda:V.verify_tlb(damaged,topology,root,True),
+           lambda:V.verify_tlb(damaged,topology,root,True,timing_contract=timing_contract),
            {'base_trace_sha256':E.sha(base/'qemu-debugcon.log'),'operation':'change CPU identity without changing record CRC'})
     def change(name):
         copy_lines=list(segment)
@@ -207,7 +208,7 @@ def run(evidence,output):
                 'base_trace_sha256':E.sha(base/'qemu-debugcon.log'),
                 'operation':name,'materialized_segment_sha256':E.identity(mutated),
                 'boundary':'synthetic semantic input after validated transport; no boot repetition'}
-        reject(name,'TLB '+boundary,lambda mutated=mutated:V.verify_tlb(mutated,topology,root,True),recipe)
+        reject(name,'TLB '+boundary,lambda mutated=mutated:V.verify_tlb(mutated,topology,root,True,timing_contract=timing_contract),recipe)
     original=(ROOT/'kernel/src/core/interrupts.c').read_text();T.dispatch_semantics(original)
     header=(ROOT/'kernel/src/apic/lapic.h').read_text()
     header_contract=T.lapic_header_contract
@@ -312,7 +313,7 @@ def compiled(output,cases):
                 'recipe':{'path':'kernel/src/core/interrupt_vectors.h','old':old,'new':new,
                           'base_sha256':E.identity(original),'materialized_sha256':E.sha(header)}})
         runtime_sources=['scripts/tlb-runtime-host.c','kernel/src/apic/lapic_delivery.c',
-                         'kernel/src/memory/tlb_interval.c','kernel/src/smp/cpu_request_state.c','kernel/src/smp/cpu_request.c']
+                         'kernel/src/memory/tlb_interval.c','kernel/src/smp/cpu_request_state.c','kernel/src/smp/cpu_request.c','kernel/src/smp/cpu_request_pair.c']
         for name in runtime_sources:
             target=root/name;target.parent.mkdir(parents=True,exist_ok=True);shutil.copy2(ROOT/name,target)
         header.write_text(original)

@@ -15,7 +15,7 @@ typedef struct dpc_job
 } dpc_job_t;
 
 static queue_head_t g_dpc_queue;
-static spinlock_t g_dpc_lock;
+static spinlock_t g_dpc_lock = SPINLOCK_INITIALIZER(LOCK_CLASS_DPC);
 static semaphore_t g_dpc_sem;
 static volatile uint8_t g_dpc_initialized;
 static volatile uint8_t g_dpc_worker_started;
@@ -64,7 +64,7 @@ void dpc_init(void)
 {
     __atomic_store_n(&g_dpc_initialized, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&g_dpc_worker_started, 0, __ATOMIC_RELEASE);
-    spinlock_init(&g_dpc_lock);
+    spinlock_init_named(&g_dpc_lock, LOCK_CLASS_DPC);
     queue_init(&g_dpc_queue);
 
     sem_init(&g_dpc_sem, 0);

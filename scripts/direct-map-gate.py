@@ -42,7 +42,7 @@ def static(evidence):
 
 def host(evidence):
     destination=evidence
-    if (evidence/'direct-host.json').exists():
+    if (evidence/'direct-host.json').exists() or (evidence/'host-inputs.json').exists():
         destination=evidence/'stage-revisions/direct-host'/G.stamp();destination.mkdir(parents=True)
     inputs={'build':E.manifest(),'harness':E.manifest(harness=True)}
     E.write(destination/'host-inputs.json',inputs)

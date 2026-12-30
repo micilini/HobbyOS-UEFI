@@ -12,6 +12,7 @@
 #include <stddef.h>
 
 #ifdef HOBBYOS_SELFTEST
+#include "allocator_test.h"
 
 static uint64_t g_alloctest_foreign_object;
 
@@ -187,6 +188,8 @@ static bool alloctest_heap(HeapHardeningStats *delta, bool *census_ok)
 
 static bool alloctest_pmm(PmmHardeningStats *delta, bool *census_ok)
 {
+    /* Exercise the original bitmap search even on a warmed CPU. */
+    pmm_cache_drain();
     uint64_t free_before = pmm_get_free_memory();
     PmmHardeningStats before;
     PmmHardeningStats after;
@@ -200,7 +203,7 @@ static bool alloctest_pmm(PmmHardeningStats *delta, bool *census_ok)
 
     pmm_free_frame(NULL);
     pmm_free_frame((uint8_t *)frame + 1u);
-    pmm_free_frame((void *)(uintptr_t)pmm_get_total_memory());
+    pmm_free_frame((void *)(uintptr_t)pmm_physical_span());
     pmm_free_frame(pmm_test_reserved_frame());
     ok = ok && pmm_get_free_memory() + PAGE_SIZE == free_before;
 
@@ -317,6 +320,9 @@ static int alloctest_hardening(void)
 
 int cmd_alloctest(int argc, char **argv)
 {
+    if (argc == 2 && !strcmp(argv[1], "numa")) return numa_allocation_test();
+    if (argc == 2 && !strcmp(argv[1], "cache")) return allocator_test_run();
+    if (argc == 2 && !strcmp(argv[1], "census")) return allocator_test_census();
     if (argc != 2 || strcmp(argv[1], "hardening") != 0)
     {
         serial_write_all(

@@ -496,7 +496,8 @@ def selected_native(campaign, transport):
         E.require(E.identity(started['harness']) == started['harness_sha256'], 'native captured harness digest')
         for name in result['commands']:
             receipt = read(attempt / name); output = (attempt / name).with_suffix('.stdout.log')
-            E.require(receipt['exit_status'] == 0 and receipt['build_input_sha256'] == result['build_input_sha256'] and
+            E.require(module('memory-current-regression').verified_collection_exit(receipt, result) and
+                      receipt['build_input_sha256'] == result['build_input_sha256'] and
                       E.sha(output) == receipt['stdout_sha256'], 'native command exit/source/output proof')
         if key == 'canonical-builds': results[key] = canonical_builds(campaign, transport)
         elif key == 'foundation': results[key] = foundation(root, transport)
@@ -635,6 +636,8 @@ def regression_ledger(campaign, transport):
             E.safe(item['path']); recorded = transport.content[prefix + item['path']]
             E.require(recorded['sha256'] == item['sha256'] and recorded['size'] == item['size'], 'portable ledger raw identity differs')
         attempt = campaign / row['attempt']; result = R.family_result(attempt, transport)
+        E.require(row.get('report_dependency') == result.get('report_dependency'),
+                  'portable collection/replay disposition differs')
         E.require(row['requirement_binding'] == R.requirement_binding(row['key'], read(attempt / 'started.json'), result),
                   'portable regression requirement authority differs')
         E.require(row['commands'] == [row['attempt'] + '/' + name for name in result['commands']], 'portable ledger command inventory')
@@ -642,7 +645,7 @@ def regression_ledger(campaign, transport):
         E.require(len(expected) == len(row['commands']), 'portable ledger command count')
         for name, (argv, environment) in zip(row['commands'], expected):
             receipt = read(campaign / name)
-            E.require(receipt['exit_status'] == 0 and receipt['build_input_sha256'] == row['build_input_sha256'] and
+            E.require(R.verified_collection_exit(receipt, result) and receipt['build_input_sha256'] == row['build_input_sha256'] and
                       receipt['started_ns'] < receipt['finished_ns'], 'portable failed/stale regression command')
             regression_command_binding(transport, campaign / name, receipt, (argv, environment), row['key'])
     return {'status': 'PASS', 'requirements': len(ledger['rows'])}

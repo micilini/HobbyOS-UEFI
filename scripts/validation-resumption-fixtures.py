@@ -26,7 +26,11 @@ HOST_EPOCH_CASES = set('host-epoch-reset host-epoch-overlap host-epoch-missing '
     'host-interruption-success host-interruption-wrong-epoch host-interruption-raw '
     'host-interruption-changed-raw host-interruption-missing-raw '
     'host-interruption-wrong-candidate host-interruption-wrong-host '
-    'host-epoch-historical-contract'.split())
+    'host-epoch-historical-contract adopted-clock-original adopted-clock-changed-origin '
+    'adopted-clock-changed-start adopted-clock-changed-completion adopted-clock-readback '
+    'adopted-clock-non-utc adopted-clock-overlap adopted-clock-wrong-kind '
+    'adopted-directory-original adopted-directory-unlisted-boot adopted-directory-unverified '
+    'adopted-directory-missing-record'.split())
 def module(name):
     spec=importlib.util.spec_from_file_location('resume_'+name.replace('-','_'),ROOT/'scripts'/(name+'.py'))
     result=importlib.util.module_from_spec(spec);sys.modules[spec.name]=result;spec.loader.exec_module(result)
@@ -57,11 +61,24 @@ def verify_receipt(result):
     required.update('completed-native-replay completed-native-failed-command '
         'completed-native-changed-raw completed-native-wrong-origin completed-native-wrong-target '
         'completed-native-missing-proof completed-native-portable-target completed-native-portable-wrong-target'.split())
+    required.update('report-dependency-'+name for name in (
+        'replay', 'original-preserved', 'portable', 'other-error', 'other-input',
+        'missing-final-build', 'duplicate-failure', 'failed-verifier',
+        'missing-verifier', 'old-verifier', 'missing-stack-audit', 'new-boots',
+        'wrong-exit', 'wrong-command', 'restored', 'native-relocated',
+        'relocated-wrong-source', 'relocated-wrong-directory', 'relocated-wrong-verifier'))
+    required.update(('build-role-explicit-disabled-autorun', 'build-role-enabled-autorun',
+                     'build-role-duplicate-autorun', 'build-role-selftest-default',
+                     'build-role-assignment-order', 'build-role-enabled-latency'))
+    required.update('foundation-reuse-'+name for name in (
+        'positive', 'other-failure', 'guest-serial', 'guest-command', 'guest-result',
+        'failed-completed-stage', 'changed-source', 'changed-original', 'restored'))
     required.update('portable-scope-without-git portable-scope-source-bytes '
         'portable-scope-rebound-current-tree portable-scope-baseline-tree '
         'portable-scope-unlisted-source portable-scope-missing-source portable-scope-symlink '
         'portable-scope-unapproved-edit portable-scope-baseline-identity '
         'portable-scope-restored-positive'.split())
+    if __import__('device_cache_current').enabled():required.add('cache-terminal-proof-missing')
     required.update('selector-contract-'+state+suffix for state in ('unset','physical','owned','direct','low')
                     for suffix in ('','-exception'))
     if os.environ.get('HOBBYOS_VALIDATION_CONTRACT') in ('kernel-image-protection','guarded-kernel-stacks'):
@@ -98,6 +115,8 @@ def portable_scope_cases(check, gate, root):
         import low_current as D
     elif direct:
         import direct_current as D
+    import device_cache_current as CACHE
+    if CACHE.enabled():D=CACHE
     if (ROOT/'.git').exists():
         P.export(ROOT,package)
         rows=[]
@@ -152,7 +171,7 @@ def portable_scope_cases(check, gate, root):
     rebound(row,extra);changed['files'].append(row);changed['export_tree']=P.source_tree(changed['files'])
     manifest.write_text(json.dumps(changed))
     with patch.object(D,'ROOT',package/'source'):
-        reason=('unrelated guarded-stack edit' if os.environ.get('HOBBYOS_VALIDATION_CONTRACT')=='guarded-kernel-stacks' else 'unrelated image protection edits' if os.environ.get('HOBBYOS_VALIDATION_CONTRACT')=='kernel-image-protection' else 'unrelated low-domain edits' if os.environ.get('HOBBYOS_VALIDATION_CONTRACT')=='low-address-isolation'
+        reason=('unrelated device cache edit' if CACHE.enabled() else 'unrelated guarded-stack edit' if os.environ.get('HOBBYOS_VALIDATION_CONTRACT')=='guarded-kernel-stacks' else 'unrelated image protection edits' if os.environ.get('HOBBYOS_VALIDATION_CONTRACT')=='kernel-image-protection' else 'unrelated low-domain edits' if os.environ.get('HOBBYOS_VALIDATION_CONTRACT')=='low-address-isolation'
                 else 'unrelated RAM mapping edits' if direct else 'unrelated device mapping edits')
         check('portable-scope-unapproved-edit',lambda:D.scope('owned-device-mapping'),reason)
     extra.unlink();manifest.write_bytes(saved)
@@ -256,6 +275,50 @@ def host_epoch_cases(check):
     with patch.dict(os.environ,{'HOBBYOS_VALIDATION_CONTRACT':'low-address-isolation'}):
         check('host-epoch-historical-contract',lambda:verifier.attempt_order([first,second]),
               'host clock successor used outside current contract')
+    with tempfile.TemporaryDirectory(prefix='adopted-clock-fixture-') as temporary:
+        root=Path(temporary)
+        raw={'candidate_id':'a'*64,'profile':'q35-kvm-smp8','started_ns':900,'finished_ns':950,
+             'started_utc':'2026-10-02T15:00:00.000000+00:00','status':'COLLECTED','cleanup':True,
+             'readback':False,'low_bootstrap_readback':False,'production':False}
+        E.write(root/'launch.json',{'candidate_id':raw['candidate_id'],'host_boot_id':old,'monotonic_ns':901})
+        def adopted(value=raw, *, changed=None, end=None, origin=None, kind='existing-ordinary-boot'):
+            (root/'result.json').write_bytes(E.canonical(value));before=(root/'result.json').read_bytes()
+            start={key:value[key] for key in ('candidate_id','profile','started_ns','started_utc')}
+            start['adoption']={'kind':kind,'original_result_sha256':origin or E.sha(root/'result.json')}
+            if changed is not None:start['started_utc']=changed
+            finish={'status':'PASS','adopted_existing_boot':True,'result_sha256':E.sha(root/'result.json'),
+                    'finished_ns':value['finished_ns'] if end is None else end}
+            clock=verifier.attempt_clock(root,start,finish)
+            E.require((root/'result.json').read_bytes()==before and clock['clock']['started_utc']=='20261002T150000.000000Z',
+                      'adopted clock changed the original instant or receipt')
+            return dict(start,**finish,**clock)
+        check('adopted-clock-original',lambda:verifier.attempt_order([adopted()]))
+        check('adopted-clock-changed-origin',lambda:adopted(origin='b'*64),'adopted ordinary clock binding')
+        check('adopted-clock-changed-start',lambda:adopted(changed='2026-10-02T15:00:01.000000+00:00'),
+              'adopted ordinary clock binding')
+        check('adopted-clock-changed-completion',lambda:adopted(end=951),'adopted ordinary clock binding')
+        check('adopted-clock-readback',lambda:adopted(dict(raw,readback=True)),'adopted ordinary clock binding')
+        check('adopted-clock-non-utc',lambda:adopted(dict(raw,started_utc='2026-10-02T12:00:00.000000-03:00')),
+              'adopted ordinary timestamp is not explicit UTC')
+        check('adopted-clock-overlap',lambda:verifier.attempt_order([adopted(),first]),'inconsistent attempt chronology')
+        check('adopted-clock-wrong-kind',lambda:adopted(kind='diagnostic-boot'),'adopted ordinary clock binding')
+        ordinary=root/'profiles/current';ordinary.mkdir(parents=True)
+        (ordinary/'result.json').write_bytes(b'Synthetic directory fixture.\n')
+        supplemental=root/'supplement-runs/ordinary';supplemental.mkdir(parents=True)
+        (supplemental/'result.json').write_bytes(b'Synthetic directory fixture.\n')
+        rows=[{'path':'profiles/current'}, {'path':'supplement-runs/ordinary','status':'PASS',
+              'adoption':{'kind':'existing-ordinary-boot'},'validated':{},'clock':{}}]
+        check('adopted-directory-original',lambda:verifier.verify_attempt_directories(root,rows))
+        omitted=root/'profiles/unlisted';omitted.mkdir();(omitted/'result.json').write_bytes(b'Unlisted synthetic record.\n')
+        check('adopted-directory-unlisted-boot',lambda:verifier.verify_attempt_directories(root,rows),
+              'run omitted from attempt inventory')
+        (omitted/'result.json').unlink();omitted.rmdir()
+        unverified=copy.deepcopy(rows);del unverified[1]['validated']
+        check('adopted-directory-unverified',lambda:verifier.verify_attempt_directories(root,unverified),
+              'unverified adopted ordinary directory')
+        (supplemental/'result.json').unlink()
+        check('adopted-directory-missing-record',lambda:verifier.verify_attempt_directories(root,rows),
+              'unverified adopted ordinary directory')
     with tempfile.TemporaryDirectory(prefix='interrupted-host-fixture-') as temporary:
         root=Path(temporary)
         start={'candidate_id':'a'*64,'started_ns':900,'started_utc':'20261002T150000.000000Z'}
@@ -327,6 +390,154 @@ def runtime_revision_cases(check,root,source,harness,prefix='low',tag=''):
               S.runtime_receipt(failed,prefix)==failed/(prefix+'-runtime.json'),'failed runtime revision was published')
     check(tag+'runtime-revision-restored',revision_ok)
 
+def report_dependency_cases(check):
+    def put(path, value): path.write_bytes(E.canonical(value))
+    native = module('memory-current-regression')
+    source = E.identity(E.manifest())
+    with tempfile.TemporaryDirectory(prefix='report-dependency-') as temporary:
+        root = Path(temporary)
+        attempt = root/'campaign/regression-attempts/interrupts'
+        (attempt/'evidence').mkdir(parents=True)
+        original = {'status':'FAIL','key':'interrupts','commands':['command-0.json'],
+                    'build_input_sha256':source,'finished_ns':10}
+        put(attempt/'result.json', original)
+        put(attempt/'started.json', {'synthetic':True})
+        missing = root/'campaign/candidates/production/candidate.json'
+        failure = "[IRQ][EVIDENCE] FAIL reason=[Errno 2] No such file or directory: '"+str(missing)+"'"
+        raw = '[IRQ][FINAL_BUILD] PASS\n'+failure+'\n'
+        collection = {'exit_status':1,'argv':['scripts/test-interrupt-bringup.sh','current'],
+                      'environment':{'HOBBYOS_TEST_ARTIFACT':str(attempt/'evidence')},
+                      'build_input_sha256':source}
+        proof = attempt/'verification'; proof.mkdir()
+        (proof/'stdout.log').write_text('[IRQ][EVIDENCE] PASS\n')
+        verification = {'exit_status':0,'build_input_sha256':source,'started_ns':11,'finished_ns':12,
+            'argv':['python3','-B','scripts/verify-interrupt-bringup.py','verify','current'],
+            'environment':{'HOBBYOS_TEST_ARTIFACT':str(attempt/'evidence')},
+            'stdout_sha256':E.sha(proof/'stdout.log')}
+        def reset():
+            (attempt/'command-0.stdout.log').write_text(raw)
+            put(attempt/'command-0.json', dict(collection,stdout_sha256=E.sha(attempt/'command-0.stdout.log')))
+            put(proof/'command.json',verification)
+            completed={'schema':1,'status':'PASS','fresh_boots':0,'build_input_sha256':source,
+                'original_sha256':E.sha(attempt/'result.json'),'started_sha256':E.sha(attempt/'started.json'),
+                'commands':{'command-0.json':E.sha(attempt/'command-0.json')},
+                'verification':'verification','verification_sha256':E.sha(proof/'command.json'),
+                'report_dependency':native.report_dependency_failure(attempt,original),
+                'stack_services':{'synthetic':True}}
+            put(attempt/'replayed-result.json',completed)
+            return completed
+        completed=reset()
+        check('report-dependency-replay',lambda:E.require(
+            native.family_result(attempt)['report_dependency']['collection_status']=='FAIL_PRESERVED',
+            'failure disposition lost'))
+        check('report-dependency-original-preserved',lambda:E.require(
+            json.loads((attempt/'result.json').read_text())==original and
+            json.loads((attempt/'command-0.json').read_text())['exit_status']==1,
+            'original collection changed'))
+        portable=module('memory-portable-replay').Transport.__new__(module('memory-portable-replay').Transport)
+        portable.paths={str(attempt/'evidence/evidence.json'):attempt/'evidence/evidence.json'}
+        check('report-dependency-portable',lambda:native.family_result(attempt,portable))
+        for name,text in (
+            ('other-error',raw.replace('[Errno 2]','[Errno 13]')),
+            ('other-input',raw.replace('production/candidate.json','selftest/candidate.json')),
+            ('missing-final-build',failure+'\n'),
+            ('duplicate-failure',raw+failure+'\n')):
+            reset();(attempt/'command-0.stdout.log').write_text(text)
+            put(attempt/'command-0.json',dict(collection,stdout_sha256=E.sha(attempt/'command-0.stdout.log')))
+            check('report-dependency-'+name,lambda:native.report_dependency_failure(attempt,original),
+                  'report dependency failure boundary differs')
+        for name,changes in (('failed-verifier',{'exit_status':1}),('old-verifier',{'started_ns':9})):
+            completed=reset();put(proof/'command.json',dict(verification,**changes))
+            put(attempt/'replayed-result.json',dict(completed,verification_sha256=E.sha(proof/'command.json')))
+            check('report-dependency-'+name,lambda:native.family_result(attempt),
+                  'completed native replay verification binding')
+        reset();(proof/'command.json').unlink()
+        check('report-dependency-missing-verifier',lambda:native.family_result(attempt),'No such file')
+        for name,changes in (('missing-stack-audit',{'stack_services':None}),('new-boots',{'fresh_boots':1})):
+            completed=reset();put(attempt/'replayed-result.json',dict(completed,**changes))
+            check('report-dependency-'+name,lambda:native.family_result(attempt),'report dependency replay binding')
+        for name,changes in (('wrong-exit',{'exit_status':2}),('wrong-command',{'argv':['false']})):
+            reset();command=json.loads((attempt/'command-0.json').read_text())
+            put(attempt/'command-0.json',dict(command,**changes))
+            check('report-dependency-'+name,lambda:native.report_dependency_failure(attempt,original),
+                  'report dependency command binding')
+        reset();check('report-dependency-restored',lambda:native.family_result(attempt))
+        collection['environment']['PYTHONPATH']=str(root/'scripts')
+        completed=reset()
+        relocated=root/'relocated';copy=relocated/attempt.relative_to(root)
+        shutil.copytree(attempt,copy)
+        with patch.object(native,'ROOT',relocated):
+            check('report-dependency-native-relocated',lambda:native.family_result(copy))
+            captured=json.loads((copy/'command-0.json').read_text())
+            changed=json.loads(E.canonical(captured))
+            changed['environment']['PYTHONPATH']=str(root/'wrong-source/scripts')
+            put(copy/'command-0.json',changed)
+            check('report-dependency-relocated-wrong-source',
+                  lambda:native.report_dependency_failure(copy,original),'report dependency target differs')
+            put(copy/'command-0.json',captured)
+            other=copy.with_name('other-interrupts');shutil.copytree(copy,other)
+            check('report-dependency-relocated-wrong-directory',
+                  lambda:native.report_dependency_failure(other,original),'report dependency target differs')
+            changed=json.loads(E.canonical(verification))
+            changed['environment']['HOBBYOS_TEST_ARTIFACT']=str(attempt.parent/'other-interrupts/evidence')
+            put(copy/'verification/command.json',changed)
+            put(copy/'replayed-result.json',dict(completed,
+                verification_sha256=E.sha(copy/'verification/command.json')))
+            check('report-dependency-relocated-wrong-verifier',lambda:native.family_result(copy),
+                  'completed native replay verification binding')
+
+
+def foundation_reuse_cases(check):
+    native = module('memory-current-regression'); source = E.identity(E.manifest())
+    with tempfile.TemporaryDirectory(prefix='foundation-reuse-') as temporary:
+        campaign = Path(temporary); attempt = campaign/'regression-attempts/foundation'
+        profile = attempt/'evidence/negative-contract/diagnostic-negative/profiles/timer-ref-no-release-kvm-smp4'
+        (profile/'qemu').mkdir(parents=True)
+        original = {'status': 'FAIL', 'key': 'foundation', 'build_input_sha256': source,
+                    'commands': ['command-0.json', 'command-1.json', 'command-2.json']}
+        def put(path, row): path.write_bytes(E.canonical(row))
+        put(attempt/'result.json', original); put(attempt/'started.json', {'build_input_sha256':source})
+        candidate = campaign/'candidates/selftest'
+        commands = [['scripts/test-foundation-regression.sh', 'existing-all', str(candidate), 'memory-diagnostic-current'],
+                    ['scripts/test-foundation-regression.sh', 'production'],
+                    ['scripts/test-foundation-regression.sh', 'diagnostic-negative']]
+        for index, argv in enumerate(commands):
+            (attempt/f'command-{index}.stdout.log').write_text('synthetic fixture\n')
+            put(attempt/f'command-{index}.json', {'argv':argv, 'exit_status':1 if index==2 else 0,
+                'build_input_sha256':source, 'started_ns':1, 'finished_ns':2,
+                'stdout_sha256':E.sha(attempt/f'command-{index}.stdout.log'), 'environment':{
+                    'PYTHONPATH':str(ROOT/'scripts'), 'HOBBYOS_STACK_NATIVE_AUDIT':str(attempt/'evidence/service-audits'),
+                    'FOUNDATION_EVIDENCE_DIR':str(attempt/'evidence'/('', 'production-contract', 'negative-contract')[index])}})
+        socket = '/tmp/'+'a'*110+'/hmp.sock'
+        (profile/'qemu/qemu-trace.log').write_text(f"qemu-system-x86_64: -monitor unix:{socket},server=on,wait=off: UNIX socket path '{socket}' is too long\nPath must be less than 108 bytes\n")
+        for name in ('commands.jsonl', 'qemu/qemu-serial.log', 'qemu/qemu-debugcon.log'):(profile/name).write_bytes(b'')
+        def bind():
+            put(campaign/'foundation-reuse.json', {'schema':1, 'attempt':'regression-attempts/foundation',
+                'build_input_sha256':source, 'failed_receipt_sha256':E.sha(attempt/'result.json'),
+                'started_sha256':E.sha(attempt/'started.json'),
+                'commands':{name:E.sha(attempt/name) for name in original['commands']}})
+        bind();saved={p:p.read_bytes() for p in campaign.rglob('*') if p.is_file()}
+        def restore():
+            for p,data in saved.items():p.write_bytes(data)
+            if (profile/'result.json').exists():(profile/'result.json').unlink()
+        with patch.object(native.candidates,'resolve',return_value=candidate):
+            check('foundation-reuse-positive',lambda:native.foundation_reuse_origin(campaign))
+            for name,file,data,reason in (
+                ('other-failure',profile/'qemu/qemu-trace.log',b'QEMU guest fault\n','not a preboot socket-length failure'),
+                ('guest-serial',profile/'qemu/qemu-serial.log',b'BOOT\n','contains guest execution'),
+                ('guest-command',profile/'commands.jsonl',b'{}\n','contains guest execution'),
+                ('guest-result',profile/'result.json',b'{}\n','contains guest execution')):
+                file.write_bytes(data);check('foundation-reuse-'+name,lambda:native.foundation_reuse_origin(campaign),reason);restore()
+            changed=json.loads((attempt/'command-0.json').read_text());changed['exit_status']=1
+            put(attempt/'command-0.json',changed);bind()
+            check('foundation-reuse-failed-completed-stage',lambda:native.foundation_reuse_origin(campaign),'original command binding');restore()
+            changed=dict(original,build_input_sha256='0'*64);put(attempt/'result.json',changed);bind()
+            check('foundation-reuse-changed-source',lambda:native.foundation_reuse_origin(campaign),'original/source binding');restore()
+            put(attempt/'result.json',dict(original,status='PASS'))
+            check('foundation-reuse-changed-original',lambda:native.foundation_reuse_origin(campaign),'original/source binding');restore()
+            check('foundation-reuse-restored',lambda:native.foundation_reuse_origin(campaign))
+
+
 def run(output,base):
     cases=[]
     def check(name,action,reason=None):
@@ -340,6 +551,22 @@ def run(output,base):
     gate=module('device-mapping-gate');source=E.identity(E.manifest());harness=E.identity(E.manifest(harness=True))
     if os.environ.get('HOBBYOS_VALIDATION_CONTRACT') in ('kernel-image-protection','guarded-kernel-stacks'):host_epoch_cases(check)
     selector_contract_cases(check)
+    report_dependency_cases(check)
+    foundation_reuse_cases(check)
+    builder=module('memory-observation-gate');production=['DEBUG_ASSERT=0','SELFTEST=0','IRQ_LATENCY=0']
+    check('build-role-explicit-disabled-autorun',lambda:E.require(
+        builder.equivalent_build_role(production+['SELFTEST_AUTORUN=0'],production), 'explicit disabled autorun differs'))
+    check('build-role-enabled-autorun',lambda:E.require(not
+        builder.equivalent_build_role(production+['SELFTEST_AUTORUN=1'],production), 'enabled autorun accepted'))
+    check('build-role-duplicate-autorun',lambda:builder.equivalent_build_role(
+        production+['SELFTEST_AUTORUN=0','SELFTEST_AUTORUN=0'],production),'ambiguous build role assignments')
+    check('build-role-selftest-default',lambda:E.require(builder.equivalent_build_role(
+        ['SELFTEST=1','SELFTEST_AUTORUN=0','IRQ_LATENCY=0'],['SELFTEST=1']), 'disabled defaults differ'))
+    check('build-role-assignment-order',lambda:E.require(builder.equivalent_build_role(
+        ['SELFTEST=0','SELFTEST_AUTORUN=0','DEBUG_ASSERT=0','IRQ_LATENCY=0'],
+        ['DEBUG_ASSERT=0','SELFTEST=0']), 'assignment order changed role'))
+    check('build-role-enabled-latency',lambda:E.require(not builder.equivalent_build_role(
+        ['SELFTEST=1','IRQ_LATENCY=1'],['SELFTEST=1']), 'latency role accepted as ordinary'))
     with tempfile.TemporaryDirectory(prefix='validation-resumption-') as temporary:
         root=Path(temporary);evidence=root/'evidence';evidence.mkdir()
         native=module('memory-current-regression');attempt=root/'completed-native';attempt.mkdir()
@@ -541,17 +768,26 @@ def run(output,base):
         if os.environ.get('HOBBYOS_VALIDATION_CONTRACT')=='guarded-kernel-stacks':
             import stack_guard_evidence as stack
             stack_services=stack.maintenance(base,audits,root,V.topology(serial))
-        call=lambda data,proof=protection,stack_proof=stack_services:V.terminal_chronology(data,cycles,views,root,targets,proof,stack_proof)
+        cache=None
+        if __import__('device_cache_current').enabled():
+            import device_cache_evidence
+            cache=device_cache_evidence.inventory(mapping,views,V.topology(serial))
+            check('cache-terminal-proof-missing',lambda:V.terminal_chronology(
+                audits,cycles,views,root,targets,protection,stack_services),'terminal cache decision proof missing')
+        call=lambda data,proof=protection,stack_proof=stack_services:V.terminal_chronology(data,cycles,views,root,targets,proof,stack_proof,cache)
         check('old-order',lambda:V.complete_command_order(V.WORKLOAD_CAPTURE_COMMANDS),
               'final mapping maintenance follows the last service audit')
         synthetic=copy.deepcopy(audits);second=synthetic[1];checkpoint=second['AUDIT'][0]
-        count=2*len(cycles[1]);tail_stack=copy.deepcopy(stack_services)
+        # Match the native lifetime contract: the sealed cache implementation
+        # emits one synchronous release request; historical mappings emitted two.
+        requests_per_cycle=1 if __import__('device_cache_current').enabled() else 2
+        count=requests_per_cycle*len(cycles[1]);tail_stack=copy.deepcopy(stack_services)
         if [row['payload'] for row in transactions]==V.WORKLOAD_CAPTURE_COMMANDS:
             missing_tail=audits
             before=T.n(checkpoint,'before');extra=[]
             for cycle in cycles[1]:
                 pages=D.number(cycle,'backing')//4096;first=D.number(cycle,'va')&~4095
-                for _ in range(2):
+                for _ in range(requests_per_cycle):
                     row=copy.deepcopy(synthetic[0]['SERVICE'][-1])
                     row.update(generation=str(before+len(extra)+1),operation='1',mapping='1',first=hex(first),
                                last=hex(first+(pages-1)*4096),pages=str(pages),strategy='1')
@@ -563,7 +799,7 @@ def run(output,base):
             checkpoint['after']=str(T.n(checkpoint,'after')+len(extra))
         else:
             V.complete_command_order([row['payload'] for row in transactions]);call(audits)
-            missing_tail=copy.deepcopy(audits);tail=missing_tail[1];count=2*len(cycles[1])
+            missing_tail=copy.deepcopy(audits);tail=missing_tail[1];count=requests_per_cycle*len(cycles[1])
             if stack_services is None:
                 tail['SERVICE']=tail['SERVICE'][count:]
                 renumber=lambda generation:generation-count

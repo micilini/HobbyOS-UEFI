@@ -4,6 +4,9 @@
 #include <stdbool.h>
 #include "list.h"
 #include "task.h"
+#include "../smp/smp_topology.h"
+
+#define TIMER_CLAIM_BUDGET 8u
 typedef void (*timer_callback_t)(void *ctx);
 typedef uint64_t timer_id_t;
 #define TIMER_ID_INVALID ((timer_id_t)0)
@@ -18,6 +21,9 @@ typedef struct {
     uint64_t task_ref_duplicate_release;
     uint32_t pending;
     uint32_t claimed_now;
+#ifdef HOBBYOS_SELFTEST
+    uint32_t dispatching_now;
+#endif
 } timer_stats_t;
 typedef struct { uint8_t active; task_id_t task_id; uint64_t generation; } timers_test_claim_hold_snapshot_t;
 typedef struct {
@@ -42,9 +48,18 @@ bool timers_add_callback(uint64_t delay_ms, timer_callback_t cb, void *ctx, time
 bool timers_arm_task_wake(uint64_t delay_ms, task_id_t id, uint64_t lifecycle,
                           uint64_t wait_generation, task_wake_reason_t reason, timer_handle_t *out);
 timer_cancel_result_t timers_cancel(timer_handle_t handle);
-void timers_poll(void);
-void timers_poll_at(uint64_t now_ms);
-void timers_test_fail_next_allocation(void);
+typedef enum { TIMER_POLL_INVALID, TIMER_POLL_BUSY, TIMER_POLL_PAUSED, TIMER_POLL_COMPLETE } timer_poll_result_t;
+timer_poll_result_t timers_poll_at(cpu_slot_t slot, uint64_t now_ms);
+cpu_slot_t timers_handle_owner(timer_handle_t handle);
+
+#ifdef HOBBYOS_SELFTEST
+struct timer_node;
+struct timer_node *timers_test_reserve(void);
+void timers_test_discard(struct timer_node *node);
+bool timers_test_publish_reserved(struct timer_node **reserved, timer_callback_t cb,
+                                  void *ctx, timer_handle_t *out);
+bool timers_test_dispatch_active(timer_handle_t handle);
+bool timers_test_backlog_drained(timer_stats_t *out);
 void timers_test_hold_claimed(bool hold);
 void timers_test_hold_claimed_task(task_id_t id,bool hold);
 bool timers_test_set_claim_hold(task_id_t id,bool hold);
@@ -55,10 +70,15 @@ bool timers_test_order_finish(uint64_t generation,
                               timers_test_order_snapshot_t *out);
 bool timers_test_handle_present(timer_handle_t handle,
                                 timer_node_state_t *out_state);
+task_wait_result_t timers_test_sleep_oom(uint64_t ms, bool *injected);
+/* Copy identities only. Failure never grants credit to a truncated sample. */
+bool timers_test_claimed_handles(timer_handle_t *out, uint32_t capacity,
+                                 uint32_t *count);
 bool timers_test_find_claimed_task_wake(task_id_t id,timer_handle_t *out,uint64_t *lifecycle,uint64_t *wait_generation);
 bool timers_test_task_wake_snapshot(task_handle_t target,timers_test_task_wake_snapshot_t *out);
 int timers_test_dispatch_task_wake(task_id_t id, uint64_t lifecycle, uint64_t wait_generation);
 task_wait_result_t timers_test_fallback_delay(uint64_t ms, bool interrupts_enabled);
+#endif
 void timers_get_stats(timer_stats_t *out);
 bool timers_validate(void);
 task_wait_result_t timer_sleep_interruptible(uint64_t ms);

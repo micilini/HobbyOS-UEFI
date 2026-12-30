@@ -340,6 +340,10 @@ def run(evidence,output,diagnostic=None):
             for name in ('symbols.txt','qemu-serial.log','commands.jsonl'):shutil.copyfile(origin/name,fatal/name)
             raw=(fatal/'qemu-serial.log').read_text();result=json.loads((origin/'result.json').read_text())
             commands=[json.loads(line) for line in (origin/'framed.jsonl').read_text().splitlines()]
+            import concurrency_current as CURRENT
+            if CURRENT.enabled():
+                commands=CURRENT.terminal_native_rows(origin,commands,raw.splitlines(),
+                    module('verify-memory-observation').FOUNDATION)
             lines=raw.splitlines();cpus={int(r['slot']):(int(r['apic']),r['role']) for r in W.LOW.records(lines,'[SMP][CPU] ONLINE ')}
             def check():return S.destructive_records(fatal,(fatal/'qemu-serial.log').read_text().splitlines(),cpus,commands,result,kind)
             expected=check();prefix='[STACK_FAULT] ' if kind=='stack-overflow' else '[STACK_GUARD][TIMEOUT] '

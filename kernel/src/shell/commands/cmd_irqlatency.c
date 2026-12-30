@@ -12,6 +12,12 @@
 #include "../../core/runtime_ready.h"
 #include "../../core/clock.h"
 #include "../../core/scheduler.h"
+#include "../serial_console.h"
+#ifdef HOBBYOS_SERIAL_PROOF_CONTROL
+#define PHYSICAL_REFERENCE_SCHEMA 6u
+#else
+#define PHYSICAL_REFERENCE_SCHEMA 5u
+#endif
 #if !defined(HOBBYOS_SERIAL_PROOF_ID) || HOBBYOS_SERIAL_PROOF_ID == 0
 #error Serial diagnostic requires a nonzero immutable build identity
 #endif
@@ -36,24 +42,27 @@ static bool physical_serial_wait_boot(void)
 static int physical_serial_start_failure(uint64_t session,const char *stage,bool reference)
 {
     (void)stack_test_emit_checked("[PHYSICAL_LATENCY][END] version=%u build=0x%llx stage=%s status=INCOMPLETE timing_acceptance=NOT_GRANTED\n",
-                                 reference ? 5u : 4u,(unsigned long long)session,stage);
+                                 reference ? PHYSICAL_REFERENCE_SCHEMA : 4u,(unsigned long long)session,stage);
     return 1;
 }
 
 static int physical_serial_run(bool reference)
 {
+#ifdef HOBBYOS_SERIAL_PROOF_CONTROL
+    if (!reference || !serial_console_proof_context()) return 1;
+#endif
     uint64_t session=HOBBYOS_SERIAL_PROOF_ID;
     if (!physical_serial_wait_boot()) return physical_serial_start_failure(session,"boot_wait",reference);
     if (!runtime_ready_is_test_ready()) return physical_serial_start_failure(session,"boot_not_ready",reference);
     if (!stack_test_emit_checked("[PHYSICAL_LATENCY][BEGIN] version=%u build=0x%llx cpus=%u role=PHYSICAL_DIAGNOSTIC transport=uart-115200-8n1 proof_output=3 budget_ns=50000 boot_ready=%u%s\n",
-                        reference ? 5u : 4u,(unsigned long long)session,g_cpu_count,runtime_ready_is_test_ready()?1u:0u,
+                        reference ? PHYSICAL_REFERENCE_SCHEMA : 4u,(unsigned long long)session,g_cpu_count,runtime_ready_is_test_ready()?1u:0u,
                         reference ? " budget_role=REFERENCE_ONLY policy=linux-comparative-v1" : ""))
         return physical_serial_start_failure(session,"opening_transport",reference);
     int prepared=irq_latency_test_proof(true,session,1);
     int begun=prepared ? 1 : irq_latency_test_begin();
     if (prepared || begun) {
         (void)stack_test_emit_checked("[PHYSICAL_LATENCY][END] version=%u build=0x%llx prepared=%d begin=%d status=INCOMPLETE timing_acceptance=NOT_GRANTED\n",
-                            reference ? 5u : 4u,(unsigned long long)session,prepared,begun);
+                            reference ? PHYSICAL_REFERENCE_SCHEMA : 4u,(unsigned long long)session,prepared,begun);
         return 1;
     }
     char *args[]={"mem"};
@@ -71,7 +80,7 @@ static int physical_serial_run(bool reference)
     uint32_t uart_failed_ports=serial_proof_failure_mask();
     uint64_t aux_records,aux_bytes;serial_proof_aux_totals(&aux_records,&aux_bytes);
     bool emitted=stack_test_emit_checked("[PHYSICAL_LATENCY][END] version=%u build=0x%llx prepared=%d begin=%d memory=%d stress=%d finish=%d audit=%d export=%d status=%s aux_records=%llu aux_bytes=%llu uart_failed_ports=0x%x summary_available=%u cells=%u missing=%u invalid=%u unqualified=%u over_budget=%u maximum_ns=%llu maximum_cpu=%u maximum_path=%u measurement=%s%s timing_acceptance=NOT_GRANTED\n",
-        reference ? 5u : 4u,(unsigned long long)session,prepared,begun,memory,stress,finish,audit,exported,
+        reference ? PHYSICAL_REFERENCE_SCHEMA : 4u,(unsigned long long)session,prepared,begun,memory,stress,finish,audit,exported,
         complete ? "CAPTURE_COMPLETE" : "INCOMPLETE",(unsigned long long)aux_records,(unsigned long long)aux_bytes,
         uart_failed_ports,available,summary.cells,summary.missing,summary.invalid,summary.unqualified,summary.over_budget,
         (unsigned long long)summary.maximum_ns,summary.maximum_cpu,summary.maximum_path,

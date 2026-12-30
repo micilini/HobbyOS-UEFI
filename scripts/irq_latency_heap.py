@@ -2,16 +2,19 @@
 import irq_latency_evidence as V
 import irq_latency_pairs as P
 
-CONTRACT='continuous-mask-heap-stages-v1'
+LEGACY='continuous-mask-heap-stages-v1'
+CONTRACT='continuous-mask-heap-stages-v2'
 OPERATIONS={1:'allocation',2:'allocation-recheck',3:'free',4:'statistics',5:'integrity',
             6:'initialization',7:'initial-region-publication'}
 SITES={1:'region-validation',2:'first-fit',3:'containment-validation',4:'pointer-accounting',
        5:'coalescence',6:'allocation-metadata',7:'region-publication',8:'statistics',
-       9:'full-integrity',10:'initialization'}
+       9:'full-integrity',10:'initialization',11:'cache-refill-searches'}
 
 def verify(raw,cpus):
     n=V.number;need=V.require
-    need(len(raw['BEGIN'])==1 and raw['BEGIN'][0].get('heap_method')==CONTRACT,'heap method binding')
+    need(len(raw['BEGIN'])==1 and raw['BEGIN'][0].get('heap_method') in (LEGACY,CONTRACT),'heap method binding')
+    contract=raw['BEGIN'][0]['heap_method']
+    version=2 if contract==CONTRACT else 1
     clocks=P.clocks(raw,cpus)
     need(len(raw['TERMINAL'])==1 and n(raw['TERMINAL'][0],'invalid_boundaries')==0 and
          raw['TERMINAL'][0]['transport']=='COMPLETE','heap untracked transition/terminal')
@@ -25,7 +28,7 @@ def verify(raw,cpus):
         need(key not in points and key[3] in ('begin','end'),'heap duplicate/unknown endpoint');points[key]=p
     used_points=set();used_marks=set();result=[]
     for (cpu,op),r in sorted(rows.items()):
-        need(r['method']=='continuous-mask-heap-stages' and n(r,'version')==1 and n(r,'epoch')==1 and
+        need(r['method']=='continuous-mask-heap-stages' and n(r,'version')==version and n(r,'epoch')==1 and
              r['authority']=='DIAGNOSTIC_MINIMUM_EXPOSURE_ONLY' and r['below_budget']=='NOT_ESTABLISHED',
              'heap method/authority cannot become accepted upper bound')
         count=n(r,'count');seq=n(r,'sequence');cycles=n(r,'cycles');invalid=n(r,'invalid');size=n(r,'marks')
@@ -55,11 +58,20 @@ def verify(raw,cpus):
                 end=n(m,'tsc');site=n(m,'site');work=n(m,'work');byte_count=n(m,'bytes')
                 need(previous<end<n(b,'tsc') and site in SITES and site!=previous_site and
                      work<V.U64 and byte_count<V.U64,'heap stage order/site/work')
+                if site==11:
+                    need(version==2 and work>0 and byte_count==0,'heap refill search accounting')
                 stages.append(dict(site=site,name=SITES[site],begin=previous,end=end,raw_cycles=end-previous,
                     minimum_ns=(end-previous)*1000000000//upper,work=work,bytes=byte_count))
                 sites.append(site);previous=end;previous_site=site
             legal={1:([2],[2,6]),2:([2,6],[2,7],[2,7,2],[2,7,2,6]),
                    3:([1],[1,3],[1,3,4,5]),4:([8],),5:([9],),6:([10],),7:([7],)}
+            if version==2:
+                legal[1]+=([2,11,6],)
+                legal[2]+=([2],[2,11,6],[2,7,2,11,6])
+                legal[3]+=([4],)+tuple([4,5]*i for i in range(1,5))
+                if op==3 and sites[0]==4:
+                    need(all(s['work']==int(len(sites)>1) and s['bytes']==0 for s in stages[::2]),
+                         'heap drain pointer accounting')
             need(sites in legal[op],'heap actual operation/stage plan')
             stages.append(dict(site=0,name='observer-return-residual',begin=previous,end=n(b,'tsc'),
                 raw_cycles=n(b,'tsc')-previous,minimum_ns=(n(b,'tsc')-previous)*1000000000//upper,work=None,bytes=None))
@@ -80,7 +92,7 @@ def verify(raw,cpus):
             observed_violation=authority and minimum>=50000,below_budget_acceptance=False,
             witness=witness,stages=stages))
     need(set(points)==used_points and set(marks)==used_marks,'heap unused/invented point or stage')
-    return dict(status='PASS',contract=CONTRACT,rows=result,implementation_acceptance=False,
+    return dict(status='PASS',contract=contract,rows=result,implementation_acceptance=False,
                 below_budget_acceptance=False,unique_cause='SOURCE_AND_WORK_ASSESSMENT_REQUIRED')
 
 OPERATION_CONTRACT='heap-metadata-callsite-v1'

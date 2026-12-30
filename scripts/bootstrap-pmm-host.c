@@ -22,7 +22,7 @@ int main(void)
     assert(pmm_claim_bootstrap(&out) && out.physical==4096 && out.owner==BOOTSTRAP_TRAMPOLINE_OWNER);
     first=out;
     assert(pmm_claim_bootstrap(&out) && memcmp(&out,&first,sizeof(out))==0);
-    assert(g_free_frames==free_before && flags==saved_flags && locks==unlocks && !g_pmm_lock.locked);
+    assert(g_free_frames==free_before && flags==saved_flags && locks==unlocks && !g_pmm_lock.word);
     assert(pmm_validate_integrity());
     bitmap_set(&g_reserved_bitmap,1,false);
     out=(bootstrap_claim_t){.physical=99};

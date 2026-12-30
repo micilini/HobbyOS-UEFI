@@ -50,7 +50,7 @@ typedef struct {
 
 static task_cpu_sampler_t g_taskman_sampler;
 static taskman_stats_t g_taskman_stats;
-static spinlock_t g_taskman_stats_lock;
+static spinlock_t g_taskman_stats_lock = SPINLOCK_INITIALIZER(LOCK_CLASS_TASKMAN_STATS);
 static volatile uint32_t g_test_cap=TASKMAN_V1_MAX_ENTRIES;
 static volatile uint8_t g_fail_next_allocation;
 static volatile uint32_t g_test_cols,g_test_rows;
@@ -156,13 +156,38 @@ return count;
 return count<visible?count:visible;
 #endif
 }
-bool taskman_model_capture_from_source(taskman_model_t*m,taskman_snapshot_source_fn source,
- void*ctx,uint32_t max_entries)
-{if(!m||!source)return false;m->allocation_failed=0;uint32_t prior_cap=__atomic_load_n(&g_test_cap,__ATOMIC_ACQUIRE);uint32_t effective=max_entries&&max_entries<prior_cap?max_entries:prior_cap;for(uint32_t retry=0;retry<4;retry++){task_snapshot_result_t q=source(NULL,0,0,ctx);uint32_t want=q.total;if(want>effective)want=effective;if(!model_grow(m,want,effective)){m->total=q.total;m->truncated=1;if(!m->capacity)return false;task_snapshot_result_t f=source(m->tasks,m->capacity,0,ctx);m->count=f.written;m->total=f.total;m->registry_generation=f.registry_generation;m->sample_time_ns=f.sample_time_ns;break;}task_snapshot_result_t r=source(m->tasks,m->capacity,0,ctx);m->count=r.written;m->total=r.total;m->registry_generation=r.registry_generation;m->sample_time_ns=r.sample_time_ns;m->truncated=r.truncated||r.total>m->capacity;if(!m->truncated||m->capacity>=effective)break;m->snapshot_retries++;}taskman_sort_by_pid(m->tasks,m->count);m->sort_passes++;m->frames++;
+bool taskman_model_capture_from_source(taskman_model_t *m,taskman_snapshot_source_fn source,
+                                       void *ctx,uint32_t max_entries)
+{
+    if (!m || !source) return false;
+    m->allocation_failed=0;
+    uint32_t prior_cap=__atomic_load_n(&g_test_cap,__ATOMIC_ACQUIRE);
+    uint32_t effective=max_entries && max_entries<prior_cap?max_entries:prior_cap;
+    bool captured=false;
+    for (uint32_t retry=0;retry<4;retry++) {
+        task_snapshot_result_t probe=source(NULL,0,0,ctx);
+        if (probe.status!=TASK_OBSERVE_OK) return false;
+        uint32_t want=probe.total>effective?effective:probe.total;
+        bool grown=model_grow(m,want,effective);
+        if (!grown && !m->capacity) return false;
+        task_snapshot_result_t page=source(m->tasks,m->capacity,0,ctx);
+        /* A refused producer preserves its output. Retain the previous model;
+         * never interpret refusal as an empty successful frame. */
+        if (page.status!=TASK_OBSERVE_OK) return false;
+        m->count=page.written;m->total=page.total;
+        m->registry_generation=page.registry_generation;m->sample_time_ns=page.sample_time_ns;
+        m->truncated=!grown || page.truncated || page.total>m->capacity;
+        captured=true;
+        if (!grown || !m->truncated || m->capacity>=effective) break;
+        ++m->snapshot_retries;
+    }
+    if (!captured) return false;
+    taskman_sort_by_pid(m->tasks,m->count);++m->sort_passes;++m->frames;
 #ifdef HOBBYOS_TASKMAN_NEGATIVE_FIXED_128
-m->truncated=0;
+    m->truncated=0;
 #endif
-return true;}
+    return true;
+}
 static task_snapshot_result_t scheduler_source(task_snapshot_t*b,uint32_t cap,uint32_t off,void*ctx){(void)ctx;return scheduler_snapshot_tasks(b,cap,off);}
 static bool model_capture(taskman_model_t*m){return taskman_model_capture_from_source(m,scheduler_source,NULL,TASKMAN_V1_MAX_ENTRIES);}
 

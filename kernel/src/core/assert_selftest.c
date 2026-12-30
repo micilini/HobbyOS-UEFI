@@ -1,3 +1,4 @@
+#include "../smp/cpu_local.h"
 #include "assert_selftest.h"
 
 #include "dpc.h"
@@ -200,7 +201,7 @@ static bool assertion_test_lock_address_valid(uint64_t address)
 static void assertion_test_mark_observed(void)
 {
     cpu_slot_t slot = CPU_SLOT_INVALID;
-    if (smp_current_cpu_slot(&slot) && slot < HOBBYOS_MAX_CPUS)
+    if (cpu_local_current_slot(&slot) && slot < HOBBYOS_MAX_CPUS)
     {
         __atomic_store_n(&g_assertion_test_state.observed_slot, slot,
                          __ATOMIC_RELAXED);
@@ -421,7 +422,7 @@ static void assertion_test_runtime(void *unused)
         spinlock_t *lock = (spinlock_t *)(uintptr_t)address;
         (void)spin_lock_irqsave(lock);
         __atomic_store_n(&g_assertion_test_state.lock_acquired,
-                         __atomic_load_n(&lock->locked, __ATOMIC_RELAXED),
+                         spinlock_occupied(lock),
                          __ATOMIC_RELEASE);
         serial_write_all("[ASSERT_TEST][LOCK_HELD] acquired=1\n");
         KBUG_ON(g_assertion_test_state.lock_acquired == 1u);

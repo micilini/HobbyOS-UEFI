@@ -92,6 +92,7 @@ irq_external_common_entry:
 #else
     xor esi, esi
 #endif
+    mov rdx, qword ptr [rsp + 152 + IRQ_FRAME_EXTRA]
     call irq_external_dispatch
 #if defined(HOBBYOS_IRQ_LATENCY) && HOBBYOS_IRQ_LATENCY
     mov edi, dword ptr [rsp + 128 + IRQ_FRAME_EXTRA]

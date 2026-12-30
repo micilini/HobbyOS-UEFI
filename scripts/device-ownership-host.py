@@ -53,9 +53,9 @@ def run(output):
         'hub-buffer':(['scripts/usb-hub-buffer-host.c','kernel/src/drivers/usb/xhci/usb_hub.c'],[]),
         'hub-ownership':(['scripts/usb-hub-ownership-host.c','kernel/src/drivers/usb/xhci/usb_ownership.c'],[]),
         'probe':(['scripts/mapping-probe-host.c','kernel/src/memory/mapping_probe_match.c'],[]),
-        'origin':(['scripts/device-origin-host.c','kernel/src/memory/physical_contract.c','kernel/src/memory/ram_map_plan.c','kernel/src/memory/mapping_core.c',
+        'origin':(['scripts/device-origin-host.c','kernel/src/memory/cache_alias_history.c','kernel/src/cpu/cache_maintenance.c','kernel/src/memory/physical_contract.c','kernel/src/memory/ram_map_plan.c','kernel/src/memory/mapping_core.c',
                    'kernel/src/utils/bitmap.c','kernel/src/cpu/control_policy.c','kernel/src/memory/cache_attributes.c'],
-                  ['-DHOBBYOS_CONTROL_POLICY_HOST_TEST'])}
+                  ['-DHOBBYOS_CONTROL_POLICY_HOST_TEST','-DHOBBYOS_CACHE_HOST_TEST'])}
     decisions=summary_cases();results=[]
     for mode,flags in [('normal',[]),('ubsan',['-fsanitize=undefined','-fno-sanitize-recover=all']),
                        ('asan',['-fsanitize=address','-fno-omit-frame-pointer'])]:

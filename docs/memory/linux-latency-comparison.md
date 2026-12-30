@@ -1,5 +1,13 @@
 # Linux mechanisms and memory latency
 
+The 2026-10-15 continuation distinguishes this older upstream IRQSOFF reference
+from the later three Debian 6.12.111 device-mapping boots. Those Debian raw
+records now replay exactly: nine valid 16-KiB BAR cycles range from 15,381 to
+169,209 ns, with kprobe instrumentation and explicit drain. They do not implement
+the HobbyOS observer-stability gate. No new Linux VM was launched. See
+[entry-residual diagnosis](observer-entry-residual.md) for the complete retained
+population, primary Linux tracing references and the current causal limits.
+
 The owner changed the development policy on 2026-10-10: 50,000 ns remains a
 reported optimization reference, rather than a universal advancement gate.
 Correctness, complete observations, valid clocks, the original observer

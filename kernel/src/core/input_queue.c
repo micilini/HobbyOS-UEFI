@@ -13,6 +13,7 @@ bool input_queue_init(input_queue_t *queue, input_queue_entry_t *storage,
 {
     if (!queue || !storage || !capacity)
         return false;
+    lock_validator_retire_range((uintptr_t)queue,sizeof(*queue));
     memset(queue, 0, sizeof(*queue));
     memset(storage, 0, capacity * sizeof(*storage));
     queue->storage = storage;
@@ -21,7 +22,7 @@ bool input_queue_init(input_queue_t *queue, input_queue_entry_t *storage,
     queue->generation = 1;
     queue->debug_name = debug_name;
     wait_queue_init(&queue->waiters);
-    spinlock_init(&queue->lock);
+    spinlock_init_named(&queue->lock, LOCK_CLASS_INPUT_QUEUE);
     return true;
 }
 
@@ -124,6 +125,8 @@ input_queue_pop_result_t input_queue_wait_pop_entry(input_queue_t *queue,
     if (!queue || !out || !queue->storage || !queue->capacity)
         return INPUT_QUEUE_POP_ERROR;
     for (;;) {
+        scheduler_wait_admission_t admission;
+        if (!scheduler_wait_admit(&admission, 1)) return INPUT_QUEUE_POP_ERROR;
         irq_flags_t flags = spin_lock_irqsave(&queue->lock);
         input_queue_entry_t entry;
         input_queue_pop_result_t popped = pop_entry_locked(queue, &entry);
@@ -147,7 +150,7 @@ input_queue_pop_result_t input_queue_wait_pop_entry(input_queue_t *queue,
         task_block_token_t token;
         scheduler_block_prepare_result_t prepared = scheduler_prepare_block_interruptible(
                                      &queue->waiters, TASK_BLOCKED,
-                                     TASK_WAIT_INPUT_QUEUE, (uintptr_t)queue, &token);
+                                     TASK_WAIT_INPUT_QUEUE, (uintptr_t)queue, &token, &admission);
         if (prepared != SCHED_BLOCK_PREPARED) {
             spin_unlock_irqrestore(&queue->lock, flags);
             if (prepared == SCHED_BLOCK_CANCELLED) {

@@ -325,7 +325,7 @@ static bool contains(const char*s,const char*needle){uint32_t n=strlen(needle);i
 static bool gone(task_handle_t h);
 static void worker(void *arg){fixture_gate_t *g=arg;while(!__atomic_load_n(&g->release,__ATOMIC_ACQUIRE)){task_cancel_point();timer_sleep(10);}}
 static void short_worker(void *arg){(void)arg;task_cancel_point();}
-static void live_churn_worker(void*arg){live_churn_t*c=arg;task_handle_t batch[16];uint64_t prior=scheduler_snapshot_tasks(NULL,0,0).registry_generation;scheduler_test_set_lifecycle_log_quiet(true);while(c->completed<c->rounds&&!__atomic_load_n(&c->stop,__ATOMIC_ACQUIRE)){uint32_t n=0;while(n<16&&c->completed+n<c->rounds){if(!thread_create_named_with_class_flags_handle(short_worker,NULL,TASK_CLASS_NORMAL,"taskman-churn",TASK_FLAG_KILLABLE,&batch[n])){__atomic_add_fetch(&c->violations,1,__ATOMIC_RELAXED);break;}n++;}if(!n)break;uint64_t end=clock_monotonic_ns()+5000000000ULL;for(;;){uint32_t left=0;for(uint32_t i=0;i<n;i++)if(!gone(batch[i]))left++;if(!left||clock_monotonic_ns()>=end)break;scheduler_reap_zombies(0);timer_sleep(1);}for(uint32_t i=0;i<n;i++)if(!gone(batch[i]))__atomic_add_fetch(&c->violations,1,__ATOMIC_RELAXED);__atomic_add_fetch(&c->completed,n,__ATOMIC_RELAXED);task_snapshot_result_t r=scheduler_snapshot_tasks(NULL,0,0);if(r.registry_generation!=prior){__atomic_add_fetch(&c->generation_changes,1,__ATOMIC_RELAXED);prior=r.registry_generation;}}scheduler_test_set_lifecycle_log_quiet(false);__atomic_store_n(&c->done,1,__ATOMIC_RELEASE);__atomic_store_n(&c->active,0,__ATOMIC_RELEASE);if(c->completed==c->rounds&&!c->violations){serial_write_all("[TASKMANTEST][CHURN_LIVE] COMPLETE rounds=");dec(c->rounds);serial_write_all(" generation_changes=");dec(c->generation_changes);serial_write_all(" violations=0\n");}else serial_write_all("[TASKMANTEST][CHURN_LIVE] COMPLETE_FAIL\n");}
+static void live_churn_worker(void*arg){live_churn_t*c=arg;task_handle_t batch[16];task_snapshot_result_t initial=scheduler_snapshot_tasks(NULL,0,0);uint64_t prior=initial.registry_generation;if(initial.status!=TASK_OBSERVE_OK)__atomic_add_fetch(&c->violations,1,__ATOMIC_RELAXED);scheduler_test_set_lifecycle_log_quiet(true);while(c->completed<c->rounds&&!__atomic_load_n(&c->stop,__ATOMIC_ACQUIRE)){uint32_t n=0;while(n<16&&c->completed+n<c->rounds){if(!thread_create_named_with_class_flags_handle(short_worker,NULL,TASK_CLASS_NORMAL,"taskman-churn",TASK_FLAG_KILLABLE,&batch[n])){__atomic_add_fetch(&c->violations,1,__ATOMIC_RELAXED);break;}n++;}if(!n)break;uint64_t end=clock_monotonic_ns()+5000000000ULL;for(;;){uint32_t left=0;for(uint32_t i=0;i<n;i++)if(!gone(batch[i]))left++;if(!left||clock_monotonic_ns()>=end)break;scheduler_reap_zombies(0);timer_sleep(1);}for(uint32_t i=0;i<n;i++)if(!gone(batch[i]))__atomic_add_fetch(&c->violations,1,__ATOMIC_RELAXED);__atomic_add_fetch(&c->completed,n,__ATOMIC_RELAXED);task_snapshot_result_t r=scheduler_snapshot_tasks(NULL,0,0);if(r.status!=TASK_OBSERVE_OK){__atomic_add_fetch(&c->violations,1,__ATOMIC_RELAXED);break;}if(r.registry_generation!=prior){__atomic_add_fetch(&c->generation_changes,1,__ATOMIC_RELAXED);prior=r.registry_generation;}}scheduler_test_set_lifecycle_log_quiet(false);__atomic_store_n(&c->done,1,__ATOMIC_RELEASE);__atomic_store_n(&c->active,0,__ATOMIC_RELEASE);if(c->completed==c->rounds&&!c->violations){serial_write_all("[TASKMANTEST][CHURN_LIVE] COMPLETE rounds=");dec(c->rounds);serial_write_all(" generation_changes=");dec(c->generation_changes);serial_write_all(" violations=0\n");}else serial_write_all("[TASKMANTEST][CHURN_LIVE] COMPLETE_FAIL\n");}
 static bool gone(task_handle_t h){task_snapshot_t s;return !scheduler_snapshot_task_by_handle(h,&s);}
 
 uint32_t taskmantest_fixture_max(void)
@@ -1110,12 +1110,12 @@ static bool setup(uint32_t count)
     {
         present = fixture_handles_present(count);
         result = scheduler_snapshot_tasks(NULL, 0, 0);
-        if (present == count)
+        if (present == count || result.status!=TASK_OBSERVE_OK)
             break;
         timer_sleep(10);
     } while (clock_monotonic_ns() < deadline);
 
-    if (present != count)
+    if (present != count || result.status!=TASK_OBSERVE_OK)
     {
         fixture_cleanup_result_t rollback = fixture_cleanup_internal(
             true, "rollback");
@@ -1333,7 +1333,7 @@ static bool memory_checkpoint_scan_workers(
             g_memory_checkpoint_page,
             TASKMANTEST_MEMORY_CHECKPOINT_PAGE,
             offset);
-        if (page.offset != offset ||
+        if (page.status!=TASK_OBSERVE_OK || page.offset != offset ||
             page.written > TASKMANTEST_MEMORY_CHECKPOINT_PAGE ||
             (page.truncated && page.written == 0))
         {
@@ -1793,7 +1793,8 @@ static bool memory_checkpoint_progress_with_capacity(void)
     return true;
 }
 
-static bool memory_checkpoint_wait_released(uint32_t *released,
+/* Keep the row snapshot out of the caller's larger endpoint report frame. */
+static __attribute__((noinline)) bool memory_checkpoint_wait_released(uint32_t *released,
                                             uint32_t *retained,
                                             uint64_t *retained_bytes,
                                             uint64_t *drain_free_inflight)

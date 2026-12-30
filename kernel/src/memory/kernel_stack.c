@@ -8,12 +8,14 @@
 #include "../libc/memory.h"
 #ifdef HOBBYOS_SELFTEST
 #include "guard_probe.h"
+#include "../smp/smp_topology.h"
+#include "../acpi/numa_topology.h"
 #endif
 
 enum { STACK_BOOT_COLD, STACK_BOOT_PLANNED, STACK_BOOT_ACTIVE, STACK_BOOT_SEALED, STACK_RUNTIME };
 static stack_owner_record_t g_stack_owners[STACK_OWNER_COUNT];
 static stack_layout_t g_stack_layout={.owners=g_stack_owners};
-static spinlock_t g_stack_lock;
+static spinlock_t g_stack_lock = SPINLOCK_INITIALIZER(LOCK_CLASS_STACKS);
 static uint32_t g_stack_phase, g_stack_high_water;
 static uint64_t g_stack_allocated, g_stack_retired, g_stack_quarantined;
 static uint64_t g_stack_count_sequence;
@@ -65,20 +67,9 @@ static void free_backing(uint64_t physical,uint32_t capacity)
     for (uint32_t i=0;i<capacity;i+=4096) pmm_free_frame((void *)(uintptr_t)(physical+i));
 }
 
-static bool allocate_owner(stack_kind_t kind,uint32_t capacity,uint64_t borrowed,stack_handle_t *handle)
+static bool reserve_backing(stack_kind_t kind,uint32_t capacity,uint64_t physical,
+                            bool owned,stack_handle_t *handle)
 {
-    IRQ_LATENCY_SCOPE(IRQ_PATH_STACK);
-    bool owned=borrowed==0;
-    uint64_t physical=borrowed;
-    if (owned) {
-        physical=(uintptr_t)pmm_alloc_contiguous_frames(capacity/4096);
-        if (!physical) return false;
-        void *pointer;
-        if (!physical_pointer_range(physical,capacity,PHYSICAL_RAM,&pointer)) {
-            free_backing(physical,capacity);return false;
-        }
-        memset(pointer,0,capacity);
-    }
     unsigned first=kind==STACK_KIND_TASK ? STACK_CPU_SLOTS : 0;
     unsigned end=kind==STACK_KIND_TASK ? STACK_REGION_SLOTS : STACK_CPU_SLOTS;
     irq_flags_t flags=spin_lock_irqsave(&g_stack_lock);
@@ -101,11 +92,28 @@ static bool allocate_owner(stack_kind_t kind,uint32_t capacity,uint64_t borrowed
     return ok;
 }
 
+static bool allocate_owner(stack_kind_t kind,uint32_t capacity,uint64_t borrowed,stack_handle_t *handle)
+{
+    IRQ_LATENCY_SCOPE(IRQ_PATH_STACK);
+    bool owned=borrowed==0;
+    uint64_t physical=borrowed;
+    if (owned) {
+        physical=(uintptr_t)pmm_alloc_contiguous_frames(capacity/4096);
+        if (!physical) return false;
+        void *pointer;
+        if (!physical_pointer_range(physical,capacity,PHYSICAL_RAM,&pointer)) {
+            free_backing(physical,capacity);return false;
+        }
+        memset(pointer,0,capacity);
+    }
+    return reserve_backing(kind,capacity,physical,owned,handle);
+}
+
 const stack_layout_t *kernel_stack_prepare(const image_permissions_t *image,const ram_map_plan_t *ram)
 {
     if (g_stack_phase!=STACK_BOOT_COLD || irq_is_enabled() || !image || !image->ready ||
         !image->input.bsp_guard_first || !ram || !ram->ready) return NULL;
-    spinlock_init(&g_stack_lock);
+    spinlock_init_named(&g_stack_lock, LOCK_CLASS_STACKS);
     g_stack_layout.bsp_guard=image->input.bsp_guard_first+KERNEL_IMAGE_OFFSET;
     if (!tss_bsp_backing(g_stack_layout.borrowed_ist) ||
         !stack_owner_reserve(&g_stack_owners[STACK_BSP_OWNER],STACK_BSP_OWNER,STACK_KIND_BSP_BOOT,
@@ -191,6 +199,50 @@ bool kernel_stack_runtime_enable(void)
     __atomic_store_n(&g_stack_phase,STACK_RUNTIME,__ATOMIC_RELEASE);return true;
 }
 
+static bool map_task_stack(stack_handle_t h)
+{
+    stack_owner_view_t v;
+    if (!paging_stack_install(h,false)) {
+        if (!stack_owner_read(record(h),&v) || v.state!=STACK_RESERVED) kpanic("Stack installation failed after publication");
+        irq_flags_t flags=spin_lock_irqsave(&g_stack_lock);
+        counts_begin();
+        free_backing(v.physical,v.capacity);
+        bool ok=stack_owner_cancel_reservation(record(h),h);
+        __atomic_add_fetch(&g_stack_retired,1,__ATOMIC_RELAXED);counts_end();
+        spin_unlock_irqrestore(&g_stack_lock,flags);
+        if (!ok) kpanic("Unpublished stack rollback lost ownership");
+        return false;
+    }
+    return true;
+}
+
+static void quarantine_new_stack(stack_handle_t h,uint64_t generation)
+{
+    if (paging_stack_remove(h,0,0,true))
+        (void)stack_owner_finish_retire(record(h),h,generation,false);
+    __atomic_add_fetch(&g_stack_quarantined,1,__ATOMIC_RELAXED);
+}
+
+static bool install_task_stack(stack_handle_t h,stack_handle_t *handle,void **base)
+{
+    stack_owner_view_t v;
+    if (!map_task_stack(h)) return false;
+    if (!stack_owner_read(record(h),&v)) kpanic("New stack metadata is inconsistent");
+    cpu_request_result_t result=kernel_mapping_invalidate(v.base,v.capacity);
+    if (result.status!=CPU_REQUEST_OK || !result.generation || !result.target_count || !cpu_request_complete(&result)) {
+        quarantine_new_stack(h,result.generation);
+        kpanic("New stack mapping has uncertain CPU completion");
+    }
+    if (!paging_stack_validate(h)) kpanic("New stack mapping failed readback");
+#ifdef HOBBYOS_SELFTEST
+    if (!stack_test_emit("[STACK_GUARD][ALLOC] slot=%u generation=%llu base=%016llx physical=%016llx bytes=%u request=%llu requested=%llx acknowledged=%llx status=COMPLETE\n",
+        h.slot,(unsigned long long)h.generation,(unsigned long long)v.base,(unsigned long long)v.physical,
+        v.capacity,(unsigned long long)result.generation,(unsigned long long)result.requested,
+        (unsigned long long)result.acknowledged)) kpanic("Stack allocation proof record overflow");
+#endif
+    *handle=h;*base=(void *)(uintptr_t)v.base;return true;
+}
+
 bool kernel_stack_acquire(stack_handle_t *handle,void **base)
 {
     IRQ_LATENCY_SCOPE(IRQ_PATH_STACK);
@@ -206,35 +258,99 @@ bool kernel_stack_acquire(stack_handle_t *handle,void **base)
     }
     spin_unlock_irqrestore(&g_stack_lock,flags);
     if (__atomic_load_n(&g_stack_phase,__ATOMIC_ACQUIRE)!=STACK_RUNTIME || !cpu_request_mapping_context_allowed()) return false;
-    stack_handle_t h;stack_owner_view_t v;
+    stack_handle_t h;
     if (!allocate_owner(STACK_KIND_TASK,STACK_TASK_BYTES,0,&h)) return false;
-    if (!paging_stack_install(h,false)) {
-        if (!stack_owner_read(record(h),&v) || v.state!=STACK_RESERVED) kpanic("Stack installation failed after publication");
-        flags=spin_lock_irqsave(&g_stack_lock);
-        counts_begin();
-        free_backing(v.physical,v.capacity);
-        bool ok=stack_owner_cancel_reservation(record(h),h);
-        __atomic_add_fetch(&g_stack_retired,1,__ATOMIC_RELAXED);counts_end();
-        spin_unlock_irqrestore(&g_stack_lock,flags);
-        if (!ok) kpanic("Unpublished stack rollback lost ownership");
-        return false;
-    }
-    if (!stack_owner_read(record(h),&v)) kpanic("New stack metadata is inconsistent");
-    cpu_request_result_t result=kernel_mapping_invalidate(v.base,v.capacity);
-    if (result.status!=CPU_REQUEST_OK || !result.generation || result.requested!=result.acknowledged || result.missing || result.failed) {
-        if (paging_stack_remove(h,0,0,true)) (void)stack_owner_finish_retire(record(h),h,result.generation,false);
-        __atomic_add_fetch(&g_stack_quarantined,1,__ATOMIC_RELAXED);
-        kpanic("New stack mapping has uncertain CPU completion");
-    }
-    if (!paging_stack_validate(h)) kpanic("New stack mapping failed readback");
-#ifdef HOBBYOS_SELFTEST
-    if (!stack_test_emit("[STACK_GUARD][ALLOC] slot=%u generation=%llu base=%016llx physical=%016llx bytes=%u request=%llu requested=%llx acknowledged=%llx status=COMPLETE\n",
-        h.slot,(unsigned long long)h.generation,(unsigned long long)v.base,(unsigned long long)v.physical,
-        v.capacity,(unsigned long long)result.generation,(unsigned long long)result.requested,
-        (unsigned long long)result.acknowledged)) kpanic("Stack allocation proof record overflow");
-#endif
-    *handle=h;*base=(void *)(uintptr_t)v.base;return true;
+    return install_task_stack(h,handle,base);
 }
+
+
+#ifdef HOBBYOS_SELFTEST
+/* The caller owns this batch synchronously. No handle reaches task creation
+ * until every new PTE is covered by one completed range invalidation. The
+ * sparse holes between stack slots stay unmapped, including the guards. */
+void kernel_stack_test_batch_close(stack_test_batch_t *batch)
+{
+    batch->request=0;
+    while (batch->next<batch->count)
+        kernel_stack_discard(batch->handles[batch->next++]);
+}
+
+bool kernel_stack_test_batch_prepare(stack_test_batch_t *batch,unsigned count)
+{
+    if (!batch || !count || count>HOBBYOS_MAX_CPUS || count>STACK_TASK_SLOTS ||
+        batch->next || batch->count || batch->request || g_stack_phase!=STACK_RUNTIME ||
+        !cpu_request_mapping_context_allowed()) return false;
+    uint64_t first=UINT64_MAX,end=0;
+    while (batch->count<count) {
+        stack_handle_t h;
+        if (!allocate_owner(STACK_KIND_TASK,STACK_TASK_BYTES,0,&h) || !map_task_stack(h)) {
+            kernel_stack_test_batch_close(batch);
+            return false;
+        }
+        stack_owner_view_t v;
+        if (!stack_owner_read(record(h),&v) || v.generation!=h.generation ||
+            v.state!=STACK_ALLOCATED || v.kind!=STACK_KIND_TASK)
+            kpanic("Private stack mapping lost its owner");
+        if (v.base<first) first=v.base;
+        if (v.end>end) end=v.end;
+        batch->handles[batch->count++]=h;
+    }
+    cpu_request_result_t result=kernel_mapping_invalidate(first,end-first);
+    if (result.status!=CPU_REQUEST_OK || !result.generation ||
+        result.target_count!=g_cpu_count || !result.target_count || !cpu_request_complete(&result)) {
+        for (unsigned i=0;i<count;++i) quarantine_new_stack(batch->handles[i],result.generation);
+        kpanic("Private stack mappings have uncertain CPU completion");
+    }
+    for (unsigned i=0;i<count;++i)
+        if (!paging_stack_validate(batch->handles[i]))
+            kpanic("Private stack mapping failed readback");
+    if (!stack_test_emit("[STACK_GUARD][BATCH] count=%u first=%016llx end=%016llx request=%llu "
+            "targets=%u acknowledgements=%u elapsed_ns=%llu status=COMPLETE\n",count,
+            (unsigned long long)first,(unsigned long long)end,(unsigned long long)result.generation,
+            result.target_count,result.ack_count,(unsigned long long)result.elapsed_ns))
+        kpanic("Stack batch proof record overflow");
+    batch->request=result.generation;
+    return true;
+}
+
+bool kernel_stack_test_batch_take(stack_test_batch_t *batch,stack_handle_t *handle,void **base)
+{
+    if (!batch || !batch->request || !handle || !base || batch->next>=batch->count ||
+        batch->count>HOBBYOS_MAX_CPUS || !cpu_request_mapping_context_allowed()) return false;
+    stack_handle_t h=batch->handles[batch->next];
+    stack_owner_view_t v;
+    if (!stack_owner_read(record(h),&v) || v.generation!=h.generation ||
+        v.state!=STACK_ALLOCATED || v.kind!=STACK_KIND_TASK || !paging_stack_validate(h))
+        return false;
+    ++batch->next;
+    *handle=h;
+    *base=(void *)(uintptr_t)v.base;
+    return true;
+}
+
+/* Bounded explicit physical preparation for NUMA-local stacks. The ordinary allocator,
+ * stack ownership, mapping, TLB completion and retirement still own all pages. */
+bool kernel_stack_test_acquire_node(uint32_t node,stack_handle_t *handle,void **base)
+{
+    const numa_plan_t *plan=numa_topology_view();
+    if (!handle || !base || !plan || plan->source!=NUMA_SRAT || node>=plan->node_count ||
+        g_stack_phase!=STACK_RUNTIME || !cpu_request_mapping_context_allowed()) return false;
+    uint64_t physical=0;
+    for (uint32_t i=0;i<plan->range_count;++i) {
+        const numa_range_t *r=&plan->ranges[i];
+        if (r->node==node && pmm_test_alloc_range(STACK_TASK_BYTES/4096,1,r->first,r->end,&physical)) break;
+    }
+    if (!physical) return false;
+    void *pointer;
+    if (!physical_pointer_range(physical,STACK_TASK_BYTES,PHYSICAL_RAM,&pointer)) {
+        free_backing(physical,STACK_TASK_BYTES);return false;
+    }
+    memset(pointer,0,STACK_TASK_BYTES);
+    stack_handle_t h;
+    if (!reserve_backing(STACK_KIND_TASK,STACK_TASK_BYTES,physical,true,&h)) return false;
+    return install_task_stack(h,handle,base);
+}
+#endif
 
 bool kernel_stack_bind_task(stack_handle_t h,uint64_t id,uint64_t lifecycle,const char *name)
 { return stack_owner_bind_task(record(h),h,id,lifecycle,name); }
@@ -259,7 +375,7 @@ static void release(stack_handle_t h,uint64_t id,uint64_t lifecycle,bool unpubli
 #endif
     cpu_request_result_t result=kernel_mapping_invalidate(v.base,v.capacity);
     bool complete=result.status==CPU_REQUEST_OK && result.generation &&
-        result.requested==result.acknowledged && !result.missing && !result.failed;
+        result.target_count && cpu_request_complete(&result);
     if (!complete) {
         (void)stack_owner_finish_retire(record(h),h,result.generation,false);
         __atomic_add_fetch(&g_stack_quarantined,1,__ATOMIC_RELAXED);

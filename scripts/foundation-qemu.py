@@ -507,13 +507,28 @@ def build_command_frame(sequence, payload):
     return crc, frame
 
 
-def wait_for_ready(serial_path, marker, timeout, pid):
+def unexpected_frame_panic(lines, start_count, schema, enabled):
+    """A deliberate terminal role is distinct from an ordinary command panic."""
+    return bool(enabled and schema != 28 and
+                "[PANIC][DUMP_END] status=complete channel=serial" in lines[start_count:])
+
+
+def wait_for_ready(serial_path, marker, timeout, pid, reject_prior_panic=False):
     started = time.monotonic()
     deadline = started + timeout
     while time.monotonic() <= deadline:
         lines, _, _ = complete_lines(serial_path)
         matches = [index for index, line in enumerate(lines, 1)
                    if line == marker or line.startswith(marker + " ")]
+        if reject_prior_panic:
+            boundary=matches[-1] if matches else len(lines)+1
+            failures=[(index,line) for index,line in enumerate(lines,1)
+                      if index<boundary and line.startswith(('[PANIC]','[KERNEL][PANIC]'))]
+            if failures:
+                index,line=failures[0]
+                return {"status":"UNEXPECTED_PANIC","first_failure_line":index,
+                        "first_failure":line,"host_monotonic":time.monotonic(),
+                        "elapsed_seconds":time.monotonic()-started}
         if matches:
             return {"status": "PASS", "line": matches[-1],
                     "host_monotonic": time.monotonic(),
@@ -532,7 +547,7 @@ def command_wait_ready(args):
     runtime = Path(args.runtime).resolve()
     serial_path = runtime / "qemu-serial.log"
     pid = read_pid(runtime)
-    result = wait_for_ready(serial_path, args.marker, args.timeout, pid)
+    result = wait_for_ready(serial_path, args.marker, args.timeout, pid,args.reject_prior_panic)
     result.update({"schema": 1, "kind": "runtime-ready", "qemu_pid": pid,
                    "marker": args.marker, "serial": str(serial_path)})
     Path(args.output).write_text(json.dumps(result, indent=2,
@@ -608,7 +623,7 @@ def command_frame(args):
                              Path(args.input_layout), frame,
                              args.input_profile, transport_log, record,
                              record["trigger_monotonic"] + args.timeout)
-    except RuntimeError as error:
+    except (OSError, RuntimeError, ValueError) as error:
         record["transport_status"] = "FAIL"
         record["classification"] = "INPUT_OBSERVER_FAILURE"
         record["error"] = str(error)
@@ -695,6 +710,11 @@ def command_frame(args):
         if len(accepts) > 1 or len(begins) > 1 or len(endings) > 1:
             record["classification"] = "DUPLICATE_FRAME_RECORD"
             break
+        if unexpected_frame_panic(lines, start_count, record.get("schema"),
+                                  __import__('task_state_current').enabled()):
+            record["classification"] = "GUEST_UNEXPECTED_PANIC"
+            record["terminal_dump_observed_monotonic"] = time.monotonic()
+            break
         if endings:
             end_line, end_match = endings[0]
             record["end_line"] = end_line
@@ -729,6 +749,11 @@ def command_frame(args):
                 else:
                     record["classification"] = "PASS"
             break
+        if record.get("schema") == 28 and begins and \
+                "[PANIC][DUMP_END] status=complete channel=serial" in lines[start_count:]:
+            record["classification"] = "GUEST_TERMINAL_DUMP"
+            record["terminal_dump_observed_monotonic"] = time.monotonic()
+            break
         try:
             os.kill(pid, 0)
         except OSError:
@@ -743,7 +768,7 @@ def command_frame(args):
                 "COMMAND_NO_END" if record["begin_count"] else
                 "FRAME_NO_BEGIN")
 
-    record["completed_monotonic"] = time.monotonic()
+    record["completed_monotonic"] = record.get("terminal_dump_observed_monotonic", time.monotonic())
     record["elapsed_seconds"] = (record["completed_monotonic"] -
                                  record["trigger_monotonic"])
     record["serial_byte_count_observed"] = (
@@ -1503,6 +1528,17 @@ def observe_framed_input(root, qmp_socket, gdb_socket, elf, input_layout_path,
         qmp.close()
         return
 
+    import concurrency_current as functional
+    if functional.enabled():
+        functional.complete_live_input(qmp, record, expected, addresses,
+            physical_addresses, input_layout, command_deadline, globals())
+        enter_events.extend(record["qmp_enter_events"])
+        write_manifest()
+        record["qmp_input_log_sha256"] = sha256(qmp_log)
+        record["qmp_input_manifest_sha256"] = sha256(transport_log)
+        qmp.close()
+        return
+
     base = transport_log.with_name(f"{artifact_prefix}-input-observer")
     argv = ["gdb", "-q", "-nx", "--interpreter=mi2", str(elf)]
     output = []
@@ -1817,6 +1853,9 @@ def command_production(args):
                    output, command_log)
         mi_command(process, 2, "-gdb-set pagination off", arm_deadline,
                    output, command_log)
+        if __import__('concurrency_current').enabled():
+            record['mi_async_response']=mi_command(process,10000,'-gdb-set mi-async on',
+                arm_deadline,output,command_log)
         mi_command(process, 3, "-target-select remote " + str(gdb_socket),
                    arm_deadline, output,
                    command_log)
@@ -1967,6 +2006,13 @@ def command_production(args):
         else:
             record["classification"] = "PASS"
         record["observer_status"] = "COMPLETED"
+        if args.modal_screenshot and __import__('concurrency_current').enabled():
+            try:
+                record['modal_retirement']=__import__('concurrency_current').capture_production_modal(
+                    elf,gdb_log.parent,process,deadline,output,command_log,sys.modules[__name__],
+                    record['mi_async_response'])
+            except (ValueError,KeyError,TypeError) as error:
+                raise RuntimeError('production modal retirement: '+str(error)) from error
         mi_command(process, 13, "-target-detach", deadline, output,
                    command_log)
         mi_command(process, 14, "-gdb-exit", deadline, output, command_log)
@@ -2018,6 +2064,7 @@ def build_parser():
     ready.add_argument("--marker", required=True)
     ready.add_argument("--timeout", type=float, required=True)
     ready.add_argument("--output", required=True)
+    ready.add_argument("--reject-prior-panic", action="store_true")
     ready.set_defaults(function=command_wait_ready)
 
     frame = sub.add_parser("frame")

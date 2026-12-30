@@ -11,16 +11,16 @@ static unsigned acquisitions, releases;
 uint64_t physical_allocation_ceiling(void) { return g_alloc_limit_frames * PAGE_SIZE; }
 irq_flags_t spin_lock_irqsave(spinlock_t *lock)
 {
-    assert(lock == &g_pmm_lock && !lock->locked);
+    assert(lock == &g_pmm_lock && !lock->word);
     irq_flags_t saved = emulated_flags;
     emulated_flags &= ~(UINT64_C(1) << 9);
-    lock->locked = 1; acquisitions++;
+    lock->word = SPINLOCK_HELD; acquisitions++;
     return saved;
 }
 void spin_unlock_irqrestore(spinlock_t *lock, irq_flags_t flags)
 {
-    assert(lock == &g_pmm_lock && lock->locked && !(emulated_flags & (1u << 9)));
-    lock->locked = 0; emulated_flags = flags; releases++;
+    assert(lock == &g_pmm_lock && lock->word && !(emulated_flags & (1u << 9)));
+    lock->word = 0; emulated_flags = flags; releases++;
 }
 static void check(bool expected, irq_flags_t entry)
 {
@@ -28,7 +28,7 @@ static void check(bool expected, irq_flags_t entry)
     uint64_t count = g_free_frames, total = g_total_frames;
     unsigned before = acquisitions;
     assert(pmm_validate_integrity() == expected);
-    assert(acquisitions == before + 1 && releases == acquisitions && !g_pmm_lock.locked);
+    assert(acquisitions == before + 1 && releases == acquisitions && !g_pmm_lock.word);
     assert(emulated_flags == entry && count == g_free_frames && total == g_total_frames);
 }
 int main(void)

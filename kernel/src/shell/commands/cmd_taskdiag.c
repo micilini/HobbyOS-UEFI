@@ -6,8 +6,16 @@
 #include "../../core/modal_session.h"
 #include "../../core/modal_ui.h"
 #include "../../core/scheduler.h"
+#include "../../core/scheduler_registry_test.h"
+#include "../../core/scheduler_runqueue_test.h"
+#include "../../core/reschedule_ipi_test.h"
+#include "../../core/scheduler_balance_test.h"
+#include "../../core/timer_test.h"
+#include "../../core/rcu_test.h"
+#include "../../core/remote_wake_test.h"
 #include "../../core/task_format.h"
 #include "../../core/task_metrics.h"
+#include "../../core/task_observation.h"
 #include "../../drivers/serial.h"
 #include "../../graphics/console.h"
 #include "../../libc/memory.h"
@@ -35,6 +43,16 @@ typedef struct
     uint32_t killable;
     uint32_t retries;
 } taskdiag_summary_t;
+
+typedef struct
+{
+    task_snapshot_result_t first;
+    uint64_t expected_generation;
+    uint64_t observed_generation;
+    uint32_t offset;
+    uint32_t summary_attempt;
+    uint32_t phase;
+} taskdiag_summary_rejection_t;
 
 static task_snapshot_t g_taskdiag_page[TASKDIAG_PAGE_SIZE];
 static task_cpu_sampler_t g_taskdiag_sampler;
@@ -149,16 +167,55 @@ static const char *route_state_name(input_route_state_t state)
     }
 }
 
-static bool capture_summary(taskdiag_summary_t *out)
+static void remember_summary_rejection(taskdiag_summary_rejection_t *rejection,
+    task_snapshot_result_t result, uint64_t expected_generation,
+    uint32_t offset, uint32_t attempt, uint32_t phase)
 {
-    if (!out)
+    if (rejection->first.status != TASK_OBSERVE_OK) return;
+    rejection->expected_generation = expected_generation;
+    rejection->observed_generation = result.registry_generation;
+    rejection->offset = offset;
+    rejection->summary_attempt = attempt;
+    rejection->phase = phase;
+    if (result.status == TASK_OBSERVE_OK) {
+        result.status = TASK_OBSERVE_CHANGED;
+        result.first_status = TASK_OBSERVE_CHANGED;
+        result.first_stage = TASK_OBSERVE_MEMBERSHIP;
+        result.first_task = TASK_HANDLE_INVALID;
+    }
+    rejection->first = result;
+}
+
+static void report_summary_rejection(const taskdiag_summary_rejection_t *rejection)
+{
+    const task_snapshot_result_t *first = &rejection->first;
+    char line[400];
+    int size = ksnprintf(line, sizeof(line),
+        "[TASKDIAG][SNAPSHOT_REJECT] schema=1 status=%u first=%u stage=%u id=%llu lifecycle=%llu attempts=%u summary_attempt=%u phase=%u offset=%u probe_generation=%llu observed_generation=%llu\n",
+        (unsigned)first->status, (unsigned)first->first_status,
+        (unsigned)first->first_stage, (unsigned long long)first->first_task.id,
+        (unsigned long long)first->first_task.lifecycle_generation, first->attempts,
+        rejection->summary_attempt, rejection->phase, rejection->offset,
+        (unsigned long long)rejection->expected_generation,
+        (unsigned long long)rejection->observed_generation);
+    if (size > 0 && (uint32_t)size < sizeof(line)) serial_write_all(line);
+}
+
+static bool capture_summary(taskdiag_summary_t *out, taskdiag_summary_rejection_t *rejection)
+{
+    if (!out || !rejection)
         return false;
+    memset(rejection, 0, sizeof(*rejection));
     for (uint32_t retry = 0; retry < TASKDIAG_RETRIES; retry++)
     {
         taskdiag_summary_t current;
         memset(&current, 0, sizeof(current));
         current.retries = retry;
         task_snapshot_result_t probe = scheduler_snapshot_tasks(NULL, 0, 0);
+        if (probe.status!=TASK_OBSERVE_OK) {
+            remember_summary_rejection(rejection, probe, 0, 0, retry + 1u, 0);
+            return false;
+        }
         current.generation = probe.registry_generation;
         current.total = probe.total;
         uint32_t offset = 0;
@@ -170,10 +227,17 @@ static bool capture_summary(taskdiag_summary_t *out)
             uint32_t expected = probe.total - offset;
             if (expected > TASKDIAG_PAGE_SIZE)
                 expected = TASKDIAG_PAGE_SIZE;
+            if (page.status!=TASK_OBSERVE_OK) {
+                remember_summary_rejection(rejection, page, probe.registry_generation,
+                    offset, retry + 1u, 1);
+                return false;
+            }
             if (page.registry_generation != probe.registry_generation ||
                 page.total != probe.total || page.offset != offset ||
                 page.written != expected)
             {
+                remember_summary_rejection(rejection, page, probe.registry_generation,
+                    offset, retry + 1u, 1);
                 restart = true;
                 break;
             }
@@ -205,6 +269,8 @@ static bool capture_summary(taskdiag_summary_t *out)
             offset += page.written;
             if (!page.written && offset < probe.total)
             {
+                remember_summary_rejection(rejection, page, probe.registry_generation,
+                    offset, retry + 1u, 1);
                 restart = true;
                 break;
             }
@@ -212,12 +278,14 @@ static bool capture_summary(taskdiag_summary_t *out)
         if (!restart)
         {
             task_snapshot_result_t verify = scheduler_snapshot_tasks(NULL, 0, 0);
-            if (verify.registry_generation == probe.registry_generation &&
+            if (verify.status==TASK_OBSERVE_OK && verify.registry_generation == probe.registry_generation &&
                 verify.total == probe.total)
             {
                 *out = current;
                 return true;
             }
+            remember_summary_rejection(rejection, verify, probe.registry_generation,
+                offset, retry + 1u, 2);
         }
     }
     return false;
@@ -226,8 +294,10 @@ static bool capture_summary(taskdiag_summary_t *out)
 static int diag_summary(void)
 {
     taskdiag_summary_t summary;
-    if (!capture_summary(&summary))
+    taskdiag_summary_rejection_t rejection;
+    if (!capture_summary(&summary, &rejection))
     {
+        report_summary_rejection(&rejection);
         both_text("[TASKDIAG][SUMMARY] FAIL reason=unstable_snapshot\n");
         return 1;
     }
@@ -252,10 +322,24 @@ static int diag_summary(void)
     return 0;
 }
 
+static void diag_scheduler_rejection(const scheduler_runtime_stats_t *stats)
+{
+    const task_snapshot_result_t *snapshot=&stats->snapshot;
+    char line[384];
+    int size=ksnprintf(line,sizeof(line),
+        "[TASKDIAG][SCHEDULER_REJECT] schema=1 code=%u status=%u first=%u stage=%u id=%llu lifecycle=%llu attempts=%u written=%u total=%u truncated=%u\n",
+        stats->failure_code,(unsigned)snapshot->status,(unsigned)snapshot->first_status,
+        snapshot->first_stage,(unsigned long long)snapshot->first_task.id,
+        (unsigned long long)snapshot->first_task.lifecycle_generation,snapshot->attempts,
+        snapshot->written,snapshot->total,(unsigned)snapshot->truncated);
+    if (size>0 && (uint32_t)size<sizeof(line)) serial_write_all(line);
+}
+
 static int diag_scheduler(void)
 {
     scheduler_runtime_stats_t stats;
     bool ok = scheduler_validate_runtime_invariants(&stats);
+    if (!ok) diag_scheduler_rejection(&stats);
     both_text(ok ? "[TASKDIAG][SCHEDULER] PASS" :
                    "[TASKDIAG][SCHEDULER] FAIL");
     field_u64("cpus", stats.cpus);
@@ -396,6 +480,7 @@ static int diag_task(const char *text)
         return 1;
     }
     task_snapshot_result_t time = scheduler_snapshot_tasks(NULL, 0, 0);
+    if (time.status!=TASK_OBSERVE_OK) {both_text("taskdiag: snapshot unavailable\n");return 1;}
     task_snapshot_t task;
     if (!scheduler_snapshot_task_by_id(id, &task))
     {
@@ -558,6 +643,16 @@ static int diag_check(void)
     bool ok = registry_ok && scheduler_ok && modal_ok && modal_ui_ok &&
               input_ok && refs_ok && format_ok && parser_ok && trace_ok &&
               structural;
+    if (!ok) {
+        char line[320];
+        int size=ksnprintf(line,sizeof(line),
+            "[TASKDIAG][CHECK_REJECT] schema=1 registry_ok=%u scheduler_ok=%u modal_ok=%u modal_ui_ok=%u input_ok=%u refs_ok=%u format_ok=%u parser_ok=%u trace_ok=%u structural_ok=%u\n",
+            (unsigned)registry_ok,(unsigned)scheduler_ok,(unsigned)modal_ok,(unsigned)modal_ui_ok,
+            (unsigned)input_ok,(unsigned)refs_ok,(unsigned)format_ok,(unsigned)parser_ok,
+            (unsigned)trace_ok,(unsigned)structural);
+        if (size>0 && (uint32_t)size<sizeof(line)) serial_write_all(line);
+        if (!scheduler_ok) diag_scheduler_rejection(&scheduler);
+    }
     both_text(ok ? "[TASKDIAG][CHECK] PASS" : "[TASKDIAG][CHECK] FAIL");
     field_u64("registry", registry_violations);
     field_u64("scheduler", scheduler.violations);
@@ -643,6 +738,26 @@ static int diag_all(void)
 
 int cmd_taskdiag(int argc, char **argv)
 {
+    if (argc==2 && !strcmp(argv[1],"runqueues")) return scheduler_runqueue_test_dump();
+#ifdef HOBBYOS_SELFTEST
+    if (argc==2 && !strcmp(argv[1],"wake")) return scheduler_wake_test_run();
+    if (argc==2 && !strcmp(argv[1],"remote-wake")) return scheduler_remote_test_run();
+    if (argc==2 && !strcmp(argv[1],"rcu-kill")) return rcu_test_kill();
+    if (argc==2 && !strcmp(argv[1],"rcu")) return rcu_test_report();
+    if (argc==2 && !strcmp(argv[1],"rcu-readers")) return rcu_test_readers();
+    if (argc==2 && !strcmp(argv[1],"rcu-stall")) return rcu_test_stall();
+    if (argc==2 && !strcmp(argv[1],"registry-contention")) return registry_test_contention();
+    if (argc==2 && !strcmp(argv[1],"timer-bases")) return timer_bases_test_run();
+    if (argc==2 && !strcmp(argv[1],"load-balance")) return scheduler_load_test_run();
+    if (argc==2 && !strcmp(argv[1],"idle-pull")) return scheduler_idle_test_run();
+    if (argc==2 && !strcmp(argv[1],"class-rule")) return scheduler_class_test_run();
+    if (argc==2 && !strcmp(argv[1],"reschedule-ipi")) return scheduler_ipi_test_run();
+#endif
+    if (argc==2 && !strcmp(argv[1],"queue-independence")) return scheduler_runqueue_test_run();
+    if (argc==2 && !strcmp(argv[1],"registry-accounting")) return scheduler_registry_test_run();
+    if (argc==2 && !strcmp(argv[1],"task-state")) return scheduler_registry_test_state_run();
+    if (argc==3 && !strcmp(argv[1],"task-state-fault")) return scheduler_registry_test_state_fault(argv[2]);
+    if (argc==2 && !strcmp(argv[1],"registry-order-fault")) return scheduler_registry_test_fault();
     if (argc == 1 || (argc == 2 && !strcmp(argv[1], "summary")))
         return diag_summary();
     if (argc == 3 && !strcmp(argv[1], "task"))
@@ -667,6 +782,6 @@ int cmd_taskdiag(int argc, char **argv)
         return diag_trace(argc, argv);
     if (argc == 2 && !strcmp(argv[1], "trace-status"))
         return diag_trace_status();
-    both_text("Usage: taskdiag [summary|task <pid>|scheduler|reaper|modal|input|accounting|all|check|selftest|trace <pid>|trace off|trace-status]\n");
+    both_text("Usage: taskdiag [rcu|rcu-readers|rcu-stall|rcu-kill|registry-contention|timer-bases|load-balance|idle-pull|class-rule|remote-wake|reschedule-ipi|wake|runqueues|queue-independence|registry-accounting|task-state|task-state-fault <kind>|registry-order-fault|summary|task <pid>|scheduler|reaper|modal|input|accounting|all|check|selftest|trace <pid>|trace off|trace-status]\n");
     return 1;
 }

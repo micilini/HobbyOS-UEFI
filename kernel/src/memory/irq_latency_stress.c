@@ -20,7 +20,13 @@
 #define STRESS_LIVE 64u
 #define STRESS_FRAMES 32u
 #define STRESS_DMA_BYTES 65536u
+#define STRESS_DMA_STRIDE 64u
+#define STRESS_DMA_CYCLES (STRESS_OPERATIONS / STRESS_DMA_STRIDE)
+_Static_assert(STRESS_DMA_CYCLES == 16, "wire record holds sixteen DMA operations");
 #define STRESS_MAP_CYCLES 192u
+#define STRESS_INTEGRITY_STRIDE 128u
+#define STRESS_INTEGRITY_CHECKS (STRESS_OPERATIONS / STRESS_INTEGRITY_STRIDE)
+_Static_assert(STRESS_INTEGRITY_CHECKS == 8, "wire record holds eight integrity operations");
 #define STRESS_GROWTH (33u * 1024u * 1024u)
 #define STRESS_HEADROOM (128u * 1024u * 1024u)
 #define STRESS_MAPPING_ATTEMPTS 1024u
@@ -44,10 +50,14 @@ typedef struct {
     uint64_t dma_allocated, dma_released;
     uint32_t views_acquired, views_released;
     uint32_t acquire_busy, release_busy, acquire_status, release_status;
+    uint32_t integrity_count, integrity_at[STRESS_INTEGRITY_CHECKS];
+    uint32_t dma_count, dma_at[STRESS_DMA_CYCLES];
+    uint64_t dma_first_begin, dma_first_end;
     uint32_t index, operations, failed, done, entered, overlap;
 } stress_worker_t;
 static stress_worker_t g_workers[STRESS_WORKERS];
 static uint32_t g_stress_used, g_release, g_stop, g_active;
+static uint32_t g_mapping_retries;
 static const size_t g_sizes[] = {16, 64, 256, 1024, 4096};
 
 typedef struct {
@@ -172,6 +182,17 @@ static bool deterministic_stack_coverage(void)
     return ok;
 }
 
+/* A pressure hint only. Even with no sampling its maximum is bounded by
+ * (workers * DMA cycles + coordinator cycles) * 2 * attempts. */
+_Static_assert((STRESS_WORKERS * STRESS_DMA_CYCLES + STRESS_MAP_CYCLES)
+               * 2ull * STRESS_MAPPING_ATTEMPTS <= UINT32_MAX, "mapping retry census");
+static uint32_t mapping_pause_ms(void)
+{
+    uint32_t retries = __atomic_exchange_n(&g_mapping_retries, 0, __ATOMIC_RELAXED);
+    uint32_t workers = 2 * g_cpu_count;
+    return retries < workers ? retries : workers;
+}
+
 static mapping_status_t acquire_view(const dma_buffer_t *buffer, mapping_view_t *view,
                                     uint32_t *busy)
 {
@@ -180,6 +201,7 @@ static mapping_status_t acquire_view(const dma_buffer_t *buffer, mapping_view_t 
     for (unsigned attempt = 0; attempt < STRESS_MAPPING_ATTEMPTS; ++attempt) {
         status = owned_mapping_stress_buffer(buffer, view);
         if (status != MAPPING_BUSY) return status;
+        __atomic_fetch_add(&g_mapping_retries, 1, __ATOMIC_RELAXED);
         ++*busy;
         if (clock_monotonic_ns() >= deadline || __atomic_load_n(&g_stop, __ATOMIC_ACQUIRE)) break;
         timer_sleep(1);
@@ -194,6 +216,7 @@ static mapping_status_t release_view(mapping_handle_t handle, uint32_t *busy)
     for (unsigned attempt = 0; attempt < STRESS_MAPPING_ATTEMPTS; ++attempt) {
         status = owned_mapping_release(handle);
         if (status != MAPPING_BUSY) return status;
+        __atomic_fetch_add(&g_mapping_retries, 1, __ATOMIC_RELAXED);
         ++*busy;
         /* Cleanup keeps trying within its original bound even after stop. */
         if (clock_monotonic_ns() >= deadline) break;
@@ -214,6 +237,10 @@ static void elapsed(stress_worker_t *worker, unsigned kind, unsigned operation, 
     uint64_t end = clock_monotonic_ns();
     api_elapsed_t *sample = &worker->api[kind];
     if (end < begin) { worker->failed = 1; return; }
+    if (kind == 2 && !sample->count) {
+        worker->dma_first_begin = begin;
+        worker->dma_first_end = end;
+    }
     ++sample->count;
     if (end - begin > sample->maximum_ns)
         *sample = (api_elapsed_t){begin, end, end - begin, operation, sample->count};
@@ -236,8 +263,24 @@ static bool touch(stress_worker_t *worker, void *pointer, size_t bytes, uint8_t 
     return ok;
 }
 
+/* Keep the full scans periodic without starting every worker's global
+ * census alongside its first DMA retirement. No worker waits for a peer.
+ * At 24 CPUs each phase still contains six workers. */
+static bool integrity_due(unsigned worker, unsigned operation)
+{
+    return operation % STRESS_INTEGRITY_STRIDE == 8u + 16u * (worker % 8u);
+}
+
+/* One DMA lifetime per block. The offset only selects an operation,
+ * with no timer, rendezvous or reservation between workers. */
+static bool dma_due(unsigned worker, unsigned operation)
+{
+    return operation % STRESS_DMA_STRIDE == 16u * (worker % 4u);
+}
+
 static bool dma_cycle(stress_worker_t *worker, unsigned operation)
 {
+    if (worker->dma_count >= STRESS_DMA_CYCLES) return false;
     dma_buffer_t buffer = {0};
     uint64_t begin = clock_monotonic_ns();
     if (dma_buffer_allocate(STRESS_DMA_BYTES, PAGE_SIZE, UINT32_MAX, &buffer) != MAPPING_OK) return false;
@@ -280,6 +323,7 @@ static bool dma_cycle(stress_worker_t *worker, unsigned operation)
         ok = released && ok;
     }
     elapsed(worker, 2, operation, begin);
+    if (ok && !worker->failed) worker->dma_at[worker->dma_count++] = operation;
     return ok;
 }
 
@@ -331,13 +375,15 @@ static void stress_worker(void *argument)
         if (worker->frames[frame]) ++worker->frames_allocated;
         elapsed(worker, 1, operation, begin);
         if (!worker->frames[frame]) { worker->failed = 1; break; }
-        if (!(operation % 64) && !dma_cycle(worker, operation)) { worker->failed = 1; break; }
+        if (dma_due(worker->index, operation) && !dma_cycle(worker, operation)) { worker->failed = 1; break; }
         ++worker->operations;
-        if (!(operation % 128)) {
+        if (integrity_due(worker->index, operation)) {
             PmmReachability reach;
-            if (!pmm_validate_integrity() || !pmm_get_reachability(&reach) || !heap_validate_integrity()) {
+            if (worker->integrity_count >= STRESS_INTEGRITY_CHECKS || !pmm_validate_integrity() ||
+                !pmm_get_reachability(&reach) || !heap_validate_integrity()) {
                 worker->failed = 1; break;
             }
+            worker->integrity_at[worker->integrity_count++] = operation;
         }
         if (!(operation % 16)) schedule_voluntary();
     }
@@ -388,6 +434,12 @@ static bool mapping_cycles(void)
         released_view = release_view(view.handle, &release_busy);
         safe = released_view == MAPPING_OK;
         if (!safe || !same) break;
+        /* The coordinator alone retries immediately for 192 consecutive
+         * pairs. Give busy peers a turn after dropping the view. No peer
+         * waits on this hint or owns an admission reservation. */
+        uint32_t delay_ms = mapping_pause_ms();
+        if (delay_ms && completed + 1 < STRESS_MAP_CYCLES)
+            timer_sleep(delay_ms);
     }
     bool released = safe && dma_buffer_release(buffer.handle) == MAPPING_OK;
     return stack_test_emit("[IRQ_LATENCY][MAPPING] completed=%u required=192 backing_released=%u acquire_busy=%u release_busy=%u acquire_status=%u release_status=%u status=%s\n",
@@ -418,7 +470,7 @@ static bool controlled_refusals(void)
 int irq_latency_stress_run(void)
 {
     uint32_t unused = 0;
-    if (!irq_is_enabled() || !g_cpu_count || g_cpu_count > HOBBYOS_MAX_CPUS ||
+    if (!irq_is_enabled() || !g_cpu_count || g_cpu_count > 32u || /* schema uses a 32-bit census */
         !__atomic_compare_exchange_n(&g_stress_used, &unused, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) return 1;
     PmmReachability reach = {0};
     HeapStats before = {0}, grown = {0};
@@ -483,7 +535,8 @@ int irq_latency_stress_run(void)
     uint32_t participating = 0;
     for (unsigned i = 0; i < created; ++i) {
         const stress_worker_t *worker = &g_workers[i];
-        ok = worker->operations == STRESS_OPERATIONS && !worker->failed && worker->overlap && ok;
+        ok = worker->operations == STRESS_OPERATIONS && !worker->failed && worker->overlap &&
+             worker->integrity_count == STRESS_INTEGRITY_CHECKS && worker->dma_count == STRESS_DMA_CYCLES && ok;
         bool resources = worker->heap_allocated == worker->heap_released &&
             worker->frames_allocated == worker->frames_released && worker->dma_allocated == worker->dma_released &&
             worker->views_acquired == worker->views_released;
@@ -492,11 +545,17 @@ int irq_latency_stress_run(void)
             i, U64(worker->heap_allocated), U64(worker->heap_released), U64(worker->frames_allocated),
             U64(worker->frames_released), U64(worker->dma_allocated), U64(worker->dma_released),
             worker->views_acquired, worker->views_released, resources ? "PASS" : "FAIL") && ok;
-        ok = stack_test_emit("[IRQ_LATENCY][WORKER_MAPPING] worker=%u acquire_busy=%u release_busy=%u acquire_status=%u release_status=%u\n",
-            i, worker->acquire_busy, worker->release_busy, worker->acquire_status, worker->release_status) && ok;
-        ok = stack_test_emit("[IRQ_LATENCY][WORKER] index=%u task=%llu lifecycle=%llu start_ns=%llu end_ns=%llu operations=%u overlap=%u failed=%u retired=1\n",
+        const uint32_t *dma = worker->dma_at;
+        ok = stack_test_emit("[IRQ_LATENCY][WORKER_MAPPING] worker=%u acquire_busy=%u release_busy=%u acquire_status=%u release_status=%u dma_count=%u dma_first_begin=%llu dma_first_end=%llu dma_at=%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u\n",
+            i, worker->acquire_busy, worker->release_busy, worker->acquire_status, worker->release_status,
+            worker->dma_count, U64(worker->dma_first_begin), U64(worker->dma_first_end),
+            dma[0], dma[1], dma[2], dma[3], dma[4], dma[5], dma[6], dma[7],
+            dma[8], dma[9], dma[10], dma[11], dma[12], dma[13], dma[14], dma[15]) && ok;
+        const uint32_t *at = worker->integrity_at;
+        ok = stack_test_emit("[IRQ_LATENCY][WORKER] index=%u task=%llu lifecycle=%llu start_ns=%llu end_ns=%llu operations=%u overlap=%u failed=%u retired=1 integrity_count=%u integrity_at=%u,%u,%u,%u,%u,%u,%u,%u\n",
             i, U64(worker->handle.id), U64(worker->handle.lifecycle_generation), U64(worker->started), U64(worker->ended),
-            worker->operations, worker->overlap, worker->failed) && ok;
+            worker->operations, worker->overlap, worker->failed, worker->integrity_count,
+            at[0], at[1], at[2], at[3], at[4], at[5], at[6], at[7]) && ok;
         for (unsigned cpu = 0; cpu < g_cpu_count; ++cpu) {
             if (worker->touches[cpu]) participating |= 1u << cpu;
             ok = stack_test_emit("[IRQ_LATENCY][PARTICIPATION] worker=%u cpu=%u local_payload_accesses=%u\n", i, cpu, worker->touches[cpu]) && ok;
@@ -510,7 +569,7 @@ int irq_latency_stress_run(void)
     uint32_t required = g_cpu_count == 32 ? UINT32_MAX : (1u << g_cpu_count)-1;
     ok = participating == required && ok;
     ok = pmm_validate_integrity() && heap_validate_integrity() && ok;
-    ok = stack_test_emit("[IRQ_LATENCY][STRESS] created=%u retired=%u participating=0x%x required=0x%x status=%s\n",
+    ok = stack_test_emit("[IRQ_LATENCY][STRESS] created=%u retired=%u participating=0x%x required=0x%x integrity_stride=128 integrity_phases=8 dma_stride=64 dma_phases=4 status=%s\n",
                         created, gone, participating, required, ok ? "PASS" : "FAIL") && ok;
     return ok ? 0 : 1;
 }

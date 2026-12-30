@@ -445,7 +445,7 @@ static int profiletest_abi(void)
                             : ((1u << g_cpu_count) - 1u);
     uint32_t expected_ap_mask = bsp_slot < 32u
                                     ? cpu_mask & ~(1u << bsp_slot)
-                                    : 0u;
+                                    : cpu_mask;
     uint64_t probe_delta = after_ok && before_ok &&
                                    after.irq_probe_entries >=
                                        before.irq_probe_entries
@@ -462,7 +462,8 @@ static int profiletest_abi(void)
     bool final_df = (final_flags & (1ULL << 10)) != 0;
     bool ok = before_ok && after_ok && after.bsp_seen == 1u &&
               after.bsp_rsp_mod16 == 8u && after.bsp_df == 0u &&
-              after.ap_seen_mask == expected_ap_mask &&
+              after.ap_seen_mask == expected_ap_mask && !after.ap_errors &&
+              after.ap_count+1==g_cpu_count &&
               after.ap_bad_rsp_mask == 0u && after.ap_bad_df_mask == 0u &&
               after.irq_entries != 0u && after.irq_df_violations == 0u &&
               probe_delta >= 1u && probe_bad_delta == 0u && restored_df &&

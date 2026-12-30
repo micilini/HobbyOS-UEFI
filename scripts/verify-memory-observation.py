@@ -649,6 +649,10 @@ def production_absence_transaction(row, directory, transcript, byte_ends, profil
     if low_current.enabled(): absent += ('lowmap', 'lowmap crash')
     if WX.enabled(): absent += ('wxtest',)
     if __import__('stack_current').enabled(): absent += ('stacktest','stacktest overflow','stacktest timeout')
+    if __import__('concurrency_current').enabled():
+        absent += __import__('concurrency_current').PRODUCTION_LABORATORY
+    if __import__('device_cache_current').enabled():
+        absent += __import__('device_cache_current').LABORATORY_COMMANDS
     require(payload in absent and row['handler_status'] == 127,
             'production command is present or did not return unknown')
     require(row['schema'] == 3 and row['kind'] == 'observed-command' and
@@ -688,12 +692,26 @@ def production_absence_transaction(row, directory, transcript, byte_ends, profil
             (directory / 'qemu' / row['observer_armed_file']).is_file(), 'production observer arm receipt')
 
 
-def verify_run(logfile, require_repeated=True, failure_experiment=None):
+def verify_run(logfile, require_repeated=True, failure_experiment=None, *, native_preparation_refusal=False):
+    require(type(native_preparation_refusal) is bool and
+            (not native_preparation_refusal or failure_experiment=='native-clock-recursive' and
+             __import__('wake_current').enabled()), 'native preparation refusal classification scope')
+    registry_faults=('registry-lock-order',) if __import__('registry_accounting_current').enabled() else ()
+    task_faults=tuple('task-state-'+kind for kind in __import__('task_state_evidence').FAULTS) if __import__('task_state_current').enabled() else ()
+    registry_faults+=task_faults
+    native_faults=tuple('native-clock-'+name for name in ('counter-regression','configuration','recursive','reference-drift','pause')) if \
+        __import__('tsc_current').enabled() else ()
+    local_faults=tuple('cpu-local-'+name for name in ('underflow','overflow','late-gdt','bad-gs','handoff','stack-owner')) if \
+        __import__('per_cpu_current').enabled() else ()
+    lock_faults=tuple('lock-validator-'+name for name in __import__('lock_validator_evidence').FAULTS) if __import__('lock_validator_current').enabled() else ()
     require(failure_experiment in (None, 'context-failure', 'delayed-response', 'null-read',
-        'stack-overflow', 'stack-timeout'), 'unknown failure experiment')
+        'stack-overflow', 'stack-timeout')+local_faults+lock_faults+native_faults+registry_faults, 'unknown failure experiment')
     directory = logfile.parent
     receipt = read_json(directory / 'launch.json')
     result = read_json(directory / 'result.json')
+    require((not result.get('native_clock_pause') or failure_experiment=='native-clock-pause') and
+            (not result.get('native_clock_readback') or result['production']),
+            'native clock diagnostic cannot complete an ordinary/fault obligation')
     candidate = read_json(directory / 'candidate.json')
     build_receipt = read_json(directory / 'build-receipt.json')
     candidate_id = E.verify_candidate(candidate, build_receipt)
@@ -719,7 +737,7 @@ def verify_run(logfile, require_repeated=True, failure_experiment=None):
     require(len(answers) == 1 and answers[0]['return']['UUID'] == receipt['vm_id'], 'actual VM identity differs')
     require(int(boot['process_stat'].split(' ', 1)[0]) == boot['pid'] and
             result['started_ns'] < receipt['monotonic_ns'] <= boot['observed_ns'] < result['finished_ns'], 'boot chronology/process identity')
-    expected_state = 'FAIL' if failure_experiment in ('context-failure','null-read','stack-overflow','stack-timeout') else 'COLLECTED'
+    expected_state = 'FAIL' if failure_experiment in ('context-failure','null-read','stack-overflow','stack-timeout')+local_faults+lock_faults+native_faults+registry_faults else 'COLLECTED'
     require(result['status'] == expected_state and result['cleanup'], 'run not complete or not cleaned up')
     utc = [datetime.datetime.fromisoformat(value) for value in (result['started_utc'], receipt['utc'], boot['observed_utc'], result['finished_utc'])]
     require(all(value.tzinfo is not None for value in utc) and utc == sorted(utc), 'inconsistent UTC boot chronology')
@@ -760,6 +778,16 @@ def verify_run(logfile, require_repeated=True, failure_experiment=None):
         require(devices==(['nec-usb-xhci,id=xhci,msi=on,msix=off','usb-kbd,bus=xhci.0'] if machine=='q35' else []),
                 'direct keyboard launch topology')
     require(arg('-uuid') == receipt['vm_id'], 'launch UUID differs from independently observed VM')
+    clock_profile=result.get('clock_profile','normal')
+    require(clock_profile in ('normal','native-tsc','native-hpet','kvm-clock','hpet-clock'),'unknown clock capability role')
+    if clock_profile!='normal':
+        import tsc_current
+        require(tsc_current.enabled() and (machine,accel)==('q35','kvm') and
+                profile==f'q35-kvm-smp{smp}' and ram_profile=='normal' and device_profile=='direct',
+                'clock role altered an ordinary condition')
+        profile+='-'+clock_profile
+        cpu_model={'native-tsc':'host,migratable=off,+invtsc','native-hpet':'host,migratable=off,+invtsc,-kvmclock','kvm-clock':'host,-invtsc',
+                   'hpet-clock':'host,-invtsc,-kvmclock'}[clock_profile]
     require(result['profile'] == profile, 'profile label differs from actual accelerator/topology')
     require(arg('-cpu') == cpu_model and arg('-m') == '2G', 'effective CPU/RAM differs')
     backend=result.get('serial_backend','socket')
@@ -793,6 +821,62 @@ def verify_run(logfile, require_repeated=True, failure_experiment=None):
     commands = [json.loads(line) for line in (directory / 'framed.jsonl').read_text().splitlines()]
     require([r['sequence'] for r in commands] == list(range(1, len(commands) + 1)), 'command sequence duplicate/missing')
     require({r['vm_id'] for r in commands} == {receipt['vm_id']}, 'command VM differs from launch')
+    if failure_experiment!='native-clock-pause' and failure_experiment in ('context-failure','null-read','stack-overflow','stack-timeout')+local_faults+lock_faults+native_faults+registry_faults and \
+            __import__('concurrency_current').enabled():
+        if failure_experiment=='cpu-local-stack-owner' and len(commands)==1 and \
+                commands[0].get('classification')=='HANDLER_STATUS_REJECTED':
+            spec=importlib.util.spec_from_file_location('local_returned_fault',Path(__file__).with_name('per-cpu-fixtures.py'))
+            local=importlib.util.module_from_spec(spec);spec.loader.exec_module(local)
+            commands=local.returned_stack_fault(directory,commands,transcript,byte_ends,result,FOUNDATION)
+        else:
+            commands=__import__('concurrency_current').terminal_native_rows(directory,commands,transcript,FOUNDATION)
+    if failure_experiment in registry_faults:
+        require(profile in ('q35-kvm-smp8','q35-tcg-smp4') and fault and not result['production'] and not result['readback'],
+                'isolated registry failure profile mismatch')
+        require(not FOUNDATION.boot_errors({'smp':str(smp)},transcript[:commands[0]['begin_line']]),
+                'registry boot failed before its negative command')
+        proof=(__import__('task_state_evidence').destructive_records(directory,transcript,topology,commands,result,failure_experiment)
+               if failure_experiment in task_faults else
+               __import__('registry_accounting_evidence').destructive_records(directory,transcript,topology,commands,result))
+        timing(directory,raw)
+        return dict(status='EXPECTED_FAILURE',candidate_id=candidate_id,vm_id=receipt['vm_id'],
+                    boot_id=receipt['boot_id'],profile=profile,experiment=failure_experiment,proof=proof)
+    if failure_experiment=='native-clock-pause':
+        require(profile=='q35-kvm-smp4-native-tsc' and fault and result.get('native_clock_pause') and
+                '-no-shutdown' in argv and not result['production'] and not result['readback'],
+                'isolated native pause failure profile mismatch')
+        proof=__import__('tsc_evidence').pause_failed(directory,transcript,byte_ends,topology,commands,result,FOUNDATION)
+        timing(directory,raw)
+        return dict(status='PASS_NATIVE_CLOCK_PAUSE_REJECTION',profile=profile,candidate_id=candidate_id,
+                    vm_id=result['vm_id'],boot_id=result['boot_id'],proof=proof)
+    if failure_experiment in native_faults:
+        require(profile=='q35-kvm-smp4-native-tsc' and fault and not result['production'] and not result['readback'],
+                'isolated native clock failure profile mismatch')
+        if native_preparation_refusal:
+            proof=__import__('tsc_evidence').recursive_preparation_refusal(transcript,topology,commands)
+            timing(directory,raw)
+            return dict(status='REJECTED_NATIVE_CLOCK_PREPARATION',profile=profile,candidate_id=candidate_id,
+                        vm_id=result['vm_id'],boot_id=result['boot_id'],native_fault_credit=0,proof=proof)
+        proof=__import__('tsc_evidence').destructive(directory,transcript,topology,commands,failure_experiment)
+        timing(directory,raw)
+        return dict(status='PASS_NATIVE_CLOCK_FAILURE',profile=profile,candidate_id=candidate_id,
+                    vm_id=result['vm_id'],boot_id=result['boot_id'],proof=proof)
+    if failure_experiment in lock_faults:
+        require(profile=='q35-kvm-smp8' and fault and not result['production'] and not result['readback'],
+                'isolated lock failure profile mismatch')
+        proof=__import__('lock_validator_evidence').destructive_records(directory,transcript,topology,commands,result,failure_experiment)
+        timing(directory,raw)
+        return {'status':'EXPECTED_FAILURE','candidate_id':candidate_id,'vm_id':receipt['vm_id'],
+                'boot_id':receipt['boot_id'],'profile':profile,'experiment':failure_experiment,'proof':proof}
+    if failure_experiment in local_faults:
+        require(profile=='q35-kvm-smp4' and fault and not result['production'] and not result['readback'],
+                'isolated CPU-local failure profile mismatch')
+        spec=importlib.util.spec_from_file_location('local_fault_replay',Path(__file__).with_name('per-cpu-fixtures.py'))
+        local=importlib.util.module_from_spec(spec);spec.loader.exec_module(local)
+        proof=local.destructive_records(directory,transcript,topology,commands,result,failure_experiment)
+        timing(directory,raw)
+        return {'status':'EXPECTED_FAILURE','candidate_id':candidate_id,'vm_id':receipt['vm_id'],
+                'boot_id':receipt['boot_id'],'profile':profile,'experiment':failure_experiment,'proof':proof}
     if failure_experiment in ('stack-overflow','stack-timeout'):
         import stack_current as STACK
         import stack_guard_evidence as SG
@@ -835,6 +919,15 @@ def verify_run(logfile, require_repeated=True, failure_experiment=None):
         for token in ('cmd_ptinspect', 'cmd_cpustate', 'cmd_memmap', 'cpu_control_snapshot_irq', 'g_slot_publication', 'paging_inspect'):
             require(token not in symbols, 'production helper/hook symbol present')
         require({'ptinspect', 'cpustate', 'memmap', 'mem', 'cpu', 'irq check'} <= {r['payload'] for r in commands}, 'production commands missing')
+        functional_absent = ('irq check', 'irq controllers', 'irq routes', 'irq boot', 'int', 'concurrency', 'concurrency wake-churn') if __import__('concurrency_current').enabled() else ()
+        if __import__('device_cache_current').enabled():
+            functional_absent += __import__('device_cache_current').LABORATORY_COMMANDS
+        if __import__('per_cpu_current').enabled():
+            functional_absent += __import__('per_cpu_current').LABORATORY_COMMANDS
+        if functional_absent:
+            require(set(functional_absent) <= {r['payload'] for r in commands}, 'production current laboratory rejection coverage')
+            for token in ('concurrency_measurement', 'cmd_concurrency', '[CONCURRENCY]', 'g_concurrency'):
+                require(token not in strings and token not in symbols, 'production concurrency surface present')
         stack_absent=('stacktest','stacktest overflow','stacktest timeout') if __import__('stack_current').enabled() else ()
         if stack_absent:
             require(set(stack_absent)|{'wxtest'} <= {r['payload'] for r in commands}, 'production stack/image rejection commands missing')
@@ -842,12 +935,12 @@ def verify_run(logfile, require_repeated=True, failure_experiment=None):
                 require(token not in symbols, 'production stack recovery/destructive symbol present: '+token)
         for row in commands:
             prof = dict(name=profile, smp=str(smp), vm_id=row['vm_id'])
-            if row['payload'] in ('ptinspect', 'cpustate', 'memmap', 'tlbtest', 'phystest', 'mappingtest','rammap','rammap high','lowmap','lowmap crash')+ (('wxtest',) if WX.enabled() else ())+stack_absent:
+            if row['payload'] in ('ptinspect', 'cpustate', 'memmap', 'tlbtest', 'phystest', 'mappingtest','rammap','rammap high','lowmap','lowmap crash')+ (('wxtest',) if WX.enabled() else ())+stack_absent+functional_absent:
                 production_absence_transaction(row, directory, transcript, byte_ends, prof, result['candidate_elf'])
             else:
                 errors = FOUNDATION.validate_production_transaction(row, directory, transcript, byte_ends, prof, result['candidate_elf'])
                 require(not errors, 'production transport: ' + '; '.join(errors))
-            expected = 127 if row['payload'] in ('ptinspect', 'cpustate', 'memmap', 'tlbtest', 'phystest', 'mappingtest','rammap','rammap high','lowmap','lowmap crash')+ (('wxtest',) if WX.enabled() else ())+stack_absent else 0
+            expected = 127 if row['payload'] in ('ptinspect', 'cpustate', 'memmap', 'tlbtest', 'phystest', 'mappingtest','rammap','rammap high','lowmap','lowmap crash')+ (('wxtest',) if WX.enabled() else ())+stack_absent+functional_absent else 0
             require(row['handler_status'] == expected, 'production command absence/handler status')
         return {'profile': profile, 'candidate': result['candidate_elf'], 'production': True, 'commands': len(commands)}
     require(required_commands <= {r['payload'] for r in commands}, 'required inherited functional commands missing')
@@ -914,10 +1007,18 @@ def verify_run(logfile, require_repeated=True, failure_experiment=None):
         bound_trace = any(line.startswith('[TLB_TRACE]') for segment in tlb_segments for line in segment)
         blocks = tlb.trace_blocks(directory) if bound_trace else []
         if bound_trace: require(len(blocks) == len(tlb_segments), 'TLB command/trace cardinality differs')
+        timing_contract = None
+        if __import__('concurrency_current').enabled():
+            import request_local_cycles
+            timing_inputs = [r for r in candidate['build_inputs']['files']
+                      if r['path'] == 'kernel/src/smp/cpu_request_timing.h']
+            require(len(timing_inputs) == 1 and timing_inputs[0]['sha256'] == E.sha(E.ROOT/timing_inputs[0]['path']),
+                    'functional TLB timing producer identity differs')
+            timing_contract = request_local_cycles.CONTRACT
         for index, segment in enumerate(tlb_segments):
             if bound_trace: segment = tlb.bind_trace(segment, blocks[index])
             proof = tlb.verify_tlb(segment, topology, number(cpus[0], 'cr3'),
-                'X2APIC' in modes[0], previous)
+                'X2APIC' in modes[0], previous, timing_contract=timing_contract)
             previous = proof['generation_last']
     verify_representatives(transcript)
     readback_files = any(directory.glob('page-readback*')) or (directory / 'table-snapshot.json').exists()
@@ -965,6 +1066,21 @@ def attempt_clock(directory, start, finish):
             start.get('host_boot_id', epoch) == epoch and
             start['started_ns'] <= launch['monotonic_ns'], 'attempt host clock binding')
     clock = {'host_boot_id': epoch, 'started_utc': start['started_utc']}
+    if 'adoption' in start:
+        # Normalize only the verified original instant in this derived view.
+        # The original journal and guest receipts remain byte-for-byte intact.
+        original = directory / 'result.json'; raw = read_json(original)
+        require(start['adoption'].get('kind') == 'existing-ordinary-boot' and
+                finish.get('adopted_existing_boot') is True and finish['status'] == 'PASS' and
+                start['adoption']['original_result_sha256'] == finish['result_sha256'] == digest(original) and
+                raw['status'] == 'COLLECTED' and raw['cleanup'] and
+                not any(raw[k] for k in ('readback', 'low_bootstrap_readback', 'production')) and
+                all(start[k] == raw[k] for k in ('candidate_id', 'profile', 'started_ns', 'started_utc')) and
+                finish['finished_ns'] == raw['finished_ns'], 'adopted ordinary clock binding')
+        require(re.fullmatch(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}\+00:00', raw['started_utc']),
+                'adopted ordinary timestamp is not explicit UTC')
+        utc = datetime.datetime.fromisoformat(raw['started_utc'])
+        clock['started_utc'] = utc.strftime('%Y%m%dT%H%M%S.%fZ')
     if 'interruption' in finish:
         ref = finish['interruption']; E.safe(ref['path'])
         proof = directory / ref['path']
@@ -1074,6 +1190,18 @@ def series_policy(attempts, scope):
     return {'runs': runs, 'baseline': medians}
 
 
+def verify_attempt_directories(root, attempts):
+    """Include authenticated ordinary adoptions without hiding unlisted boots."""
+    observed = {p.parent.relative_to(root).as_posix() for p in (root / 'profiles').glob('*/result.json')}
+    for row in attempts:
+        if 'adoption' not in row: continue
+        require(row['adoption'].get('kind') == 'existing-ordinary-boot' and
+                row['status'] == 'PASS' and 'validated' in row and 'clock' in row and
+                (root / row['path'] / 'result.json').is_file(), 'unverified adopted ordinary directory')
+        observed.add(row['path'])
+    require(observed == {r['path'] for r in attempts}, 'run omitted from attempt inventory')
+
+
 def verify_series(root, manifest=None):
     root = root.resolve()
     manifest = read_json(root / 'series.json') if manifest is None else manifest
@@ -1092,6 +1220,8 @@ def verify_series(root, manifest=None):
         E.safe(name)
         start = read_json(root / name)
         finish = read_json((root / name).with_suffix('.result.json'))
+        finish = __import__('concurrency_current').replay_attempt(root,root/name,finish,
+            lambda p: verify_run(p/'qemu-serial.log'))
         E.safe(start['path'])
         directory = root / start['path']
         path = str(directory.resolve())
@@ -1108,8 +1238,7 @@ def verify_series(root, manifest=None):
         else:
             require((directory / 'result.json').is_file() or finish.get('reason'), 'failed attempt proof missing')
         attempts.append(r)
-    observed_dirs = {p.parent.relative_to(root).as_posix() for p in (root / 'profiles').glob('*/result.json')}
-    require(observed_dirs == {r['path'] for r in attempts}, 'run omitted from attempt inventory')
+    verify_attempt_directories(root, attempts)
     derived = series_policy(attempts, manifest['scope'])
     require(manifest['runs'] == derived['runs'] and manifest['baseline'] == derived['baseline'],
             'series selection or baseline median/samples differs')

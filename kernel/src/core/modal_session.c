@@ -49,7 +49,8 @@ static modal_session_token_t active_token_locked(void)
 
 void modal_session_init(void)
 {
-    memset(&g_modal,0,sizeof(g_modal));spinlock_init(&g_modal.lock);
+    lock_validator_retire_range((uintptr_t)&g_modal, sizeof(g_modal));
+    memset(&g_modal,0,sizeof(g_modal));spinlock_init_named(&g_modal.lock, LOCK_CLASS_MODAL_SESSION);
     g_modal.state=MODAL_SESSION_INACTIVE;g_modal.next_generation=1;
     g_modal.owner=TASK_HANDLE_INVALID;g_modal.last_closed_owner=TASK_HANDLE_INVALID;
     __atomic_store_n(&g_modal_quiet,0,__ATOMIC_RELEASE);

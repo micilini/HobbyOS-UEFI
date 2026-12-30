@@ -1,3 +1,4 @@
+#include "cpu_local.h"
 #include "../core/irq_latency.h"
 #include "cpu_request.h"
 #include "smp_boot.h"
@@ -20,6 +21,10 @@
 
 extern volatile int g_panic_in_progress;
 static cpu_request_storage_t g_request;
+/* Only the admission owner may change staging or its send receipt. IRQs
+ * see the independently published copy in g_request until retirement. */
+static cpu_request_spec_t staging;
+static smp_mask_t send_failures;
 static uint64_t g_request_root;
 static uint8_t g_request_initialized, g_mapping_ready;
 #if CPU_REQUEST_TIMING_ENABLED
@@ -52,7 +57,11 @@ static uint32_t timing_prepare(uint32_t cpu, uint32_t apic)
 static cpu_request_audit_t g_audit[CPU_REQUEST_AUDIT_CAPACITY];
 static uint64_t g_audit_admitted, g_audit_completed;
 static bool g_audit_overflow;
-static cpu_request_timing_t g_timing_audit[CPU_REQUEST_AUDIT_CAPACITY][HOBBYOS_MAX_CPUS];
+/* Fixed memory budget expressed in actual target samples. A full trace
+ * refuses further observations instead of overwriting earlier evidence. */
+#define TIMING_SAMPLES (CPU_REQUEST_AUDIT_CAPACITY * 32u)
+static cpu_request_timing_t g_timing_audit[TIMING_SAMPLES];
+static uint32_t boot_apics[HOBBYOS_MAX_CPUS];
 bool cpu_request_audit_snapshot(uint64_t *admitted, uint64_t *completed)
 {
     if (!admitted || !completed || __atomic_load_n(&g_audit_overflow, __ATOMIC_ACQUIRE)) return false;
@@ -70,8 +79,8 @@ bool cpu_request_timing_copy(uint64_t generation, uint32_t target, cpu_request_t
 {
     if (!out || target >= HOBBYOS_MAX_CPUS || !generation || generation > CPU_REQUEST_AUDIT_CAPACITY ||
         generation > __atomic_load_n(&g_audit_completed,__ATOMIC_ACQUIRE) ||
-        !(g_audit[generation-1].spec.targets & (1u << target))) return false;
-    *out=g_timing_audit[generation-1][target]; return true;
+        target >= g_cpu_count || generation > TIMING_SAMPLES / g_cpu_count) return false;
+    *out=g_timing_audit[(generation-1)*g_cpu_count+target]; return true;
 }
 bool cpu_request_timing_format(char *out, size_t capacity, uint64_t generation,
     uint64_t root, uint32_t target, const cpu_request_timing_t *timing)
@@ -95,7 +104,12 @@ static void audit_publish(bool mapping)
     if (!generation || generation > CPU_REQUEST_AUDIT_CAPACITY || generation != g_audit_admitted+1) {
         __atomic_store_n(&g_audit_overflow, true, __ATOMIC_RELEASE); return;
     }
-    g_audit[generation-1].spec = g_request.spec;
+    if (generation > TIMING_SAMPLES / g_cpu_count) {
+        __atomic_store_n(&g_audit_overflow, true, __ATOMIC_RELEASE); return;
+    }
+    const cpu_request_spec_t *s=&g_request.spec;
+    g_audit[generation-1].spec = (cpu_request_audit_spec_t){
+        s->generation,s->root,s->interval,(uint32_t)s->target_set.words[0],g_cpu_count,boot_apics,s->operation};
     g_audit[generation-1].mapping = mapping;
     __atomic_store_n(&g_audit_admitted, generation, __ATOMIC_RELEASE);
 }
@@ -105,17 +119,37 @@ static void audit_complete(const cpu_request_result_t *result)
     if (!generation || generation > CPU_REQUEST_AUDIT_CAPACITY || generation != g_audit_completed+1) {
         __atomic_store_n(&g_audit_overflow, true, __ATOMIC_RELEASE); return;
     }
+    if (generation > g_audit_admitted) return;
     g_audit[generation-1].result = *result;
-    for (unsigned slot=0;slot<HOBBYOS_MAX_CPUS;++slot) {
-        if (!(result->requested & (1u << slot))) continue;
-        cpu_request_timing_t *t=&g_timing_audit[generation-1][slot];
-        if ((result->acknowledged | result->failed) & (1u << slot)) t->local=g_request.samples[slot].timing.local;
+    for (unsigned slot=0;slot<g_cpu_count;++slot) {
+        cpu_request_timing_t *t=&g_timing_audit[(generation-1)*g_cpu_count+slot];
+        if (__atomic_load_n(&g_request.publication[slot],__ATOMIC_ACQUIRE)==((generation<<2)|3))
+            t->local=g_request.samples[slot].timing.local;
         else t->local.status=CPU_REQUEST_TIMING_INCOMPLETE;
         t->send=g_send_cycles[slot];
     }
     __atomic_store_n(&g_audit_completed, generation, __ATOMIC_RELEASE);
 }
 static uint32_t g_delayed_slot = UINT32_MAX, g_delayed_entries;
+static uint32_t g_claim_delayed_slot = UINT32_MAX, g_claim_delayed_entries;
+bool cpu_request_test_claim_delay(uint32_t slot)
+{
+    if (!cpu_request_context_allowed() || slot >= g_cpu_count ||
+        __atomic_load_n(&g_request.active, __ATOMIC_ACQUIRE) || g_request.quarantined) return false;
+    __atomic_store_n(&g_claim_delayed_entries, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_claim_delayed_slot, slot, __ATOMIC_RELEASE);
+    return true;
+}
+void cpu_request_test_claim_release(void)
+{ __atomic_store_n(&g_claim_delayed_slot, UINT32_MAX, __ATOMIC_RELEASE); }
+bool cpu_request_test_claim_snapshot(cpu_request_result_t *result, uint32_t *entered, bool *quarantined)
+{
+    if (!result || !entered || !quarantined || !cpu_request_context_allowed()) return false;
+    cpu_request_collect(&g_request, result);
+    *entered = __atomic_load_n(&g_claim_delayed_entries, __ATOMIC_ACQUIRE);
+    *quarantined = g_request.quarantined;
+    return true;
+}
 bool cpu_request_test_delay(uint32_t slot)
 {
     if (!cpu_request_context_allowed() || slot >= g_cpu_count ||
@@ -137,6 +171,10 @@ bool cpu_request_runtime_init(uint64_t root)
     if (g_request_initialized || !root || (root & 4095) || irq_is_enabled() ||
         irq_bootstrap_state() != IRQ_BOOTSTRAP_CPUS_PREPARED ||
         smp_online_cpu_count() != g_cpu_count || smp_failed_cpu_count()) return false;
+    if (!g_cpu_count || g_cpu_count > HOBBYOS_MAX_CPUS) return false;
+#ifdef HOBBYOS_SELFTEST
+    for (unsigned i=0;i<g_cpu_count;++i) boot_apics[i]=g_cpus[i].apic_id;
+#endif
     g_request_root = root;
     __atomic_store_n(&g_request_initialized, 1, __ATOMIC_RELEASE);
     return true;
@@ -147,7 +185,7 @@ static bool context_allowed(bool mapping)
     irq_flags_t flags = irq_save();
     cpu_slot_t slot;
     interrupt_cpu_snapshot_t irq;
-    bool identified = smp_current_cpu_slot(&slot) &&
+    bool identified = cpu_local_current_slot(&slot) &&
         interrupt_context_snapshot(slot, &irq);
     bool valid = cpu_request_context_valid((flags & 512u) != 0,
         identified ? irq.depth : UINT32_MAX,
@@ -180,6 +218,16 @@ static bool execute_local(void *context, const cpu_request_spec_t *spec,
 {
     (void)context;
     if (__atomic_load_n(&g_panic_in_progress, __ATOMIC_ACQUIRE)) return false;
+#ifdef HOBBYOS_SELFTEST
+    interrupt_cpu_snapshot_t claim_context;
+    if (spec->operation == CPU_REQUEST_CACHE_RANGE &&
+        sample->slot == __atomic_load_n(&g_claim_delayed_slot, __ATOMIC_ACQUIRE) &&
+        interrupt_context_snapshot(sample->slot, &claim_context) && claim_context.depth) {
+        __atomic_fetch_add(&g_claim_delayed_entries, 1, __ATOMIC_RELEASE);
+        while (sample->slot == __atomic_load_n(&g_claim_delayed_slot, __ATOMIC_ACQUIRE))
+            __asm__ volatile("pause" ::: "memory");
+    }
+#endif
 #if CPU_REQUEST_TIMING_ENABLED
     cpu_request_local_cycles_t *t=&sample->timing.local;
     *t=(cpu_request_local_cycles_t){.generation=spec->generation,.root=spec->root,
@@ -210,7 +258,7 @@ static bool execute_local(void *context, const cpu_request_spec_t *spec,
 void cpu_request_irq(void)
 {
     cpu_slot_t slot;
-    if (smp_current_cpu_slot(&slot)) {
+    if (cpu_local_current_slot(&slot)) {
 #ifdef HOBBYOS_SELFTEST
         if (slot == __atomic_load_n(&g_delayed_slot, __ATOMIC_ACQUIRE)) {
             __atomic_add_fetch(&g_delayed_entries, 1, __ATOMIC_RELEASE);
@@ -233,8 +281,11 @@ static void failure_record(const cpu_request_spec_t *spec,
         (unsigned long long)spec->root, result->requested, result->acknowledged,
         result->missing, result->failed, result->send_failed, (unsigned)result->status);
     if (n > 0 && (size_t)n < sizeof(line)) serial_write_all(line);
-    for (unsigned slot = 0; slot < HOBBYOS_MAX_CPUS; ++slot) {
-        if (!((result->missing | result->failed | result->send_failed) & (1u << slot))) continue;
+    for (unsigned slot = 0; slot < g_cpu_count; ++slot) {
+        if (!smp_has(&spec->target_set,slot)) continue;
+        if (!smp_has(&send_failures,slot) &&
+            __atomic_load_n(&g_request.publication[slot],__ATOMIC_ACQUIRE)==((result->generation<<2)|3) &&
+            g_request.samples[slot].success) continue;
         n = ksnprintf(line, sizeof(line),
             "[CPU_REQUEST][TARGET_FAILURE] generation=%llu slot=%u apic=%u\n",
             (unsigned long long)result->generation, slot, spec->apic[slot]);
@@ -242,18 +293,52 @@ static void failure_record(const cpu_request_spec_t *spec,
     }
 }
 
+#ifdef HOBBYOS_SELFTEST
+/* Only the paired diagnostic requests wait here. Admission ownership is not a
+ * spinlock or a preemption reference. IF remains enabled, and the original
+ * request deadline and stalled-clock budget include this rendezvous. */
+static cpu_request_status_t pair_wait_ready(cpu_request_pair_t *pair,
+    uint32_t epoch, unsigned member, uint64_t deadline,
+    uint64_t *previous, uint32_t *stalled)
+{
+    for (;;) {
+        cpu_request_pair_wait_t state = cpu_request_pair_wait(pair, epoch, member);
+        if (state == CPU_REQUEST_PAIR_REFUSED) return CPU_REQUEST_INVALID;
+        if (__atomic_load_n(&g_panic_in_progress, __ATOMIC_ACQUIRE)) return CPU_REQUEST_PANIC;
+        uint64_t now = 0;
+        bool valid = clock_monotonic_read_ns(&now);
+        *stalled = now == *previous ? *stalled + 1 : 0;
+        if (!valid || !now || now < *previous || now >= deadline ||
+            *stalled >= REQUEST_STALLED_SAMPLE_LIMIT) return CPU_REQUEST_TIMEOUT;
+        *previous = now;
+        if (state == CPU_REQUEST_PAIR_READY) return CPU_REQUEST_OK;
+        __asm__ volatile("pause" ::: "memory");
+    }
+}
+#define REQUEST_UNPAIRED , NULL, 0, 0
+#else
+#define REQUEST_UNPAIRED
+#endif
+
 static cpu_request_result_t run(cpu_request_operation_t operation,
-    const tlb_interval_t *interval, cpu_request_sample_t *samples, uint32_t capacity, bool mapping)
+    const tlb_interval_t *interval, cpu_request_sample_t *samples, uint32_t capacity, bool mapping
+#ifdef HOBBYOS_SELFTEST
+    , cpu_request_pair_t *pair, uint32_t pair_epoch, unsigned pair_member
+#endif
+    )
 {
     IRQ_LATENCY_SCOPE(IRQ_PATH_SHOOTDOWN);
     cpu_request_result_t result = {.status = CPU_REQUEST_INVALID, .timing_schema=CPU_REQUEST_TIMING_SCHEMA};
-    if (!tlb_interval_valid(interval) || (samples && capacity < HOBBYOS_MAX_CPUS)) return result;
+    if (!tlb_interval_valid(interval) || (samples && capacity < g_cpu_count)) return result;
     if (__atomic_load_n(&g_panic_in_progress, __ATOMIC_ACQUIRE)) {
         result.status = CPU_REQUEST_PANIC; return result;
     }
     bool context = context_allowed(mapping);
     KBUG_ON(!context);
     if (!context) { result.status = CPU_REQUEST_CONTEXT; return result; }
+#ifdef HOBBYOS_SELFTEST
+    if (pair && (operation != CPU_REQUEST_INVALIDATE || !interval->pages)) return result;
+#endif
     if (operation == CPU_REQUEST_INVALIDATE && !interval->pages) {
         result.status = CPU_REQUEST_OK; return result;
     }
@@ -265,8 +350,15 @@ static cpu_request_result_t run(cpu_request_operation_t operation,
     }
     uint64_t deadline = started + CPU_REQUEST_DEADLINE_NS;
     uint32_t stalled = 0;
+#ifdef HOBBYOS_SELFTEST
+    if (pair && !cpu_request_pair_enter(pair, pair_epoch, pair_member)) return result;
+#endif
     while (!cpu_request_admit(&g_request)) {
         if (result.admission_spins != UINT32_MAX) ++result.admission_spins;
+#ifdef HOBBYOS_SELFTEST
+        if (pair) (void)cpu_request_pair_busy(pair, pair_epoch, pair_member,
+            __atomic_load_n(&g_request.active, __ATOMIC_ACQUIRE), result.admission_spins);
+#endif
         if (__atomic_load_n(&g_panic_in_progress, __ATOMIC_ACQUIRE)) {
             result.status = CPU_REQUEST_PANIC; return result;
         }
@@ -279,19 +371,24 @@ static cpu_request_result_t run(cpu_request_operation_t operation,
         previous = now;
         __asm__ volatile("pause" ::: "memory");
     }
-    cpu_request_spec_t spec = {.root = g_request_root, .interval = *interval, .operation = operation};
+    cpu_request_spec_t *spec=&staging;
+    spec->root=g_request_root;
+    spec->interval=*interval;
+    spec->operation=operation;
+    spec->target_set=(smp_mask_t){0};
+    send_failures=(smp_mask_t){0};
     irq_flags_t flags = irq_save();
     bool topology = g_cpu_count && g_cpu_count <= HOBBYOS_MAX_CPUS;
     for (unsigned slot = 0; topology && slot < g_cpu_count; ++slot) {
         const SmpCpuInfo *cpu = &g_cpus[slot];
         if (cpu->slot != slot || __atomic_load_n(&cpu->state, __ATOMIC_ACQUIRE) != CPU_STATE_ONLINE)
             topology = false;
-        else { spec.targets |= 1u << slot; spec.apic[slot] = cpu->apic_id; }
+        else { smp_add(&spec->target_set,slot); spec->apic[slot] = cpu->apic_id; }
     }
     irq_restore(flags);
     if (__atomic_load_n(&g_panic_in_progress, __ATOMIC_ACQUIRE)) result.status = CPU_REQUEST_PANIC;
     else if (!topology) result.status = CPU_REQUEST_UNAVAILABLE;
-    else result.status = cpu_request_publish(&g_request, &spec);
+    else result.status = cpu_request_publish(&g_request, spec);
     if (result.status != CPU_REQUEST_OK) {
         __atomic_store_n(&g_request.owner, 0, __ATOMIC_RELEASE);
         return result;
@@ -300,14 +397,28 @@ static cpu_request_result_t run(cpu_request_operation_t operation,
     audit_publish(mapping);
 #endif
 #if CPU_REQUEST_TIMING_ENABLED
-    memset(g_send_cycles,0,sizeof(g_send_cycles));
-    for (unsigned slot=0;slot<HOBBYOS_MAX_CPUS;++slot)
-        if (spec.targets & (1u << slot)) g_send_cycles[slot].status=CPU_REQUEST_TIMING_INCOMPLETE;
+    memset(g_send_cycles,0,g_cpu_count * sizeof(*g_send_cycles));
+    for (unsigned slot=0;slot<g_cpu_count;++slot)
+        if (smp_has(&spec->target_set,slot)) g_send_cycles[slot].status=CPU_REQUEST_TIMING_INCOMPLETE;
+#endif
+#ifdef HOBBYOS_SELFTEST
+    if (pair) {
+        cpu_request_pair_role_t role = cpu_request_pair_acquired(pair, pair_epoch,
+            pair_member, __atomic_load_n(&g_request.active, __ATOMIC_ACQUIRE));
+        if (role == CPU_REQUEST_PAIR_INVALID) result.status = CPU_REQUEST_INVALID;
+        else if (role == CPU_REQUEST_PAIR_OWNER)
+            result.status = pair_wait_ready(pair, pair_epoch, pair_member,
+                deadline, &previous, &stalled);
+        if (result.status != CPU_REQUEST_OK) {
+            cpu_request_collect(&g_request, &result);
+            goto request_complete;
+        }
+    }
 #endif
     /* Each iteration pins only identity plus local execution/sending. Migration
      * between iterations cannot remove any CPU from the immutable target set. */
-    for (unsigned slot = 0; slot < HOBBYOS_MAX_CPUS; ++slot) {
-        if (!(spec.targets & (1u << slot))) continue;
+    for (unsigned slot = 0; slot < g_cpu_count; ++slot) {
+        if (!(smp_has(&spec->target_set,slot))) continue;
         flags = irq_save();
         if (__atomic_load_n(&g_panic_in_progress, __ATOMIC_ACQUIRE)) {
             irq_restore(flags); result.status = CPU_REQUEST_PANIC; break;
@@ -316,18 +427,21 @@ static cpu_request_result_t run(cpu_request_operation_t operation,
 #if CPU_REQUEST_TIMING_ENABLED
         cpu_slot_t actor=CPU_SLOT_INVALID;
         cpu_request_send_cycles_t *send=&g_send_cycles[slot];
-        bool identified=smp_cpu_slot_from_apic_id(actor_apic,&actor);
+        bool identified=cpu_local_current_slot(&actor);
         *send=(cpu_request_send_cycles_t){.cpu=actor,.apic=actor_apic,
             .epoch=identified ? timing_epoch(actor) : 0,.begin_flags=irq_is_enabled() ? 512u : 0u};
         send->status=identified ? timing_prepare(actor,actor_apic) : CPU_REQUEST_TIMING_IDENTITY;
         if (send->status==CPU_REQUEST_TIMING_INCOMPLETE) send->begin=irq_latency_read_tsc();
 #endif
-        if (actor_apic == spec.apic[slot]) cpu_request_irq();
+        if (actor_apic == spec->apic[slot]) cpu_request_irq();
         else {
-            result.sent |= 1u << slot;
+            result.sent |= smp_low_bit(slot);
             ++result.notifications;
-            if (lapic_send_ipi(spec.apic[slot], INT_VECTOR_CPU_REQUEST) != LAPIC_DELIVERY_SUBMITTED)
-                result.send_failed |= 1u << slot;
+            if (lapic_send_ipi(spec->apic[slot], INT_VECTOR_CPU_REQUEST) != LAPIC_DELIVERY_SUBMITTED) {
+                smp_add(&send_failures,slot);
+                result.send_failed |= smp_low_bit(slot);
+                ++result.send_failure_count;
+            }
         }
 #if CPU_REQUEST_TIMING_ENABLED
         if (send->status==CPU_REQUEST_TIMING_INCOMPLETE) send->end=irq_latency_read_tsc();
@@ -351,53 +465,72 @@ static cpu_request_result_t run(cpu_request_operation_t operation,
             result.status = CPU_REQUEST_TIMEOUT; break;
         }
         previous = now;
-        if (!result.missing) {
-            result.status = result.send_failed ? CPU_REQUEST_SEND_FAILED :
-                result.failed ? CPU_REQUEST_LOCAL_FAILED : CPU_REQUEST_OK;
+        if (!result.missing_count) {
+            result.status = result.send_failure_count ? CPU_REQUEST_SEND_FAILED :
+                result.failed_count ? CPU_REQUEST_LOCAL_FAILED : CPU_REQUEST_OK;
             break;
         }
         __asm__ volatile("pause" ::: "memory");
     }
+#ifdef HOBBYOS_SELFTEST
+request_complete:
+#endif
+    ;
     uint64_t ended = 0;
     bool ended_valid = clock_monotonic_read_ns(&ended);
     result.elapsed_ns = ended_valid && ended > started ? ended - started : UINT64_MAX;
     if (result.status == CPU_REQUEST_OK && (!ended_valid || ended <= started || ended < previous || ended >= deadline))
         result.status = CPU_REQUEST_TIMEOUT;
+#ifdef HOBBYOS_SELFTEST
+    if (pair && !cpu_request_pair_complete(pair, pair_epoch, pair_member,
+            result.generation, result.admission_spins, result.status == CPU_REQUEST_OK) &&
+        result.status == CPU_REQUEST_OK) result.status = CPU_REQUEST_INVALID;
+#endif
     if (samples && result.status == CPU_REQUEST_OK)
-        for (unsigned slot = 0; slot < HOBBYOS_MAX_CPUS; ++slot) {
+        for (unsigned slot = 0; slot < g_cpu_count; ++slot) {
             samples[slot] = g_request.samples[slot];
 #if CPU_REQUEST_TIMING_ENABLED
             samples[slot].timing.send=g_send_cycles[slot];
 #endif
         }
-    /* Copy diagnostic operands before releasing admission; late handlers retain
-     * the original storage after failure. No ordinary lock spans this wait. */
-    spec = g_request.spec;
+    /* Read all diagnostic operands under admission. On failure, storage
+     * including any late claimed handler remains quarantined. */
 #ifdef HOBBYOS_SELFTEST
     audit_complete(&result);
 #endif
-    (void)cpu_request_retire(&g_request, result.status == CPU_REQUEST_OK);
+
 #if defined(HOBBYOS_IRQ_LATENCY) && HOBBYOS_IRQ_LATENCY
-    irq_latency_request_result(operation, result.generation, spec.root, started, ended, result.status == CPU_REQUEST_OK);
+    irq_latency_request_result(operation, result.generation, spec->root, started, ended, result.status == CPU_REQUEST_OK);
 #endif
     if (result.status != CPU_REQUEST_OK && result.status != CPU_REQUEST_PANIC)
-        failure_record(&spec, &result);
+        failure_record(&g_request.spec, &result);
+    if (!cpu_request_retire(&g_request, result.status == CPU_REQUEST_OK) && result.status == CPU_REQUEST_OK)
+        result.status=CPU_REQUEST_QUARANTINED;
     return result;
 }
 
 cpu_request_result_t cpu_request_run(cpu_request_operation_t operation,
                                      const tlb_interval_t *interval)
-{ return run(operation, interval, NULL, 0, false); }
+{ return run(operation, interval, NULL, 0, false REQUEST_UNPAIRED); }
 #ifdef HOBBYOS_SELFTEST
+cpu_request_result_t cpu_request_run_observed_pair(cpu_request_operation_t operation,
+    const tlb_interval_t *interval, cpu_request_sample_t *out, uint32_t capacity,
+    cpu_request_pair_t *pair, uint32_t epoch, unsigned member)
+{
+    if (!pair) return (cpu_request_result_t){.status=CPU_REQUEST_INVALID,
+        .timing_schema=CPU_REQUEST_TIMING_SCHEMA};
+    return run(operation, interval, out, capacity, false, pair, epoch, member);
+}
 cpu_request_result_t cpu_request_run_observed(cpu_request_operation_t operation,
     const tlb_interval_t *interval, cpu_request_sample_t *out, uint32_t capacity)
-{ return run(operation, interval, out, capacity, false); }
+{ return run(operation, interval, out, capacity, false REQUEST_UNPAIRED); }
 #endif
 
 cpu_request_result_t cpu_request_mapping_run(cpu_request_operation_t operation,
                                              const tlb_interval_t *interval)
 {
-    if (operation != CPU_REQUEST_INVALIDATE && operation != CPU_REQUEST_CACHE_WRITEBACK)
+    if (operation != CPU_REQUEST_INVALIDATE && operation != CPU_REQUEST_CACHE_WRITEBACK &&
+        operation != CPU_REQUEST_CACHE_RANGE)
         return (cpu_request_result_t){.status = CPU_REQUEST_INVALID};
-    return run(operation, interval, NULL, 0, true);
+    return run(operation, interval, NULL, 0, true REQUEST_UNPAIRED);
 }

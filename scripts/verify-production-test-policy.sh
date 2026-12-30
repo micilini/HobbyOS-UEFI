@@ -38,6 +38,9 @@ kernel_pp=$tmp_dir/kernel.production.i
 kernel_autorun_pp=$tmp_dir/kernel.autorun.i
 
 strings kernel.elf > "$strings_file"
+for token in concurrency_measurement cmd_concurrency '[CONCURRENCY]' g_concurrency cmd_cpulocal '[CPU_LOCAL][SAMPLE]' '[CPU_LOCAL][PREEMPT]' g_preempt_watch_task; do
+    ! grep -Fq -- "$token" "$strings_file" || fail_policy "concurrency-surface-present=$token"
+done
 
 markers=(
     '[BOOTTRACE][BSP] 1 before-scheduler-start'

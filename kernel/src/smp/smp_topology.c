@@ -74,7 +74,7 @@ bool smp_cpu_slot_from_apic_id(uint32_t apic_id, cpu_slot_t *out_slot)
     return false;
 }
 
-bool smp_current_cpu_slot(cpu_slot_t *out_slot)
+bool smp_current_cpu_slot_slow(cpu_slot_t *out_slot)
 {
     return smp_cpu_slot_from_apic_id(lapic_get_id(), out_slot);
 }
@@ -163,32 +163,35 @@ bool smp_topology_init(void)
     g_bsp_slot = CPU_SLOT_INVALID;
 
     uint32_t madt_count = madt_get_cpu_count();
-    if (madt_count == 0 || madt_count > HOBBYOS_MAX_CPUS)
-    {
+    g_cpu_count = 0;
+    if (!madt_count) {
         serial_write_all("[SMP][CPU] ERROR code=INVALID_CPU_COUNT\n");
         return false;
     }
 
-    uint32_t apic_ids[HOBBYOS_MAX_CPUS];
-    g_cpu_count = madt_get_cpu_apic_ids(apic_ids, HOBBYOS_MAX_CPUS);
-    if (g_cpu_count == 0 || g_cpu_count > HOBBYOS_MAX_CPUS || g_cpu_count != madt_count)
-    {
-        serial_write_all("[SMP][CPU] ERROR code=CPU_DISCOVERY_MISMATCH\n");
-        return false;
-    }
-
-    for (cpu_slot_t slot = 0; slot < g_cpu_count; slot++)
-    {
-        SmpCpuInfo *cpu = &g_cpus[slot];
-        cpu->slot = slot;
-        cpu->apic_id = apic_ids[slot];
-        madt_cpu_t madt_cpu;
-        if (!madt_cpu_at(slot, &madt_cpu) || madt_cpu.apic_id != cpu->apic_id)
-        {
+    /* MADT has already filtered disabled entries and checked duplicate IDs.
+     * Preserve firmware order, reserving the final slot for a late BSP. */
+    bool extended = lapic_is_x2apic();
+    uint32_t unreachable = 0;
+    for (uint32_t index = 0; index < madt_count; ++index) {
+        madt_cpu_t entry;
+        if (!madt_cpu_at(index, &entry) || entry.apic_id == UINT32_MAX) {
             serial_write_all("[SMP][CPU] ERROR code=MADT_CPU_LOOKUP\n");
             return false;
         }
-        cpu->acpi_id = madt_cpu.acpi_id;
+        if (!extended && entry.apic_id >= 255) {
+            ++unreachable;
+            continue;
+        }
+        cpu_slot_t slot = g_cpu_count;
+        if (slot == HOBBYOS_MAX_CPUS) {
+            if (entry.apic_id != g_bsp_apic_id) continue;
+            --slot;
+        } else ++g_cpu_count;
+        SmpCpuInfo *cpu = &g_cpus[slot];
+        cpu->slot = slot;
+        cpu->apic_id = entry.apic_id;
+        cpu->acpi_id = entry.acpi_id;
         cpu->state = CPU_STATE_PREPARE;
         cpu->is_bsp = (cpu->apic_id == g_bsp_apic_id);
         for (cpu_slot_t prior = 0; prior < slot; prior++)
@@ -234,6 +237,20 @@ bool smp_topology_init(void)
         return false;
     }
 
+    char line[160];
+    char *out = append_text(line, "[SMP][CAPACITY] detected=");
+    out = append_dec(out, madt_count);
+    out = append_text(out, " admitted=");
+    out = append_dec(out, g_cpu_count);
+    out = append_text(out, " excluded=");
+    out = append_dec(out, madt_count - g_cpu_count);
+    out = append_text(out, " unreachable=");
+    out = append_dec(out, unreachable);
+    out = append_text(out, " limit=");
+    out = append_dec(out, HOBBYOS_MAX_CPUS);
+    *out++ = '\n';
+    *out = 0;
+    serial_write_all(line);
     serial_write_all("[SMP] Topology Done.\n");
     return true;
 }

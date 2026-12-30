@@ -1,7 +1,12 @@
+#include "../../smp/cpu_local.h"
 #include "cmd_locktest.h"
 
 #include "cmd_accounttest.h"
 #include "../../core/idt.h"
+#include "../../core/clock.h"
+#include "../../core/preempt.h"
+#include "../../memory/guard_probe.h"
+#include "../../apic/lapic.h"
 #include "../../core/scheduler.h"
 #include "../../core/semaphore.h"
 #include "../../core/spinlock.h"
@@ -25,12 +30,18 @@ typedef struct
     uint32_t index;
     uint32_t iterations;
     uint64_t acquisitions;
+    uint32_t apic;
+    uint32_t physical;
+    uint64_t generation;
 } locktest_worker_t;
 
 typedef struct
 {
     spinlock_t lock;
     semaphore_t completion;
+    bool focal;
+    uint32_t first_owner;
+    uint32_t path_errors;
     volatile uint32_t ready;
     volatile uint32_t release;
     volatile uint32_t abort;
@@ -46,7 +57,7 @@ typedef struct
 static locktest_state_t g_locktest;
 static locktest_worker_t g_locktest_workers[LOCKTEST_MAX_WORKERS];
 static task_handle_t g_locktest_handles[LOCKTEST_MAX_WORKERS];
-static spinlock_t g_locktest_bss_lock;
+static spinlock_t g_locktest_bss_lock = SPINLOCK_INITIALIZER(LOCK_CLASS_LOCK_TEST);
 
 static void locktest_write_u64(uint64_t value)
 {
@@ -90,6 +101,28 @@ static void locktest_update_max(volatile uint32_t *maximum, uint32_t value)
     }
 }
 
+/* Only the first focal acquisition is staged. The owner waits for actual
+ * private polling behind the head. No lock used by a peer is held here
+ * except the lock under test. The remaining iterations run freely. */
+static void locktest_first_wait(uint32_t worker)
+{
+    uint64_t deadline = clock_monotonic_ns() +
+                        UINT64_C(1000000) * LOCKTEST_READY_TIMEOUT_MS;
+    for (;;) {
+        if (worker == 0) {
+            if (spinlock_test_queue_ready(&g_locktest.lock, g_cpu_count)) return;
+        } else if (worker == 1) {
+            if (__atomic_load_n(&g_locktest.first_owner, __ATOMIC_ACQUIRE)) return;
+        } else if (spinlock_test_queue_ready(&g_locktest.lock, 2)) return;
+        if (__atomic_load_n(&g_locktest.path_errors, __ATOMIC_ACQUIRE)) return;
+        if (clock_monotonic_ns() >= deadline) {
+            __atomic_add_fetch(&g_locktest.path_errors, 1, __ATOMIC_RELEASE);
+            return;
+        }
+        spin_cpu_relax();
+    }
+}
+
 static void locktest_worker(void *arg)
 {
     locktest_worker_t *worker = (locktest_worker_t *)arg;
@@ -106,9 +139,17 @@ static void locktest_worker(void *arg)
         for (uint32_t iteration = 0; iteration < worker->iterations;
              iteration++)
         {
+            bool initial = g_locktest.focal && iteration == 0;
+            if (initial && worker->index)
+                locktest_first_wait(worker->index);
             bool before_if = irq_is_enabled();
+            uint32_t before_pins = preempt_count();
             irq_flags_t flags = spin_lock_irqsave(&g_locktest.lock);
-            if (irq_is_enabled())
+            if (initial && !worker->index) {
+                __atomic_store_n(&g_locktest.first_owner, 1, __ATOMIC_RELEASE);
+                locktest_first_wait(0);
+            }
+            if (irq_is_enabled() || preempt_count() != before_pins + 1u)
                 __atomic_add_fetch(&g_locktest.if_violations, 1,
                                    __ATOMIC_RELAXED);
             if (__atomic_fetch_add(&g_locktest.inside, 1,
@@ -117,7 +158,7 @@ static void locktest_worker(void *arg)
                                    __ATOMIC_RELAXED);
 
             cpu_slot_t slot = CPU_SLOT_INVALID;
-            if (!smp_current_cpu_slot(&slot) || slot >= g_cpu_count ||
+            if (!cpu_local_current_slot(&slot) || slot >= g_cpu_count ||
                 slot >= HOBBYOS_MAX_CPUS)
             {
                 __atomic_add_fetch(&g_locktest.exclusive_violations, 1,
@@ -125,6 +166,18 @@ static void locktest_worker(void *arg)
             }
             else
             {
+                if (initial) {
+                    worker->apic = cpu_local_apic_raw();
+                    worker->physical = lapic_get_id();
+#if HOBBYOS_LOCK_VALIDATOR
+                    worker->generation = g_locktest.lock.validator_generation;
+#endif
+                }
+                if (g_locktest.focal && (slot != worker->index ||
+                    cpu_local_apic_raw() != worker->physical ||
+                    worker->physical != g_cpus[slot].apic_id ||
+                    !spinlock_owned(&g_locktest.lock)))
+                    __atomic_add_fetch(&g_locktest.path_errors, 1, __ATOMIC_RELAXED);
                 __atomic_add_fetch(&g_locktest.slot_acquisitions[slot], 1,
                                    __ATOMIC_RELAXED);
             }
@@ -136,7 +189,7 @@ static void locktest_worker(void *arg)
                 __atomic_add_fetch(&g_locktest.exclusive_violations, 1,
                                    __ATOMIC_RELAXED);
             spin_unlock_irqrestore(&g_locktest.lock, flags);
-            if (irq_is_enabled() != before_if ||
+            if (irq_is_enabled() != before_if || preempt_count() != before_pins ||
                 (((flags >> 9) & 1u) != (uint64_t)before_if))
                 __atomic_add_fetch(&g_locktest.if_violations, 1,
                                    __ATOMIC_RELAXED);
@@ -152,35 +205,81 @@ static void locktest_worker(void *arg)
 
 static bool locktest_bss_zero_contract(void)
 {
-    if (__atomic_load_n(&g_locktest_bss_lock.locked, __ATOMIC_RELAXED) != 0 ||
-        __atomic_load_n(&g_locktest_bss_lock.tickets, __ATOMIC_RELAXED) != 0 ||
+    if (!spinlock_quiescent(&g_locktest_bss_lock) ||
         !spin_trylock(&g_locktest_bss_lock))
         return false;
     spin_unlock(&g_locktest_bss_lock);
-    spinlock_init(&g_locktest_bss_lock);
+    spinlock_init_named(&g_locktest_bss_lock, LOCK_CLASS_LOCK_TEST);
     return true;
 }
 
 static bool locktest_trylock_no_ticket(void)
 {
-    spinlock_init(&g_locktest.lock);
+    spinlock_init_named(&g_locktest.lock, LOCK_CLASS_LOCK_TEST);
     irq_flags_t flags = spin_lock_irqsave(&g_locktest.lock);
-    uint32_t before = __atomic_load_n(&g_locktest.lock.tickets,
-                                      __ATOMIC_RELAXED);
+    uint64_t before = spinlock_state(&g_locktest.lock);
     bool rejected = !spin_trylock(&g_locktest.lock);
-    uint32_t after = __atomic_load_n(&g_locktest.lock.tickets,
-                                     __ATOMIC_RELAXED);
+    uint64_t after = spinlock_state(&g_locktest.lock);
     spin_unlock_irqrestore(&g_locktest.lock, flags);
-    spinlock_init(&g_locktest.lock);
+    spinlock_init_named(&g_locktest.lock, LOCK_CLASS_LOCK_TEST);
     return rejected && before == after;
 }
 
-static int locktest_progress(uint32_t cpus, uint32_t iterations)
+#define U(x) ((unsigned long long)(x))
+
+static bool locktest_paths(const spinlock_test_observation_t *sample, uint32_t cpus,
+                           uint64_t expected, bool drained)
+{
+    const spinlock_test_paths_t *p = &sample->paths;
+    bool valid = drained && !g_locktest.path_errors && !p->invalid &&
+        !sample->unmasked && !sample->preempt_violations &&
+        p->acquired == expected && p->releasing == expected &&
+        p->published == p->returned && p->linked == p->promoted &&
+        p->linked == p->signalled && p->waited <= p->linked &&
+        p->linked <= p->published && !p->direct &&
+        (cpus == 1 ? !p->pending && !p->published && !sample->contended :
+         p->pending && sample->max_distance == cpus - 1 &&
+         (cpus < 4 || p->waited >= cpus - 3));
+    uint64_t run = clock_monotonic_ns();
+    uint64_t generation = 0;
+#if HOBBYOS_LOCK_VALIDATOR
+    generation = g_locktest.lock.validator_generation;
+    valid = valid && generation != 0;
+#endif
+    for (uint32_t i = 0; i < cpus; ++i) {
+        locktest_worker_t *w = &g_locktest_workers[i];
+        valid = valid && w->generation == generation &&
+                w->apic == w->physical && w->physical == g_cpus[i].apic_id;
+        if (!stack_test_emit("[LOCKTEST][IDENTITY] seq=%u run=%llu slot=%u apic=%u physical=%u "
+                             "generation=%llu task=%llu life=%llu acquisitions=%llu\n",
+                             i+1, U(run), i, w->apic, w->physical, U(w->generation),
+                             U(g_locktest_handles[i].id), U(g_locktest_handles[i].lifecycle_generation),
+                             U(w->acquisitions))) valid = false;
+    }
+    if (!stack_test_emit("[LOCKTEST][QUEUE] seq=%u run=%llu lock=%llu generation=%llu "
+                         "admitted=%llu pending=%llu published=%llu linked=%llu waited=%llu "
+                         "promoted=%llu signalled=%llu returned=%llu direct=%llu acquired=%llu "
+                         "releasing=%llu invalid=%llu unmasked=%llu pin_errors=%llu drained=%u status=%u\n",
+                         cpus+1, U(run), U((uintptr_t)&g_locktest.lock), U(generation),
+                         U(sample->observations), U(p->pending), U(p->published), U(p->linked),
+                         U(p->waited), U(p->promoted), U(p->signalled), U(p->returned), U(p->direct),
+                         U(p->acquired), U(p->releasing), U(p->invalid + g_locktest.path_errors),
+                         U(sample->unmasked), U(sample->preempt_violations), (unsigned)drained,
+                         (unsigned)valid)) return false;
+    return valid;
+}
+
+#undef U
+
+static int locktest_progress(uint32_t cpus, uint32_t iterations, bool focal)
 {
     bool static_zero = locktest_bss_zero_contract();
     bool trylock_no_ticket = locktest_trylock_no_ticket();
-    spinlock_init(&g_locktest.lock);
+    spinlock_init_named(&g_locktest.lock, LOCK_CLASS_LOCK_TEST);
     sem_init(&g_locktest.completion, 0);
+    g_locktest.focal = focal;
+    g_locktest.path_errors = 0;
+    g_locktest.first_owner = 0;
     g_locktest.ready = 0;
     g_locktest.release = 0;
     g_locktest.abort = 0;
@@ -203,11 +302,19 @@ static int locktest_progress(uint32_t cpus, uint32_t iterations)
             .iterations = iterations,
             .acquisitions = 0,
         };
-        if (!thread_create_named_handle(locktest_worker,
-                                        &g_locktest_workers[worker],
-                                        "lock-progress",
-                                        &g_locktest_handles[worker]))
-            break;
+        if (focal) {
+            cpu_topology_mask_t mask = {0};
+            mask.words[worker / 64u] = UINT64_C(1) << (worker % 64u);
+            task_create_options_t options = {
+                .name = "lock-queue", .task_class = TASK_CLASS_NORMAL,
+                .flags = TASK_FLAG_SYSTEM, .affinity = &mask,
+            };
+            if (!thread_create_ex_handle(locktest_worker, &g_locktest_workers[worker],
+                                         &options, &g_locktest_handles[worker])) break;
+        } else if (!thread_create_named_handle(locktest_worker,
+                                               &g_locktest_workers[worker],
+                                               "lock-progress",
+                                               &g_locktest_handles[worker])) break;
         made++;
     }
 
@@ -255,7 +362,7 @@ static int locktest_progress(uint32_t cpus, uint32_t iterations)
                                          __ATOMIC_RELAXED);
         if (count != 0)
         {
-            slot_mask |= 1ULL << slot;
+            if (slot < 64) slot_mask |= 1ULL << slot; /* Per-slot rows cover all acquisitions. */
             slots++;
         }
         serial_write_all("[LOCKTEST][CPU] slot=");
@@ -266,20 +373,17 @@ static int locktest_progress(uint32_t cpus, uint32_t iterations)
     }
 
     uint64_t expected = (uint64_t)cpus * iterations;
-    bool lock_drained =
-        __atomic_load_n(&g_locktest.lock.locked, __ATOMIC_RELAXED) == 0 &&
-        (uint16_t)__atomic_load_n(&g_locktest.lock.tickets,
-                                  __ATOMIC_RELAXED) ==
-            (uint16_t)(__atomic_load_n(&g_locktest.lock.tickets,
-                                       __ATOMIC_RELAXED) >> 16);
-    bool ok = static_zero && trylock_no_ticket && ready && observed && reaped &&
+    bool lock_drained = spinlock_quiescent(&g_locktest.lock);
+    bool paths = !focal || locktest_paths(&observation, cpus, expected, lock_drained);
+    bool ok = paths && static_zero && trylock_no_ticket && ready && observed && reaped &&
               quiescence.handles_gone == cpus && per_worker &&
               acquisitions == expected && g_locktest.shared_counter == expected &&
               g_locktest.exclusive_violations == 0 &&
               g_locktest.if_violations == 0 && g_locktest.inside == 0 &&
               g_locktest.active == 0 && g_locktest.max_active == cpus &&
               observation.observations == expected &&
-              observation.contended != 0 && observation.violations == 0 &&
+              ((focal && cpus == 1) || observation.contended != 0) &&
+              observation.violations == 0 &&
               observation.max_distance <= cpus - 1u && slots == cpus &&
               lock_drained;
 
@@ -316,7 +420,8 @@ int cmd_locktest(int argc, char **argv)
 {
     uint32_t cpus;
     uint32_t iterations;
-    if (argc != 4 || strcmp(argv[1], "progress") != 0 ||
+    bool focal = argc == 4 && !strcmp(argv[1], "queue");
+    if (argc != 4 || (!focal && strcmp(argv[1], "progress") != 0) ||
         !locktest_parse_u32(argv[2], HOBBYOS_MAX_CPUS, &cpus) ||
         !locktest_parse_u32(argv[3], LOCKTEST_MAX_ITERATIONS, &iterations) ||
         cpus != g_cpu_count)
@@ -325,7 +430,7 @@ int cmd_locktest(int argc, char **argv)
             "[LOCKTEST][PROGRESS] FAIL reason=usage-or-cpu-count\n");
         return 1;
     }
-    return locktest_progress(cpus, iterations);
+    return locktest_progress(cpus, iterations, focal);
 }
 
 #else

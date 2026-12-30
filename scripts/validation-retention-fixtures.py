@@ -21,6 +21,7 @@ CASES = set('obsolete-original-removed-without-copy idempotent-resume protected-
     'symlink-file unexpected-directory-child real-open-reader needed-backing-chain hardlink-source-alias '
     'interrupted-before resumed-before interrupted-after resumed-after lossless-pack-with-consuming-parser '
     'corrupt-required-pack missing-durable-replacement stale-kept-pointer foreign-root launch-maintenance-exclusion '
+    'lossless-pack-group-write-mode lossless-pack-private-group-mode forbidden-replacement-mode '
     'nested-scratch-propagation same-device-overlap-accounting genuine-working-set-shortage '
     'candidate-role-reuse-without-binary-copy stale-candidate-reference '
     'unsealed-run-stream sealed-run-working-copy-retired retired-run-idempotent '
@@ -43,6 +44,12 @@ def expected_cases():
         if os.environ.get('HOBBYOS_VALIDATION_CONTRACT') in ('low-address-isolation','kernel-image-protection','guarded-kernel-stacks') else set()) |
         ({'required-historical-stream','required-image-table-bytes','required-protection-candidate',
           'lsof-unrelated-namespace','lsof-target-device-refused','lsof-target-path-refused','lsof-unknown-mount-preserved',
+          'lsof-tracing-unrelated','lsof-tracing-target-device','lsof-tracing-target-path','lsof-tracing-wrong-type',
+          'lsof-debug-tracing-unrelated','lsof-debug-tracing-target-device','lsof-debug-tracing-target-path','lsof-debug-tracing-wrong-type',
+          'lsof-unknown-tracefs-preserved',
+          'lsof-portal-unrelated','lsof-portal-target-device','lsof-portal-target-path','lsof-portal-wrong-type',
+          'lsof-gvfs-unrelated','lsof-gvfs-target-device','lsof-gvfs-target-path','lsof-gvfs-wrong-type',
+          'lsof-unknown-fuse-preserved',
           'sealed-static-helper-retained','static-helper-contract-boundary','static-helper-byte-substitution',
           'static-helper-missing-seal-member','static-helper-duplicate-seal-member','static-helper-format',
           'static-helper-size-bound','required-static-helper','static-helper-missing-consumer-input',
@@ -99,6 +106,49 @@ def run(output):
             command,excluded=R.open_reference_command([path],line.replace('/run/snapd/ns','/unrelated/unknown'))
             E.require(command==['lsof','-nP','-Fpn','--',str(path)] and not excluded,'unknown mount inspection was suppressed')
             positive('lsof-unknown-mount-preserved')
+            for label, point in (('tracing', '/sys/kernel/tracing'),
+                                 ('debug-tracing', '/sys/kernel/debug/tracing')):
+                trace_line = line.replace('/run/snapd/ns', point).replace(' - tmpfs ', ' - tracefs ')
+                command, excluded = R.open_reference_command([path], trace_line)
+                E.require(command == ['lsof', '-e', point, '-nP', '-Fpn', '--', str(path)] and
+                          excluded == [{'mount': point, 'device': other, 'type': 'tracefs'}],
+                          'unrelated tracefs selection differs')
+                positive('lsof-' + label + '-unrelated')
+                reject('lsof-' + label + '-target-device', 'open-reference exclusion overlaps artifact filesystem',
+                       lambda: R.open_reference_command([path], trace_line.replace(other, f'{os.major(dev)}:{os.minor(dev)}')))
+                with patch.object(Path, 'resolve', return_value=Path(point) / 'artifact.img'):
+                    reject('lsof-' + label + '-target-path', 'open-reference exclusion overlaps artifact filesystem',
+                           lambda: R.open_reference_command([path], trace_line))
+                command, excluded = R.open_reference_command([path], trace_line.replace(' - tracefs ', ' - tmpfs '))
+                E.require(command == ['lsof', '-nP', '-Fpn', '--', str(path)] and not excluded,
+                          'unexpected tracing mount type was suppressed')
+                positive('lsof-' + label + '-wrong-type')
+            command, excluded = R.open_reference_command([path], trace_line.replace(point, '/unrelated/tracefs'))
+            E.require(command == ['lsof', '-nP', '-Fpn', '--', str(path)] and not excluded,
+                      'unknown tracefs mount was suppressed')
+            positive('lsof-unknown-tracefs-preserved')
+            for label, point, kind in (('portal', '/run/user/1000/doc', 'fuse.portal'),
+                                       ('gvfs', '/run/user/1000/gvfs', 'fuse.gvfsd-fuse')):
+                service_line = line.replace('/run/snapd/ns', point).replace(' - tmpfs ', ' - '+kind+' ')
+                command, excluded = R.open_reference_command([path], service_line)
+                E.require(command == ['lsof', '-e', point, '-nP', '-Fpn', '--', str(path)] and
+                          excluded == [{'mount': point, 'device': other, 'type': kind}],
+                          'unrelated desktop service selection differs')
+                positive('lsof-'+label+'-unrelated')
+                reject('lsof-'+label+'-target-device', 'open-reference exclusion overlaps artifact filesystem',
+                       lambda: R.open_reference_command([path], service_line.replace(other, f'{os.major(dev)}:{os.minor(dev)}')))
+                with patch.object(Path, 'resolve', return_value=Path(point)/'artifact.img'):
+                    reject('lsof-'+label+'-target-path', 'open-reference exclusion overlaps artifact filesystem',
+                           lambda: R.open_reference_command([path], service_line))
+                command, excluded = R.open_reference_command([path], service_line.replace(' - '+kind+' ', ' - tmpfs '))
+                E.require(command == ['lsof', '-nP', '-Fpn', '--', str(path)] and not excluded,
+                          'unexpected desktop mount type was suppressed')
+                positive('lsof-'+label+'-wrong-type')
+            for point in ('/unrelated/gvfs', '/run/user/unknown/gvfs'):
+                command, excluded = R.open_reference_command([path], service_line.replace('/run/user/1000/gvfs', point))
+                E.require(command == ['lsof', '-nP', '-Fpn', '--', str(path)] and not excluded,
+                          'unknown desktop mount was suppressed')
+            positive('lsof-unknown-fuse-preserved')
     with scene() as root:
         spec=importlib.util.spec_from_file_location('retention_reuse_gate',E.ROOT/'scripts/device-mapping-gate.py')
         gate=importlib.util.module_from_spec(spec)
@@ -335,6 +385,24 @@ def run(output):
         E.require(not f.exists(),'expanded raw retained');positive('lossless-pack-with-consuming-parser')
         (root/row['path']).write_bytes(b'corrupt')
         reject('corrupt-required-pack','invalid compact reference',lambda:R.verify_pack(root,row))
+    with scene() as root:
+        f=create(root,'backups/group-writable.json',b'{"kept":true}\n');f.chmod(0o664)
+        row=R.pack_required(root,str(f.relative_to(root)),root/'backups/store',
+                            lambda p:E.require(json.loads(p.read_text())=={'kept':True},'decoded group-write input'))
+        restored=root/'backups/restored.json';R.verify_pack(root,row,restored)
+        E.require(restored.read_bytes()==f.read_bytes() and restored.stat().st_mode&0o777==0o664,
+                  'literal group-write mode changed')
+        positive('lossless-pack-group-write-mode')
+        reject('forbidden-replacement-mode','invalid compact reference',
+               lambda:R.verify_pack(root,dict(row,mode=0o777)))
+    with scene() as root:
+        f=create(root,'backups/group-readable.ppm',b'P6\n1 1\n255\n\x01\x02\x03');f.chmod(0o640)
+        row=R.pack_required(root,str(f.relative_to(root)),root/'backups/store',
+                            lambda p:E.require(p.read_bytes()==f.read_bytes(),'decoded private-group input'))
+        restored=root/'backups/restored.ppm';R.verify_pack(root,row,restored)
+        E.require(restored.read_bytes()==f.read_bytes() and restored.stat().st_mode&0o7777==0o640,
+                  'literal private-group mode changed')
+        positive('lossless-pack-private-group-mode')
     with scene() as root:
         f=create(root);k=keep(root);e=entries(str(f.relative_to(root)));e[0]['category']='compacted-evidence'
         reject('missing-durable-replacement','missing/corrupt',lambda:R.plan(root,e,k))

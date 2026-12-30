@@ -1,4 +1,5 @@
 #include "console.h"
+#include "../shell/serial_console.h"
 #include "graphics.h"
 #include "../libc/memory.h"
 #include "../libc/string.h"
@@ -12,7 +13,7 @@ static uint8_t g_early_clear_reported;
 
 volatile uint8_t g_console_debug_enabled = 1;
 
-static spinlock_t g_console_lock;
+static spinlock_t g_console_lock = SPINLOCK_INITIALIZER(LOCK_CLASS_CONSOLE);
 
 static ConsoleCell g_history[CONSOLE_MAX_HISTORY][CONSOLE_MAX_COLS_STORAGE];
 
@@ -232,7 +233,7 @@ static void console_scroll()
 
 void console_init(BootInfo *boot_info)
 {
-    spinlock_init(&g_console_lock);
+    spinlock_init_named(&g_console_lock, LOCK_CLASS_CONSOLE);
 
     if (!boot_info ||
         !graphics_bind_framebuffer(boot_info->framebuffer, NULL))
@@ -419,6 +420,9 @@ static void console_put_char_internal(char c)
 
 void console_put_char(char c)
 {
+#ifdef HOBBYOS_SERIAL_CONSOLE
+    serial_console_capture(&c, 1, false);
+#endif
     if (g_panic_in_progress)
     {
         console_put_char_internal(c);
@@ -438,6 +442,9 @@ void console_put_char(char c)
 
 void console_write(const char *str)
 {
+#ifdef HOBBYOS_SERIAL_CONSOLE
+    serial_console_capture(str, 0, false);
+#endif
     irq_flags_t flags = spin_lock_irqsave(&g_console_lock);
 
     while (*str)

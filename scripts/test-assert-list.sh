@@ -142,7 +142,9 @@ PY
     fi
     grep -Fq 'ASSERT_TEST=1 requires DEBUG_ASSERT=1' \
         "$evidence/preflight/assert-without-debug.log"
-    if make -n kernel.elf DEBUG_ASSERT=2 \
+    # Isolate this negative from the validator knob, whose default follows
+    # DEBUG_ASSERT and has its own independent configuration guards.
+    if make -n kernel.elf DEBUG_ASSERT=2 LOCK_VALIDATOR=0 \
         >"$evidence/preflight/invalid-debug-value.log" 2>&1; then
         echo "invalid DEBUG_ASSERT value was accepted" >&2
         return 1
@@ -295,8 +297,9 @@ PY
         kernel/src/core/{panic.h,list.h} >"$evidence/static/assertion-sites.txt"
     rg -n 'list_(add|add_tail|del|init)\(' kernel/src \
         --glob '*.[ch]' >"$evidence/static/list-consumers.txt"
-    rg -n 'list_del\(&node->node\)|list_add_tail\(&node->node, &g_claimed_list\)' \
+    rg -n 'list_del\(&node->node\)|list_add_tail\(&node->node, &base->claimed\)' \
         kernel/src/core/timers.c >"$evidence/static/timer-transfer.txt"
+    python3 -B scripts/timer_source_guards.py >"$evidence/static/timer-guards.json"
     git show "$base_commit:kernel/src/core/queue.h" \
         >"$evidence/static/queue-base.h"
     cmp -s "$evidence/static/queue-base.h" kernel/src/core/queue.h
@@ -329,11 +332,56 @@ if os.environ.get("HOBBYOS_VALIDATION_CONTRACT") in ("physical-translation", "ow
             row["current_contract"] = contract["name"]
             row["authorized_delta"] = "Checked physical backing conversion; original heap algorithms and guards retained"
             row["boundary_validated"] = True
-        if (contract["name"] == "guarded-kernel-stacks" and
+        if (contract["name"] in ("guarded-kernel-stacks", "functional-regression") and
                 row["path"] == "kernel/src/core/scheduler.c"):
             row["current_contract"] = contract["name"]
             row["authorized_delta"] = "Owned stack acquisition and ACK-gated release; protected scheduler policy and lifecycle bodies retained"
             row["boundary_validated"] = True
+            if contract["name"] == "functional-regression":
+                row["authorized_delta"] = contract["promoted_sources"][row["path"]]["purpose"]
+        if (contract["name"] == "per-cpu-preemption" and
+                row["path"] in ("kernel/src/core/scheduler.c", "kernel/src/core/timers.c")):
+            approved = contract["promoted_sources"][row["path"]]
+            if row["sha256"] != approved["candidate_sha256"]:
+                raise SystemExit("CPU-local assertion consumer identity differs")
+            row["current_contract"] = contract["name"]
+            row["authorized_delta"] = approved["purpose"]
+            row["preserved_invariant"] = approved["invariant"]
+            row["boundary_validated"] = True
+        if (contract["name"] == "device-mapping-cache" and
+                row["path"] == "kernel/src/core/scheduler.c"):
+            approved = subprocess.check_output(["git", "show",
+                contract["base_commit"] + ":" + row["path"]])
+            if row["sha256"] != hashlib.sha256(approved).hexdigest():
+                raise SystemExit("cache approved scheduler identity differs")
+            row["current_contract"] = contract["name"]
+            row["approved_base_commit"] = contract["base_commit"]
+            row["authorized_delta"] = "Exact approved scheduler inherited through the documentation parent; no scheduler change in this implementation"
+            row["boundary_validated"] = True
+# Named successors bind each assertion consumer to the real immediate parent
+# and current source. Historical promotion origins remain separate. Preserve
+# the no-unrelated-edit predicate and authenticate both ends of every delta.
+if (os.environ.get("HOBBYOS_VALIDATION_CONTRACT") == "guarded-kernel-stacks" and
+        os.environ.get("LOCK_VALIDATOR_CONTRACT") == "lock-validation"):
+    for row in rows:
+        if row["unchanged"]:
+            continue
+        import tsc_current
+        approved = (tsc_current.source_promotion(row["path"]) if tsc_current.enabled()
+                    else contract["promoted_sources"].get(row["path"]))
+        if approved is None:
+            raise SystemExit("assertion consumer binding missing: " + row["path"])
+        accepted = subprocess.check_output(["git", "show",
+            contract["base_commit"] + ":" + row["path"]])
+        if hashlib.sha256(accepted).hexdigest() != approved["baseline_sha256"]:
+            raise SystemExit("assertion consumer base differs: " + row["path"])
+        if row["sha256"] != approved["candidate_sha256"]:
+            raise SystemExit("assertion consumer candidate differs: " + row["path"])
+        row["current_contract"] = contract["name"]
+        row["approved_base_commit"] = contract["base_commit"]
+        row["authorized_delta"] = approved["purpose"]
+        row["preserved_invariant"] = approved["invariant"]
+        row["boundary_validated"] = True
 if not all(row["unchanged"] or row.get("boundary_validated", False) for row in rows):
     raise SystemExit("protected source changed")
 interrupts = Path("kernel/src/core/interrupts.c").read_bytes()
@@ -346,11 +394,17 @@ import os
 if os.environ.get("HOBBYOS_VALIDATION_CONTRACT") in ("tlb-coherency","physical-translation"):
     expected_architecture_sha256 = "b80131f3f766616ab2c631d81f553812a5a131c45d09636186c55ff1520a2a88"
 elif os.environ.get("HOBBYOS_VALIDATION_CONTRACT") in ("low-address-isolation","kernel-image-protection","guarded-kernel-stacks"):
-    expected_architecture_sha256 = contract["promoted_sources"]["kernel/src/core/interrupts.c"]["candidate_sha256"]
+    import concurrency_current as functional
+    expected_architecture_sha256 = (functional.unchanged_source("kernel/src/core/interrupts.c")["candidate_sha256"]
+        if functional.enabled() else contract["promoted_sources"]["kernel/src/core/interrupts.c"]["candidate_sha256"])
 elif os.environ.get("HOBBYOS_VALIDATION_CONTRACT") == "verified-ram-direct-map":
     expected_architecture_sha256 = contract["immutable_reviewed_anchors"]["kernel/src/core/interrupts.c"]
 elif os.environ.get("HOBBYOS_VALIDATION_CONTRACT") == "owned-device-mapping":
     expected_architecture_sha256 = contract["interrupt_dispatch_sha256"]
+import reschedule_current
+dispatch_signature = (b"void irq_external_dispatch(uint64_t vector_value, uint64_t entry_df, uint64_t interrupted_flags)"
+                      if reschedule_current.enabled() else
+                      b"void irq_external_dispatch(uint64_t vector_value, uint64_t entry_df)")
 integration_tokens = (
     b"static __attribute__((noinline)) bool general_protection_msr_fixup",
     b"cpu_msr_fixup_lookup",
@@ -358,7 +412,7 @@ integration_tokens = (
     b"arch_test_timer_hook",
     b"uint64_t irq_lapic_timer_handler_inner(void)",
     b"return now_ns;",
-    b"void irq_external_dispatch(uint64_t vector_value, uint64_t entry_df)",
+    dispatch_signature,
     b"build_profile_record_irq_entry(vector, entry_df)",
     b"scheduler_preempt_from_irq(now_ns)",
     b"arch_selftest_record_unhandled_gp(frame->rip, error_code, frame->cs);",
@@ -393,6 +447,7 @@ Path(sys.argv[2]).write_text(json.dumps({"schema": 1, "status": "PASS",
                                         "files": rows},
                                        indent=2, sort_keys=True) + "\n")
 PY
+    python3 -B scripts/test-assert-observer-layout.py >"$evidence/static/observer-layout-controls.json"
     echo "ASSERT_STATIC: PASS"
 }
 

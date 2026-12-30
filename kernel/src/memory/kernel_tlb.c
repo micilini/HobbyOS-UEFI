@@ -1,9 +1,11 @@
+#include "../smp/cpu_local.h"
 #include "../core/irq_latency.h"
 #if defined(HOBBYOS_IRQ_ENTRY_DIAGNOSTIC) && HOBBYOS_IRQ_ENTRY_DIAGNOSTIC
 #include "../core/irq_latency_interior.h"
 #endif
 #include "kernel_tlb.h"
 #include "paging_private.h"
+#include "../cpu/cache_maintenance.h"
 #include "../core/idt.h"
 #include "../core/semaphore.h"
 #include "../core/scheduler.h"
@@ -16,6 +18,7 @@
 #ifdef HOBBYOS_SELFTEST
 #include "tlb_fixture.h"
 #include "protection_probe.h"
+#include "mapping_probe.h"
 #endif
 
 extern PageTable *g_kernel_pml4;
@@ -53,10 +56,12 @@ bool kernel_tlb_execute_local(const cpu_request_spec_t *spec,
 {
     if (!spec || !sample) return false;
 #if defined(HOBBYOS_IRQ_LATENCY) && HOBBYOS_IRQ_LATENCY
-    if (spec->operation != CPU_REQUEST_INVALIDATE && spec->operation != CPU_REQUEST_CACHE_WRITEBACK)
+    if (spec->operation != CPU_REQUEST_INVALIDATE && spec->operation != CPU_REQUEST_CACHE_WRITEBACK &&
+        spec->operation != CPU_REQUEST_CACHE_RANGE)
         irq_latency_test_probe_role();
     IRQ_LATENCY_SCOPE_MASK((UINT64_C(1) << IRQ_PATH_SHOOTDOWN) |
-        (spec->operation == CPU_REQUEST_CACHE_WRITEBACK ? (UINT64_C(1) << IRQ_PATH_CACHE_WRITEBACK) : 0));
+        ((spec->operation == CPU_REQUEST_CACHE_WRITEBACK || spec->operation == CPU_REQUEST_CACHE_RANGE) ?
+            (UINT64_C(1) << IRQ_PATH_CACHE_WRITEBACK) : 0));
 #endif
     sample->cr3 = read_cr3(NULL);
     if (spec->root != paging_kernel_root_physical()) return false;
@@ -77,12 +82,21 @@ bool kernel_tlb_execute_local(const cpu_request_spec_t *spec,
 #endif
         success = true;
     }
-    else if (spec->operation == CPU_REQUEST_INVALIDATE)
+    else if (spec->operation == CPU_REQUEST_CACHE_RANGE && read_cr4(NULL) == 0x20 &&
+             (sample->cr3 & ~UINT64_C(0x18)) == spec->root && tlb_interval_valid(&spec->interval))
+        success = cpu_cache_execute_local(spec->interval.first, spec->interval.pages * 4096,
+                                           sample->slot, sample->apic);
+    else if (spec->operation == CPU_REQUEST_INVALIDATE) {
+        /* Quiesced users may have issued WC stores. Drain them on every target
+         * even when the later cache-history decision needs no line operation. */
+        __asm__ volatile("mfence" ::: "memory");
         success = tlb_local_execute(&spec->interval, spec->root, &g_local_ops, NULL);
+    }
 #ifdef HOBBYOS_SELFTEST
     else if (spec->operation == CPU_REQUEST_SAMPLE && read_cr4(NULL) == 0x20 &&
              (sample->cr3 & ~UINT64_C(0x18)) == spec->root)
-        success = tlb_fixture_load(&spec->interval, sample);
+        success = spec->interval.first>=DEVICE_WINDOW_BASE && spec->interval.first<DEVICE_WINDOW_BASE+DEVICE_WINDOW_BYTES ?
+            mapping_reuse_load(&spec->interval, sample) : tlb_fixture_load(&spec->interval, sample);
     else if (spec->operation==CPU_REQUEST_PROTECTION && read_cr4(NULL)==0x20 && sample->cr3==spec->root)
         success=protection_probe_execute(spec,sample);
 #endif
@@ -98,6 +112,7 @@ bool kernel_tlb_bootstrap_invalidate(uint64_t start, uint64_t length)
     tlb_interval_t interval;
     if (g_bootstrap_closed || irq_is_enabled() || !g_kernel_pml4 ||
         !tlb_interval_normalize(start, length, &interval)) return false;
+    __asm__ volatile("mfence" ::: "memory");
     return tlb_local_execute(&interval, paging_kernel_root_physical(), &g_local_ops, NULL);
 }
 
@@ -160,7 +175,7 @@ tlb_deferred_status_t kernel_tlb_defer(uint64_t start, uint64_t length,
     irq_flags_t flags = irq_save();
     cpu_slot_t slot;
     interrupt_cpu_snapshot_t context;
-    bool eligible = smp_current_cpu_slot(&slot) && interrupt_context_snapshot(slot, &context) &&
+    bool eligible = cpu_local_current_slot(&slot) && interrupt_context_snapshot(slot, &context) &&
         context.depth <= 1 && !context.preempt_epilogue;
     tlb_deferred_status_t status = eligible ?
         tlb_deferred_enqueue(&g_deferred, &interval, out) : TLB_DEFERRED_INVALID;
@@ -202,4 +217,20 @@ cpu_request_result_t kernel_mapping_invalidate(uint64_t start, uint64_t length)
     if (!tlb_interval_normalize(start, length, &interval))
         return (cpu_request_result_t){.status = CPU_REQUEST_INVALID};
     return cpu_request_mapping_run(CPU_REQUEST_INVALIDATE, &interval);
+}
+
+cpu_request_result_t kernel_cache_range(uint64_t first, uint64_t bytes, uint64_t physical)
+{
+    IRQ_LATENCY_SCOPE_MASK((UINT64_C(1) << IRQ_PATH_MAPPING) |
+        (UINT64_C(1) << IRQ_PATH_CACHE_WRITEBACK));
+    cpu_cache_capability_t capability = cpu_cache_common();
+    tlb_interval_t interval;
+    uint64_t actual;
+    if (!cpu_cache_range_valid(first, bytes, &capability) ||
+        !tlb_interval_normalize(first, bytes, &interval) ||
+        !paging_query_range(first, bytes, &actual) || actual != physical)
+        return (cpu_request_result_t){.status=CPU_REQUEST_INVALID};
+    /* The query's paging lock is released before any request can reach an IRQ.
+     * Stable translation is owned by PREPARING, or by the explicit WB probe. */
+    return cpu_request_mapping_run(CPU_REQUEST_CACHE_RANGE, &interval);
 }

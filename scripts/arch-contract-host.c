@@ -4,6 +4,7 @@
 #include <string.h>
 #include <pthread.h>
 #include <sched.h>
+#include <stdlib.h>
 
 #include "../kernel/src/core/io.h"
 #include "../kernel/src/cpu/cpu.h"
@@ -23,6 +24,12 @@ const char _text_start[1] = {0};
 const char _text_end[1] = {0};
 
 static unsigned int checks;
+
+void kpanic(const char *message)
+{
+    fprintf(stderr,"unexpected architectural panic: %s\n",message);
+    abort();
+}
 
 #if HOBBYOS_DEBUG_ASSERT
 static _Thread_local uint32_t host_cpu_id;

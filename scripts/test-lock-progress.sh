@@ -19,7 +19,7 @@ current_pid=
 
 usage()
 {
-    echo "usage: $0 host|build|runtime|production|fixtures|verify|all" >&2
+    echo "usage: $0 queue|host|build|runtime|production|fixtures|verify|all" >&2
     exit 2
 }
 
@@ -103,8 +103,18 @@ capture_sources()
         kernel/src/shell/commands/cmd_locktest.h
         kernel/src/shell/commands/registry.c
         scripts/lock-progress-host.c
+        scripts/lock-reference/spinlock.c
+        scripts/lock-reference/spinlock.h
+        scripts/ticket_reference.py
+        scripts/queued-spinlock-host.c
+        scripts/queued-spinlock-host.py
+        scripts/per-cpu-host-boundary.c
+        kernel/src/core/preempt.c
+        kernel/src/core/preempt.h
+        kernel/src/smp/cpu_local.h
         scripts/test-lock-progress.sh
         scripts/verify-lock-progress.py
+        scripts/lock_progress_dependency.py
         scripts/verify-production-test-policy.sh
     )
     for file in "${files[@]}"; do
@@ -134,8 +144,9 @@ host_profile()
     mkdir -p "$dir"
     run_logged "host-$name-compile" "$dir/compile.log" \
         gcc -std=gnu11 -O2 -g -Wall -Wextra -Werror \
-        -DHOBBYOS_SELFTEST=1 -pthread "$@" \
-        scripts/lock-progress-host.c kernel/src/core/spinlock.c -o "$binary"
+        -DHOBBYOS_SELFTEST=1 -DHOBBYOS_PREEMPT_HOST_TEST=1 -pthread "$@" \
+        -iquote kernel/src/core scripts/lock-progress-host.c scripts/lock-reference/spinlock.c \
+        scripts/per-cpu-host-boundary.c kernel/src/core/preempt.c -o "$binary"
     local status=0
     set +e
     if [[ $name == ubsan ]]; then
@@ -160,6 +171,14 @@ host_profile()
 host_tests()
 {
     capture_sources
+    if [[ -n ${LOCK_PROGRESS_HOST_REFERENCE:-} ]]; then
+        run_logged host-dependency-replay "$evidence/host-dependency-replay.log" \
+            python3 -B scripts/lock_progress_dependency.py adopt \
+            --reference "$LOCK_PROGRESS_HOST_REFERENCE" --evidence "$evidence"
+        echo "LOCK_PROGRESS_HOST: PASS_EXACT_HOST_COMPONENT_REUSE retained=2 new=0"
+        return
+    fi
+    run_logged ticket-identity "$evidence/ticket-source.log" python3 -B scripts/ticket_reference.py
     host_profile normal
     host_profile ubsan -fsanitize=undefined -fno-sanitize-recover=all
     echo "LOCK_PROGRESS_HOST: PASS profiles=2"
@@ -367,6 +386,10 @@ verify_evidence()
 }
 
 case $mode in
+    queue)
+        [[ -n ${LOCK_PROGRESS_EVIDENCE_DIR:-} ]] || usage
+        exec python3 -B scripts/reschedule-ipi.py queue --evidence "$evidence"
+        ;;
     host) host_tests ;;
     build) build_checks ;;
     runtime) runtime_tests ;;

@@ -111,7 +111,7 @@ static void ownership(void)
     memset(&v,0x3c,sizeof(v));stack_owner_view_t unchanged=v;
     CHECK(!stack_owner_read(r,&v) && !memcmp(&v,&unchanged,sizeof(v)));
     CHECK(!stack_owner_guard_lookup(records,STACK_REGION_BASE,&v));r->sequence=seq;
-    CHECK(stack_owner_guard_lookup(records,STACK_REGION_BASE,&v) && v.cpu==31 && v.apic==39);
+    CHECK(stack_owner_guard_lookup(records,STACK_REGION_BASE,&v) && v.cpu==HOBBYOS_MAX_CPUS-1 && v.apic==39);
     for (unsigned field=STACK_META_SLOT;field<=STACK_META_APIC;++field) {
         uint64_t saved=r->cells[field];r->cells[field]=saved+UINT64_C(0x100000000);
         CHECK(!stack_owner_read(r,&v));r->cells[field]=saved;

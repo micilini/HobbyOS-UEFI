@@ -1,4 +1,8 @@
+#include "../core/lock_validator.h"
 #include "smp_boot.h"
+#include "../graphics/boot_activity.h"
+#include "cpu_topology.h"
+#include "cpu_local.h"
 #include "../core/clocksource.h"
 #include "smp_topology.h"
 #include "../acpi/madt.h"
@@ -14,6 +18,7 @@
 #include "../cpu/tss.h"
 #include "../cpu/cpu.h"
 #include "../cpu/control_policy.h"
+#include "../cpu/cache_maintenance.h"
 #include "../core/interrupts.h"
 #include "../core/irq_bootstrap.h"
 #include "../core/scheduler.h"
@@ -148,11 +153,15 @@ void ap_kernel_entry(uint64_t entry_rsp_mod16, uint64_t entry_df)
     if (actual_gdt.offset!=departure.gdtr || actual_idt.base!=departure.idtr ||
         actual_gdt.size!=sizeof(GdtTable)-1 || actual_idt.limit!=IDT_ENTRIES*sizeof(IdtEntry)-1)
         kpanic("AP descriptors changed across the main-root switch");
+    if (!cpu_local_bind(slot)) kpanic("AP CPU-local binding failed");
     if (!cpu_policy_confirm_local(my_apic_id,paging_kernel_root_physical(),"AP") ||
+        !cpu_cache_prepare_local() ||
         !paging_bootstrap_depart(&departure)) {
         me->state=CPU_STATE_FAILED;
         while (1) __asm__ volatile("cli; hlt");
     }
+    if (!cpu_topology_collect_local(slot))
+        kpanic("AP topology collection context failed");
     init_lapic_ap();
     serial_write_all("[AP] apic_id=0x");
     smp_print_hex(my_apic_id);
@@ -203,28 +212,28 @@ void ap_kernel_entry(uint64_t entry_rsp_mod16, uint64_t entry_df)
     }
 
     while (1)
-    {
-        __asm__ volatile("sti; hlt");
-
-        if (scheduler_is_started() && interrupts_consume_reschedule())
-            schedule_voluntary();
-    }
+        scheduler_idle_wait();
 }
 
 void smp_boot_aps(void)
 {
     serial_write_all("[SMP] Starting BOOTSTRAP sequence...\n");
     if (!g_cpu_count || g_cpu_count>HOBBYOS_MAX_CPUS) kpanic("AP bootstrap topology is invalid");
-    if (g_cpu_count==1) { paging_bootstrap_not_needed(); return; }
-    uint32_t ids[HOBBYOS_MAX_CPUS];
-    uint64_t intended=0;
+    if (g_cpu_count==1) {
+        paging_bootstrap_not_needed();
+        __asm__ volatile("mfence; wbinvd" ::: "memory");
+        cpu_cache_mark_bootstrap_flushed();
+        return;
+    }
+    static uint32_t ids[HOBBYOS_MAX_CPUS];
+    smp_mask_t intended={0};
     for (unsigned i=0; i<g_cpu_count; ++i) {
         ids[i]=g_cpus[i].apic_id;
-        if (!g_cpus[i].is_bsp) intended|=UINT64_C(1)<<i;
+        if (!g_cpus[i].is_bsp) smp_add(&intended,i);
     }
     bootstrap_claim_t claim;
     uint64_t boot_cr3;
-    if (!pmm_claim_bootstrap(&claim) || !paging_bootstrap_create(&claim,claim.generation,intended,ids,g_cpu_count,&boot_cr3))
+    if (!pmm_claim_bootstrap(&claim) || !paging_bootstrap_create(&claim,claim.generation,&intended,ids,g_cpu_count,&boot_cr3))
         kpanic("AP bootstrap ownership or private root construction failed");
 
     serial_write_all("[SMP] Bootstrap CR3 created at ");
@@ -275,6 +284,7 @@ void smp_boot_aps(void)
     *(volatile uint32_t *)(ptr_gdtr + 2) = gdt_phys_addr;
 
     __asm__ volatile("mfence; wbinvd" ::: "memory");
+    cpu_cache_mark_bootstrap_flushed();
 
     uint32_t sipi_vec = (uint32_t)(trampoline_addr >> 12);
 
@@ -283,6 +293,7 @@ void smp_boot_aps(void)
         if (g_cpus[i].is_bsp)
             continue;
 
+        boot_activity_progress();
         SmpCpuInfo *cpu = &g_cpus[i];
         if (!paging_bootstrap_start(i,cpu->apic_id,claim.generation)) kpanic("AP start has no live bootstrap owner");
         cpu->state = CPU_STATE_PREPARE;
@@ -315,6 +326,7 @@ void smp_boot_aps(void)
 
         while (timeout > 0)
         {
+            if (!(timeout & 0x7fff)) boot_activity_progress();
             if (*ptr_status > CPU_BOOT_APPLIED || cpu->state == CPU_STATE_FAILED)
                 break;
             if (cpu->state == CPU_STATE_ONLINE)
@@ -328,10 +340,14 @@ void smp_boot_aps(void)
 
         if (!online && *ptr_status <= CPU_BOOT_APPLIED && cpu->state != CPU_STATE_FAILED)
         {
-            if (!paging_bootstrap_retry(i,cpu->apic_id,claim.generation))
+            bootstrap_followup_t followup=paging_bootstrap_followup(i,cpu->apic_id,claim.generation);
+            if (followup!=BOOTSTRAP_FOLLOWUP_RESEND && followup!=BOOTSTRAP_FOLLOWUP_WAIT)
                 kpanic("AP retry outlived its bootstrap admission");
-            delivery = lapic_send_sipi(cpu->apic_id, sipi_vec);
-            if (delivery != LAPIC_DELIVERY_SUBMITTED) {
+            /* A departed AP may still be preparing its local runtime. Keep
+             * the second original poll budget, without resending its SIPI. */
+            if (followup==BOOTSTRAP_FOLLOWUP_RESEND)
+                delivery = lapic_send_sipi(cpu->apic_id, sipi_vec);
+            if (followup==BOOTSTRAP_FOLLOWUP_RESEND && delivery != LAPIC_DELIVERY_SUBMITTED) {
                 cpu->state = CPU_STATE_FAILED;
                 char line[128];
                 int n = ksnprintf(line, sizeof(line),
@@ -344,6 +360,7 @@ void smp_boot_aps(void)
             timeout = 10000000;
             while (timeout > 0)
             {
+                if (!(timeout & 0x7fff)) boot_activity_progress();
                 if (*ptr_status > CPU_BOOT_APPLIED || cpu->state == CPU_STATE_FAILED)
                     break;
                 if (cpu->state == CPU_STATE_ONLINE)

@@ -3,6 +3,7 @@
 #include "../../core/semaphore.h"
 #include "../../core/scheduler.h"
 #include "../../core/timers.h"
+#include "../../core/preempt.h"
 #include "../../drivers/timer.h"
 #include "../../drivers/serial.h"
 #include "../../graphics/console.h"
@@ -2458,6 +2459,19 @@ static int run_timer_backlog(void)
 
     timer_stats_t before;
     timers_get_stats(&before);
+    struct timer_node *reserved[TIMER_BACKLOG_COUNT] = {0};
+    for (uint32_t i = 0; i < TIMER_BACKLOG_COUNT; ++i) {
+        reserved[i] = timers_test_reserve();
+        if (!reserved[i]) {
+            while (i) timers_test_discard(reserved[--i]);
+            __atomic_store_n(&g_timer_backlog_test.run_active, 0, __ATOMIC_RELEASE);
+            timer_direct_test_finish();
+            return 1;
+        }
+    }
+    /* A single owner must claim both cohorts. Keep the local LAPIC enabled
+     * and allocate nothing while pinned. No other worker releases this hold. */
+    preempt_disable();
     timers_test_hold_claimed(true);
     uint32_t armed = 0;
     for (uint32_t index = 0; index < TIMER_BACKLOG_OLD_COUNT; index++) {
@@ -2467,7 +2481,7 @@ static int run_timer_backlog(void)
         ticket->index = index;
         __atomic_store_n(&ticket->generation, generation, __ATOMIC_RELEASE);
         __atomic_store_n(&ticket->active, 1, __ATOMIC_RELEASE);
-        if (!timers_add_callback(0, timer_backlog_callback, ticket,
+        if (!timers_test_publish_reserved(&reserved[index], timer_backlog_callback, ticket,
                                  &g_timer_backlog_test.handles[index])) {
             __atomic_store_n(&ticket->active, 0, __ATOMIC_RELEASE);
             break;
@@ -2482,7 +2496,7 @@ static int run_timer_backlog(void)
             old_claimed = true;
             break;
         }
-        schedule_voluntary();
+        __asm__ volatile("pause" ::: "memory");
     }
     timer_stats_t claimed_snapshot;
     timers_get_stats(&claimed_snapshot);
@@ -2496,7 +2510,7 @@ static int run_timer_backlog(void)
             __atomic_store_n(&ticket->generation, generation,
                              __ATOMIC_RELEASE);
             __atomic_store_n(&ticket->active, 1, __ATOMIC_RELEASE);
-            if (!timers_add_callback(0, timer_backlog_callback, ticket,
+            if (!timers_test_publish_reserved(&reserved[index], timer_backlog_callback, ticket,
                                      &g_timer_backlog_test.handles[index])) {
                 __atomic_store_n(&ticket->active, 0, __ATOMIC_RELEASE);
                 break;
@@ -2505,6 +2519,10 @@ static int run_timer_backlog(void)
         }
     }
     timers_test_hold_claimed(false);
+    preempt_enable();
+    for (uint32_t i = 0; i < TIMER_BACKLOG_COUNT; ++i)
+        timers_test_discard(reserved[i]);
+    uint64_t completion_start = timer_get_uptime_ms();
     bool completed = timer_test_wait_count(&g_timer_backlog_test.callbacks,
                                            armed, 10000);
     __atomic_store_n(&g_timer_backlog_test.run_active, 0, __ATOMIC_RELEASE);
@@ -2519,8 +2537,21 @@ static int run_timer_backlog(void)
                             __ATOMIC_ACQUIRE))
             active_tickets++;
     }
+    /* Callback count precedes dispatch retirement. Preserve the immediate
+     * sample, including unrelated claims. Require every earlier claim to
+     * drain on its owner within the same callback completion budget. */
     timer_stats_t after;
-    timers_get_stats(&after);
+    bool drained = timers_test_backlog_drained(&after);
+    uint32_t first_claims = after.claimed_now;
+    uint32_t first_active = after.dispatching_now;
+    uint32_t passes = 0;
+    while (completed && !residual && !active_tickets && !drained &&
+           timer_get_uptime_ms() - completion_start < 10000u) {
+        schedule_voluntary();
+        drained = timers_test_backlog_drained(&after);
+        ++passes;
+    }
+    uint64_t elapsed = timer_get_uptime_ms() - completion_start;
     uint32_t callbacks = __atomic_load_n(&g_timer_backlog_test.callbacks,
                                          __ATOMIC_ACQUIRE);
     uint32_t violations = __atomic_load_n(
@@ -2530,8 +2561,16 @@ static int run_timer_backlog(void)
     uint32_t errors = __atomic_load_n(&g_timer_backlog_test.errors,
                                       __ATOMIC_ACQUIRE);
     bool ok = armed == TIMER_BACKLOG_COUNT && old_claimed && completed &&
+              drained && elapsed < 10000u &&
               callbacks == TIMER_BACKLOG_COUNT && !violations && !residual &&
               !active_tickets && !late && !errors;
+    serial_write_all("[SYNC][TIMER_DRAIN] first_claims="); print_u64(first_claims);
+    serial_write_all(" first_active="); print_u64(first_active);
+    serial_write_all(" passes="); print_u64(passes);
+    serial_write_all(" elapsed_ms="); print_u64(elapsed);
+    serial_write_all(" budget_ms=10000 claims="); print_u64(after.claimed_now);
+    serial_write_all(" active="); print_u64(after.dispatching_now);
+    serial_write_all("\n");
     serial_write_all("[SYNC][TIMER_BACKLOG] ");
     serial_write_all(ok ? "PASS" : "FAIL");
     serial_write_all(" old="); print_u64(TIMER_BACKLOG_OLD_COUNT);
@@ -2551,7 +2590,7 @@ static int run_timer_backlog(void)
     return ok ? 0 : 1;
 }
 
-static int run_check(void)
+static int run_check_state(bool quiescent)
 {
     scheduler_runtime_stats_t scheduler;
     timer_stats_t timers;
@@ -2588,8 +2627,10 @@ static int run_check(void)
                       !late && !test_errors;
     timers_get_stats(&timers);
     bool ok = scheduler_validate_runtime_invariants(&scheduler) &&
-              timers_validate() && test_clean && timers.claimed_now == 0;
-    serial_write_all("[SYNC][CHECK] "); serial_write_all(ok ? "PASS" : "FAIL");
+              timers_validate() && test_clean &&
+              (!quiescent || timers.claimed_now == 0);
+    serial_write_all(quiescent ? "[SYNC][CHECK] " : "[SYNC][LIVE_STATE] ");
+    serial_write_all(ok ? "PASS" : "FAIL");
     serial_write_all(" waits_active=0 timers_pending="); print_u64(timers.pending);
     serial_write_all(" timers_claimed="); print_u64(timers.claimed_now);
     serial_write_all(" test_active=");
@@ -2601,17 +2642,169 @@ static int run_check(void)
     return ok ? 0 : 1;
 }
 
+static int run_check(void)
+{
+    return run_check_state(true);
+}
+
+static __attribute__((noinline)) void live_timer_identity(
+    const char *state, uint32_t index, timer_handle_t handle)
+{
+    sync_contract_record_t record;
+    sync_contract_reset(&record);
+    sync_contract_text(&record, "\n[SYNC][LIVE_TIMER] state=");
+    sync_contract_text(&record, state);
+    sync_contract_text(&record, " index="); sync_contract_u64(&record, index);
+    sync_contract_text(&record, " id="); sync_contract_u64(&record, handle.id);
+    sync_contract_text(&record, " generation=");
+    sync_contract_u64(&record, handle.generation);
+    sync_contract_finish(&record);
+    sync_contract_emit_record(&record);
+}
+
+/* Keep the bounded identity array out of the serial-record stack frame. */
+static __attribute__((noinline)) bool live_timer_progress(
+    uint32_t *sampled, uint32_t *retired, uint64_t *polls_before,
+    uint64_t *polls_after)
+{
+    timer_handle_t handles[SYNC_MAX_WORKERS];
+    timer_clockevent_snapshot_t event;
+    *sampled = *retired = 0;
+    *polls_before = *polls_after = 0;
+    if (!timer_clockevent_snapshot(&event) || !event.active ||
+        event.source != TIMER_CLOCKEVENT_BSP_LAPIC ||
+        !timers_test_claimed_handles(handles, SYNC_MAX_WORKERS, sampled))
+        return false;
+    *polls_before = event.software_timer_polls;
+    uint64_t start = timer_get_uptime_ms();
+    uint64_t absent_poll = 0;
+    uint64_t recorded = 0;
+    bool all_absent = false;
+    for (uint32_t i = 0; i < *sampled; i++)
+        live_timer_identity("claimed", i, handles[i]);
+    for (;;) {
+        uint32_t absent = 0;
+        for (uint32_t i = 0; i < *sampled; i++) {
+            if (!timers_test_handle_present(handles[i], NULL) &&
+                !timers_test_dispatch_active(handles[i])) {
+                absent++;
+                if (!(recorded & (1ull << i))) {
+                    live_timer_identity("absent", i, handles[i]);
+                    recorded |= 1ull << i;
+                }
+            }
+        }
+        *retired = absent;
+        if (!timer_clockevent_snapshot(&event) || !event.active ||
+            event.source != TIMER_CLOCKEVENT_BSP_LAPIC)
+            return false;
+        *polls_after = event.software_timer_polls;
+        if (absent == *sampled) {
+            if (!all_absent) {
+                absent_poll = event.software_timer_polls;
+                all_absent = true;
+            } else if (event.software_timer_polls > absent_poll) {
+                /* Each owner's dispatch ID already cleared after completion.
+                 * Preserve the extra global poll liveness check as well. */
+                return true;
+            }
+        } else if (all_absent) {
+            return false; /* An exact retired identity must never reappear. */
+        }
+        if (timer_get_uptime_ms() - start >= BOUNDARY_STALL_WATCHDOG_MS)
+            return false;
+        schedule(); /* Task context, outside locks and protected local scopes. */
+    }
+}
+
+static int run_check_live(void)
+{
+    uint32_t sampled = 0, retired = 0;
+    uint64_t before = 0, after = 0;
+    bool ok = run_check_state(false) == 0 &&
+              live_timer_progress(&sampled, &retired, &before, &after) &&
+              run_check_state(false) == 0;
+    sync_contract_record_t record;
+    sync_contract_reset(&record);
+    sync_contract_text(&record, ok ? "\n[SYNC][CHECK_LIVE] PASS" :
+                                   "\n[SYNC][CHECK_LIVE] FAIL");
+    sync_contract_text(&record, " sampled="); sync_contract_u64(&record, sampled);
+    sync_contract_text(&record, " retired="); sync_contract_u64(&record, retired);
+    sync_contract_text(&record, " polls_before="); sync_contract_u64(&record, before);
+    sync_contract_text(&record, " polls_after="); sync_contract_u64(&record, after);
+    if (!sync_contract_finish(&record))
+        ok = false;
+    sync_contract_emit_record(&record);
+    return ok ? 0 : 1;
+}
+
+typedef struct {
+    uint64_t generation, acquired, released;
+} oom_owner_t;
+
+static bool oom_owner_clean(task_handle_t handle, oom_owner_t *owner)
+{
+    task_snapshot_t task;
+    timers_test_task_wake_snapshot_t timers;
+    if (!scheduler_snapshot_task_by_handle(handle, &task) ||
+        task.id != handle.id || task.lifecycle_generation != handle.lifecycle_generation ||
+        task.state != TASK_RUNNING || !task.on_cpu || task.wait_active ||
+        task.wait_kind != TASK_WAIT_NONE || task.wake_reason != TASK_WAKE_NONE ||
+        task.task_wake_timer_refs || task.timer_ref_acquires != task.timer_ref_releases ||
+        !timers_test_task_wake_snapshot(handle, &timers) || timers.found_wrong_lifecycle ||
+        timers.pending_nodes || timers.claimed_nodes || timers.refs_held)
+        return false;
+    *owner = (oom_owner_t){task.wait_generation, task.timer_ref_acquires, task.timer_ref_releases};
+    return true;
+}
+
+static bool oom_pending_conserved(const timer_stats_t *before, const timer_stats_t *after)
+{
+    /* Each base lock covers its pending list and these three transitions.
+     * Independent arms add nodes. Claims and pending cancellations remove
+     * them. With no such activity the two pending counts must be equal. */
+    if (after->armed < before->armed || after->cancelled < before->cancelled ||
+        after->claimed < before->claimed)
+        return false;
+    uint64_t added = after->armed - before->armed;
+    uint64_t cancelled = after->cancelled - before->cancelled;
+    uint64_t claimed = after->claimed - before->claimed;
+    if (added > UINT64_MAX - before->pending) return false;
+    uint64_t available = before->pending + added;
+    return cancelled <= available && claimed <= available - cancelled &&
+           available - cancelled - claimed == after->pending;
+}
+
 static int run_oom(void)
 {
-    task_t *task = get_current_task();
+    task_handle_t handle = TASK_HANDLE_INVALID;
+    oom_owner_t initial = {0}, final = {0};
+    bool ready = scheduler_current_task_handle(&handle) && oom_owner_clean(handle, &initial);
     timer_stats_t before, after;
     timers_get_stats(&before);
-    timers_test_fail_next_allocation();
-    task_wait_result_t result = timer_sleep_interruptible(10);
+    bool injected = false;
+    task_wait_result_t result = timers_test_sleep_oom(10, &injected);
     timers_get_stats(&after);
-    bool clean = result == TASK_WAIT_RESULT_ERROR && task && task->state == TASK_RUNNING &&
-                 !task->wait_active && task->wait_kind == TASK_WAIT_NONE &&
-                 task->wake_reason == TASK_WAKE_NONE && before.pending == after.pending;
+    bool owner = ready && oom_owner_clean(handle, &final) &&
+                 initial.generation == final.generation && initial.acquired == final.acquired &&
+                 initial.released == final.released;
+    bool balanced = oom_pending_conserved(&before, &after);
+    bool failed = result == TASK_WAIT_RESULT_ERROR && after.alloc_failures > before.alloc_failures;
+    bool clean = injected && failed && owner && balanced;
+    sync_contract_record_t record;
+    sync_contract_reset(&record);
+    sync_contract_text(&record, "\n[SYNC][OOM_OWNER] task="); sync_contract_u64(&record, handle.id);
+    sync_contract_text(&record, " life="); sync_contract_u64(&record, handle.lifecycle_generation);
+    sync_contract_text(&record, " wait="); sync_contract_u64(&record, initial.generation);
+    sync_contract_text(&record, " ready="); sync_contract_u64(&record, ready);
+    sync_contract_text(&record, " injected="); sync_contract_u64(&record, injected);
+    sync_contract_text(&record, " failed="); sync_contract_u64(&record, failed);
+    sync_contract_text(&record, " owner="); sync_contract_u64(&record, owner);
+    sync_contract_text(&record, " balanced="); sync_contract_u64(&record, balanced);
+    sync_contract_text(&record, " before="); sync_contract_u64(&record, before.pending);
+    sync_contract_text(&record, " after="); sync_contract_u64(&record, after.pending);
+    clean = sync_contract_finish(&record) && clean;
+    sync_contract_emit_record(&record);
     serial_write_all(clean ? "[SYNC][OOM] PASS state_clean=1 timers_clean=1\n" : "[SYNC][OOM] FAIL\n");
     return clean ? 0 : 1;
 }
@@ -2683,6 +2876,7 @@ int cmd_synctest(int argc, char **argv)
         return run_async_wait(run, timeout_ms);
     }
     if (strcmp(sub, "check") == 0) return run_check();
+    if (strcmp(sub, "check-live") == 0 && argc == 2) return run_check_live();
     if (strcmp(sub, "sem") == 0) {
         uint32_t iterations = argc > 2 ? parse_u32(argv[2], 100000) : 100000;
         uint32_t waiters = argc > 3 ? parse_u32(argv[3], 4) : 4;

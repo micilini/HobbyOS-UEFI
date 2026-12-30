@@ -45,7 +45,7 @@ COMPILED=[
  ('stale-origin-accepted','origin','kernel/src/memory/device_origin.c',
   'discovered.generation != origin->generation','false','!mmio_origin_valid(&bad)'),
  ('cache-maintenance-omitted','origin','kernel/src/memory/owned_mapping.c',
-  '(origin && !writeback())','(origin && false && !writeback())','sequence_count==5'),
+  '(origin && !maintain(', '(origin && false && !maintain(','sequence_count==5'),
  ('dma-zeroing-omitted','dma','kernel/src/memory/dma_buffer.c',
   'if (ok) memset(cpu, 0, buffer.backing_bytes);','if (false) memset(cpu, 0, buffer.backing_bytes);','((uint8_t *)buffer.cpu)[i]==0'),
  ('ac64-limit-ignored','dma','kernel/src/drivers/usb/xhci/xhci_dma.c',
@@ -210,7 +210,8 @@ def run(evidence,output,bases=None):
         reject(name,boundary,lambda b=changed,l=lines:D.verify_mapping(b,l,root,topology,ram=ram),
             {'base':base.relative_to(evidence).as_posix(),'trace_sha256':E.sha(base/'qemu-debugcon.log'),
              'operation':name,'result_sha256':E.identity([changed.hex(),lines]),'outer_metadata':'synthetic CRC/FNV recomputed'})
-    tlb=T.expand_trace(T.trace_blocks(base)[0].decode().splitlines());T.verify_tlb(T.trace_blocks(base)[0].decode().splitlines(),topology,root,True)
+    timing_contract=T.candidate_timing_contract(base)
+    tlb=T.expand_trace(T.trace_blocks(base)[0].decode().splitlines());T.verify_tlb(T.trace_blocks(base)[0].decode().splitlines(),topology,root,True,timing_contract=timing_contract)
     fixture_generations={D.number(D.fields(line,'[TLB][REQUEST] '),'generation') for line in tlb
                          if line.startswith('[TLB][REQUEST] ')}
     for name,boundary in AUDIT.items():
@@ -229,12 +230,15 @@ def run(evidence,output,bases=None):
             elif name=='wrong-service-target':r['targets']='0x7'
             elif name=='wrong-service-identity':r['identities']='0:0,1:2,2:1,3:3'
             elif name=='hidden-service-failure':r['status']='7'
-            elif name=='sample-used-as-maintenance':r['operation']='2'
+            elif name=='sample-used-as-maintenance':
+                # A well-formed SAMPLE is still unexplained in a maintenance
+                # generation. Keep its domain valid to reach that predicate.
+                r.update(operation='2',mapping='0')
             elif name=='checkpoint-from-first-record':r['emitted_before']=r['before']
             else:r['elapsed_ns']=str(D.number(r,'elapsed_ns')+1)
             changed[at]=prefix+' '.join(k+'='+v for k,v in r.items())
         sealed=[l+' crc='+f'{zlib.crc32(l.encode()):08x}' for l in changed]
-        reject(name,'TLB '+boundary,lambda s=sealed:T.verify_tlb(s,topology,root,True),
+        reject(name,'TLB '+boundary,lambda s=sealed:T.verify_tlb(s,topology,root,True,timing_contract=timing_contract),
             {'base':base.relative_to(evidence).as_posix(),'operation':name,'result_sha256':E.identity(sealed),
              'outer_metadata':'synthetic record checksums recomputed; checkpoint never inferred'})
     symbols=(evidence/'candidates/production/symbols.txt').read_text();strings=(evidence/'candidates/production/compiled-strings.txt').read_text()
@@ -254,6 +258,8 @@ def run(evidence,output,bases=None):
             inventories.append('kernel-image-conversion-sites.json')
         if os.environ.get('HOBBYOS_VALIDATION_CONTRACT')=='guarded-kernel-stacks':
             inventories.append('stack-guard-conversion-sites.json')
+        if os.environ.get('DEVICE_MAPPING_CACHE_CONTRACT')=='device-mapping-cache':
+            inventories.append('device-mapping-cache-contract.json')
         for name in inventories:shutil.copyfile(ROOT/'scripts'/name,scratch/'scripts'/name)
         C.source_guard(scratch)
         path=scratch/'kernel/src/drivers/usb/xhci/xhci.c';original=path.read_text()
@@ -318,7 +324,7 @@ def compiled(output,cases):
         'usb-ownership':['scripts/usb-ownership-host.c','kernel/src/drivers/usb/xhci/usb_ownership.c'],
         'usb-hotplug':['scripts/usb-hotplug-host.c','kernel/src/drivers/usb/xhci/usb_ownership.c'],
         'hub-ownership':['scripts/usb-hub-ownership-host.c','kernel/src/drivers/usb/xhci/usb_ownership.c'],
-        'origin':['scripts/device-origin-host.c','kernel/src/memory/physical_contract.c','kernel/src/memory/mapping_core.c',
+        'origin':['scripts/device-origin-host.c','kernel/src/memory/cache_alias_history.c','kernel/src/cpu/cache_maintenance.c','kernel/src/memory/ram_map_plan.c','kernel/src/memory/physical_contract.c','kernel/src/memory/mapping_core.c',
                   'kernel/src/utils/bitmap.c','kernel/src/cpu/control_policy.c','kernel/src/memory/cache_attributes.c'],
         'dma':['scripts/device-dma-host.c','kernel/src/utils/bitmap.c','kernel/src/memory/mapping_core.c',
                'kernel/src/memory/dma_buffer.c','kernel/src/drivers/usb/xhci/xhci_dma.c'],
@@ -335,7 +341,7 @@ def compiled(output,cases):
             changed.write_text(original.replace(old,new,1))
             argv=['gcc','-std=gnu11','-O2','-Wall','-Wextra','-Werror','-fno-builtin','-fno-pie','-no-pie',
                   '-ffunction-sections','-fdata-sections','-Wl,--gc-sections','-DHOBBYOS_DEBUG_ASSERT=0',
-                  '-DHOBBYOS_CONTROL_POLICY_HOST_TEST',*source_sets[subject],'-o','fixture']
+                  '-DHOBBYOS_CONTROL_POLICY_HOST_TEST','-DHOBBYOS_CACHE_HOST_TEST',*source_sets[subject],'-o','fixture']
             build=subprocess.run(argv,cwd=scratch,capture_output=True,text=True)
             (dest/'compile.log').write_text(build.stdout+build.stderr);E.require(build.returncode==0,'owned mutation failed to compile: '+name)
             result=subprocess.run(['./fixture'],cwd=scratch,capture_output=True,text=True,

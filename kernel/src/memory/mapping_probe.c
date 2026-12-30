@@ -1,4 +1,6 @@
+#include "../smp/cpu_local.h"
 #include "mapping_probe.h"
+#include "cache_observation.h"
 #include "paging_private.h"
 #include "heap.h"
 #include "paging_inspect.h"
@@ -89,6 +91,28 @@ static bool inventory(void)
     bool ok=trace("[MAPPING][BEGIN] generation=%llu root=0x%llx window=0x%llx window_bytes=%llu tables=514\n",
         (unsigned long long)g_fixture_generation,(unsigned long long)paging_kernel_root_physical(),
         (unsigned long long)DEVICE_WINDOW_BASE,(unsigned long long)DEVICE_WINDOW_BYTES);
+    uint32_t count;
+    if (!owned_cache_observation_count(&count)) return false;
+    cpu_cache_capability_t common = cpu_cache_common();
+    for (unsigned cpu=0;ok && cpu<g_cpu_count;++cpu) {
+        cpu_cache_snapshot_t c;
+        if (!cpu_cache_snapshot(cpu,&c)) return false;
+        ok=trace("[MAPPING][CACHE_CPU] cpu=%u apic=%u leaf1=%u ebx1=0x%x edx1=0x%x leaf7=%u ebx7=0x%x line=%u method=%u common_line=%u common_method=%u limit=%u\n",
+            cpu,c.apic,c.leaf1,c.ebx1,c.edx1,c.leaf7,c.ebx7,c.capability.line_bytes,
+            c.capability.method,common.line_bytes,common.method,CPU_CACHE_RANGE_LINES);
+    }
+    for (uint32_t index=0;ok && index<count;++index) {
+        cache_observation_t c;
+        if (!owned_cache_observation_copy(index,&c)) return false;
+#define U(v) ((unsigned long long)(v))
+        ok=trace("[MAPPING][CACHE] index=%u slot=%u generation=%llu physical=0x%llx requested=%llu first=0x%llx va=0x%llx pages=%llu origin=%u selection=%u sealed=%u revision=%llu method=%u dirty_bytes=%llu lines=%llu line=%u instruction=%u retired=%llu installed=%llu cache_first=%llu cache_last=%llu requests=%u status=%u\n",
+            index,c.view.handle.slot,U(c.view.handle.generation),U(c.view.physical),U(c.view.bytes),
+            U(c.physical_first),U(c.virtual_first),U(c.pages),c.origin,c.selection,c.sealed,
+            U(c.plan.history_revision),c.plan.method,U(c.plan.bytes),U(c.plan.lines),
+            c.plan.capability.line_bytes,c.plan.capability.method,U(c.retired_generation),
+            U(c.installed_generation),U(c.cache_first),U(c.cache_last),c.cache_requests,c.status);
+#undef U
+    }
     for(unsigned slot=0;ok && slot<OWNED_MAPPING_CAPACITY;++slot) {
         mapping_view_sample_t sample;
         if(!owned_mapping_sample(slot,&sample))continue;
@@ -140,7 +164,7 @@ static bool inventory(void)
 bool mapping_probe_fixup(InterruptFrame *frame, uint64_t address, uint64_t error)
 {
     cpu_slot_t slot;
-    if(!frame || !smp_current_cpu_slot(&slot) ||
+    if(!frame || !cpu_local_emergency_slot(&slot) ||
        !mapping_probe_match(&g_probe,frame->rip,address,error,frame->cs,slot,g_fixture_generation)) return false;
     g_probe.seen=true;g_probe.armed=false;frame->rip=g_probe.recovery;return true;
 }

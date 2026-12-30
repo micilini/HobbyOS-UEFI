@@ -5,7 +5,7 @@ import re
 import struct
 import memory_evidence as E
 
-NAMES={'kernel_stack_retire','scheduler_reap_zombies','g_stack_owners','g_kernel_root_physical',
+NAMES={'kernel_stack_retire','scheduler_finish_retirement','g_stack_owners','g_kernel_root_physical',
        'g_map','g_audit','g_audit_completed','g_bitmap_buffer','g_reserved_bitmap_buffer'}
 def return_site(text,names):
     rows=[]
@@ -38,7 +38,7 @@ def prepare(root,directory,candidate,result,run):
     E.require(proof['elf_sha256']==identity['artifacts']['kernel.elf']['sha256'] and
         proof['elf_size']==identity['artifacts']['kernel.elf']['size'],'stack lifetime ELF fragment candidate binding')
     E.write(directory/'image-elf-proof.json',proof)
-    run('stack-lifetime-code',['objdump','-d','-Mintel','--disassemble=scheduler_reap_zombies',str(candidate/'kernel.elf')])
+    run('stack-lifetime-code',['objdump','-d','-Mintel','--disassemble=scheduler_finish_retirement',str(candidate/'kernel.elf')])
     binary=directory/'stack-lifetime-layout'
     run('stack-lifetime-layout-build',['gcc','-std=c11','-O2','-Wall','-Wextra','-Werror',
         'scripts/stack-lifetime-layout.c','-o',str(binary)])
@@ -71,7 +71,7 @@ def verify(directory,plan,active,topology,coverage):
     selected={r['name']:r for r in commands if r['name'] in
         ('stack-lifetime-code','stack-lifetime-layout-build','stack-lifetime-layout')}
     output=Path(cfg['output']);binary=str(output/'stack-lifetime-layout')
-    expected={'stack-lifetime-code':['objdump','-d','-Mintel','--disassemble=scheduler_reap_zombies',launch['elf']['path']],
+    expected={'stack-lifetime-code':['objdump','-d','-Mintel','--disassemble=scheduler_finish_retirement',launch['elf']['path']],
         'stack-lifetime-layout-build':['gcc','-std=c11','-O2','-Wall','-Wextra','-Werror','scripts/stack-lifetime-layout.c','-o',binary],
         'stack-lifetime-layout':[binary]}
     E.require(set(selected)==set(expected) and all(selected[k]['exit_status']==0 and selected[k]['argv']==v
@@ -84,7 +84,7 @@ def verify(directory,plan,active,topology,coverage):
     E.require(elf_proof['elf_sha256']==candidate['artifacts']['kernel.elf']['sha256'] and
         elf_proof['elf_size']==candidate['artifacts']['kernel.elf']['size'],'stack lifetime ELF fragment candidate binding')
     elf=ELF.replay(elf_proof)
-    text=elf.section('.text');symbol=elf.symbol('scheduler_reap_zombies');at=text['offset']+site-5-text['addr']
+    text=elf.section('.text');symbol=elf.symbol('scheduler_finish_retirement');at=text['offset']+site-5-text['addr']
     code=elf.data[at:at+5]
     E.require(symbol['value']<=site-5<site<symbol['value']+symbol['size'] and len(code)==5 and code[0]==0xe8 and
         site+int.from_bytes(code[1:],'little',signed=True)==cfg['symbols']['kernel_stack_retire'],

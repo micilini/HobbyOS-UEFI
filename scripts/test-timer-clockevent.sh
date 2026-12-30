@@ -814,6 +814,12 @@ prepare_current_baselines()
 
 preflight()
 {
+    if [[ ${HOBBYOS_NUMA_INTEGRATION:-} == c16-v1 ]]; then
+        python3 -B scripts/numa_integration_current.py source
+        # The campaign starts after make clean. Bind the very first ledger
+        # row to the same SELFTEST bytes required after every negative.
+        restore_runtime_image >"$artifact/preflight-image.log" 2>&1
+    fi
     local log=$rendezvous_artifact/preflight.log
     prepare_current_baselines
     {
@@ -853,14 +859,11 @@ static_gate()
             kernel/src/core/interrupts.c >/dev/null
         [[ $(rg -c 'timer_clockevent_on_lapic_tick\(' \
             kernel/src/core/interrupts.c) == 1 ]]
-        rg -n 'slot == smp_bsp_cpu_slot\(\)' \
-            kernel/src/core/interrupts.c >/dev/null
+        python3 -B scripts/timer_source_guards.py
         rg -n 'hpet_timer0_force_quiescent|hpet_timer0_is_quiescent' \
             kernel/src/timer/hpet.c kernel/src/core/irq_bootstrap.c >/dev/null
         rg -n 'HPET_CLOCKSOURCE_VERIFIED|CLOCKEVENT_ACTIVE|TIMER_CLOCKEVENT_BSP_LAPIC' \
             kernel/src >/dev/null
-        rg -n 'timers_poll_at\(now_ms\)|timer_run_deferred_at\(now_ms\)' \
-            kernel/src/drivers/timer.c >/dev/null
         rg -n 'lapic_timer_calibrate\(1000|period_us != 1000u' kernel/src >/dev/null
         rg -n 'LAPIC_CALIBRATION_EDGE_MAX_NS|lapic_timer_calibration_sample' \
             kernel/src/apic/lapic.c >/dev/null
@@ -868,7 +871,9 @@ static_gate()
             kernel/src/apic/lapic.c >/dev/null
         ! rg -n 'UINT32_MAX - lapic_read\(LAPIC_TCCR\)' \
             kernel/src/apic/lapic.c >/dev/null
-        if [[ ${HOBBYOS_VALIDATION_CONTRACT:-} == tlb-coherency || ${HOBBYOS_VALIDATION_CONTRACT:-} == physical-translation || ${HOBBYOS_VALIDATION_CONTRACT:-} == owned-device-mapping || ${HOBBYOS_VALIDATION_CONTRACT:-} == verified-ram-direct-map || ${HOBBYOS_VALIDATION_CONTRACT:-} == low-address-isolation || ${HOBBYOS_VALIDATION_CONTRACT:-} == kernel-image-protection || ${HOBBYOS_VALIDATION_CONTRACT:-} == guarded-kernel-stacks ]]; then
+        if [[ ${HOBBYOS_NUMA_INTEGRATION:-} == c16-v1 ]]; then
+            python3 -B scripts/numa_integration_current.py source
+        elif [[ ${HOBBYOS_VALIDATION_CONTRACT:-} == tlb-coherency || ${HOBBYOS_VALIDATION_CONTRACT:-} == physical-translation || ${HOBBYOS_VALIDATION_CONTRACT:-} == owned-device-mapping || ${HOBBYOS_VALIDATION_CONTRACT:-} == verified-ram-direct-map || ${HOBBYOS_VALIDATION_CONTRACT:-} == low-address-isolation || ${HOBBYOS_VALIDATION_CONTRACT:-} == kernel-image-protection || ${HOBBYOS_VALIDATION_CONTRACT:-} == guarded-kernel-stacks ]]; then
             python3 -c 'import sys; sys.path.insert(0,"scripts"); import tlb_current; tlb_current.contract()'
         else
             [[ $(sha kernel/src/apic/lapic.c) == \
@@ -924,31 +929,6 @@ for forbidden in ("scheduler_", "kmalloc", "kfree", "serial_", "timer_"):
     if forbidden in body:
         raise SystemExit(f"wake handler contains {forbidden}")
 PY
-        python3 - <<'PY'
-import pathlib
-import re
-
-text = pathlib.Path("kernel/src/core/timers.c").read_text(encoding="utf-8")
-body = re.search(r"void timers_poll_at\(uint64_t now\)\s*\{(.*?)\n\}",
-                 text, re.S)
-if body is None:
-    raise SystemExit("timers_poll_at missing")
-poll = body.group(1)
-claim = re.search(r"list_for_each_safe\(pos, next, &g_timer_list\)\s*\{(.*?)\n    \}",
-                  poll, re.S)
-if claim is None:
-    raise SystemExit("pending claim scan missing")
-normal_claim = re.sub(
-    r"#ifdef HOBBYOS_TIMER_NEGATIVE_NEW_DUE_BYPASS.*?#endif", "",
-    claim.group(1), flags=re.S)
-if "dispatch =" in normal_claim:
-    raise SystemExit("claim scan selects dispatch")
-select = poll.find("list_for_each(p, &g_claimed_list)")
-detach = poll.find("list_del(&dispatch->node)")
-unlock = poll.find("spin_unlock_irqrestore(&g_timer_lock, flags)")
-if min(select, detach, unlock) < 0 or not select < detach < unlock:
-    raise SystemExit("claimed selection/detach is not atomic and ordered")
-PY
         ! rg -n 'g_cpu_count\s*(==|<=|>=|<|>)\s*24|cpu_count\s*(==|<=|>=|<|>)\s*24' \
             kernel/src >/dev/null
         ! rg -n 'IRQ_BOOTSTRAP_HPET_VERIFIED|IRQ_BOOTSTRAP_TIMERS_ACTIVE|hpet_probe_passed|hpet_entered|hpet_returned' \
@@ -981,22 +961,64 @@ for required in ("interrupt_context_mark_unexpected",
     if required not in body:
         raise SystemExit(f"missing HPET quarantine action: {required}")
 PY
-        git diff --quiet -- bootloader shared \
-            kernel/src/core/switch.S kernel/src/core/clock.c \
-            kernel/src/core/clock.h kernel/src/core/interrupt_context.c \
-            kernel/src/core/interrupt_context.h \
-            kernel/src/apic/legacy_pic.c \
-            kernel/src/apic/legacy_pic.h kernel/src/acpi/madt.c \
-            kernel/src/acpi/madt.h \
-            kernel/src/graphics/graphics.c kernel/src/graphics/graphics.h \
-            kernel/src/graphics/console.c kernel/src/graphics/console.h \
-            kernel/src/graphics/terminal.c kernel/src/graphics/terminal.h \
-            kernel/src/shell/commands/cmd_taskman.c \
-            kernel/src/shell/commands/cmd_taskman.h \
-            kernel/src/shell/commands/cmd_taskmantest.c \
-            kernel/src/shell/commands/cmd_taskmantest.h \
-            kernel/src/shell/commands/taskman_view.c \
-            kernel/src/shell/commands/taskman_view.h
+        if [[ ${LOCK_VALIDATOR_CONTRACT:-} == lock-validation ]]; then
+            python3 - <<'PYLOCK'
+import sys
+sys.path.insert(0, 'scripts')
+import lock_validator_current
+lock_validator_current.native_source_guard((
+    'kernel/src/core/clock.c', 'kernel/src/core/interrupt_context.c'))
+PYLOCK
+        elif [[ ${PER_CPU_PREEMPTION_CONTRACT:-} == per-cpu-preemption ]]; then
+            python3 - <<'PYCPU'
+import hashlib
+import pathlib
+import subprocess
+import sys
+sys.path.insert(0, "scripts")
+import per_cpu_current
+
+contract = per_cpu_current.contract()
+for name in ("kernel/src/core/clock.c", "kernel/src/core/interrupt_context.c"):
+    current = pathlib.Path(name).read_bytes()
+    declared = contract["promoted_sources"][name]
+    if (hashlib.sha256(current).hexdigest() != declared["candidate_sha256"] or
+            not declared["purpose"] or not declared["invariant"]):
+        raise SystemExit("CPU-local clockevent source identity differs: " + name)
+    previous = subprocess.check_output(["git", "show", contract["base_commit"] + ":" + name])
+    expected = (b'#include "../smp/cpu_local.h"\n' +
+                previous.replace(b"smp_current_cpu_slot(", b"cpu_local_current_slot("))
+    if current != expected:
+        raise SystemExit("CPU-local clockevent migration exceeds accessor scope: " + name)
+PYCPU
+        else
+            git diff --quiet -- kernel/src/core/clock.c kernel/src/core/interrupt_context.c
+        fi
+        git diff --quiet -- bootloader shared
+        if [[ ${LOCK_VALIDATOR_CONTRACT:-} == lock-validation ]]; then
+            python3 - <<'PYLOCK'
+import sys
+sys.path.insert(0, 'scripts')
+import lock_validator_current
+lock_validator_current.native_source_guard(['kernel/src/core/switch.S', 'kernel/src/core/clock.h', 'kernel/src/core/interrupt_context.h', 'kernel/src/apic/legacy_pic.c', 'kernel/src/apic/legacy_pic.h', 'kernel/src/acpi/madt.c', 'kernel/src/acpi/madt.h', 'kernel/src/graphics/graphics.c', 'kernel/src/graphics/graphics.h', 'kernel/src/graphics/console.c', 'kernel/src/graphics/console.h', 'kernel/src/graphics/terminal.c', 'kernel/src/graphics/terminal.h', 'kernel/src/shell/commands/cmd_taskman.c', 'kernel/src/shell/commands/cmd_taskman.h', 'kernel/src/shell/commands/cmd_taskmantest.c', 'kernel/src/shell/commands/cmd_taskmantest.h', 'kernel/src/shell/commands/taskman_view.c', 'kernel/src/shell/commands/taskman_view.h'])
+PYLOCK
+        else
+            git diff --quiet -- bootloader shared \
+                kernel/src/core/switch.S kernel/src/core/clock.h \
+                kernel/src/core/interrupt_context.h \
+                kernel/src/apic/legacy_pic.c \
+                kernel/src/apic/legacy_pic.h kernel/src/acpi/madt.c \
+                kernel/src/acpi/madt.h \
+                kernel/src/graphics/graphics.c kernel/src/graphics/graphics.h \
+                kernel/src/graphics/console.c kernel/src/graphics/console.h \
+                kernel/src/graphics/terminal.c kernel/src/graphics/terminal.h \
+                kernel/src/shell/commands/cmd_taskman.c \
+                kernel/src/shell/commands/cmd_taskman.h \
+                kernel/src/shell/commands/cmd_taskmantest.c \
+                kernel/src/shell/commands/cmd_taskmantest.h \
+                kernel/src/shell/commands/taskman_view.c \
+                kernel/src/shell/commands/taskman_view.h
+        fi
         if [[ ${HOBBYOS_VALIDATION_CONTRACT:-} == physical-translation || ${HOBBYOS_VALIDATION_CONTRACT:-} == owned-device-mapping || ${HOBBYOS_VALIDATION_CONTRACT:-} == verified-ram-direct-map || ${HOBBYOS_VALIDATION_CONTRACT:-} == low-address-isolation || ${HOBBYOS_VALIDATION_CONTRACT:-} == kernel-image-protection || ${HOBBYOS_VALIDATION_CONTRACT:-} == guarded-kernel-stacks ]]; then
             python3 -c 'import sys; sys.path.insert(0,"scripts"); import memory_current; memory_current.current_contract()'
         else
@@ -1010,20 +1032,42 @@ import pathlib
 import re
 
 text = pathlib.Path("kernel/src/core/scheduler.c").read_text(encoding="utf-8")
+import sys
+sys.path.insert(0, "scripts")
+import concurrency_current as functional
+import numa_integration_current as integration
+if integration.enabled():
+    text = integration.scheduler_source()
+elif functional.enabled():
+    text = functional.ordinary_scheduler_source()
 
-schedule = re.search(
-    r"static bool schedule_impl_at\(int voluntary, uint64_t now_ns,\s*"
-    r"bool wait_for_lock\)\s*\{(.*?)\n\}", text, re.S)
-if schedule is None:
-    raise SystemExit("scheduler acquisition helper missing")
-body = schedule.group(1)
-required = (
-    "if (wait_for_lock)",
-    "spin_lock(&g_scheduler_lock)",
-    "else if (!spin_trylock(&g_scheduler_lock))",
-)
-if any(token not in body for token in required):
-    raise SystemExit("scheduler blocking/trylock split drift")
+import runqueue_current
+if integration.enabled() or runqueue_current.enabled():
+    import idle_pull_current
+    result_type = "scheduler_attempt_t" if integration.enabled() or idle_pull_current.enabled() else "bool"
+    schedule = re.search(
+        r"static " + result_type + r" schedule_impl_at\(int voluntary, uint64_t now_ns,\s*"
+        r"bool wait_for_lock\)\s*\{(.*?)\n\}", text, re.S)
+    if schedule is None:
+        raise SystemExit("scheduler acquisition helper missing")
+    body = schedule.group(1)
+    import runqueue_codegen
+    runqueue_codegen.dispatch_lock_contract(text,
+        pathlib.Path("kernel/src/core/scheduler_runqueue.c").read_text(encoding="utf-8"))
+else:
+    schedule = re.search(
+        r"static bool schedule_impl_at\(int voluntary, uint64_t now_ns,\s*"
+        r"bool wait_for_lock\)\s*\{(.*?)\n\}", text, re.S)
+    if schedule is None:
+        raise SystemExit("scheduler acquisition helper missing")
+    body = schedule.group(1)
+    required = (
+        "if (wait_for_lock)",
+        "spin_lock(&g_scheduler_lock)",
+        "else if (!spin_trylock(&g_scheduler_lock))",
+    )
+    if any(token not in body for token in required):
+        raise SystemExit("scheduler blocking/trylock split drift")
 
 public = re.search(r"void schedule_impl\(int voluntary\)\s*\{(.*?)\n\}",
                    text, re.S)
@@ -1058,6 +1102,7 @@ PY
             kernel/src/shell/commands/cmd_synctest.c
             kernel/src/graphics/splash.c kernel/src/graphics/splash.h
             scripts/test-timer-clockevent.sh scripts/verify-timer-clockevent.py
+            scripts/timer_source_guards.py kernel/src/core/timer_test.c kernel/src/core/timer_test.h
         )
         local prohibited
         for prohibited in "TM""V1" "UX""01" "FI""X" "FA""SE" "PHA""SE" "C""L-[0-9]"; do
@@ -1261,7 +1306,7 @@ negatives()
         '[CLOCK][NEGATIVE] HPET_CLOCKSOURCE_STALL_DETECTED'
     negative_claimed_order
     negative_local_ready_deadline
-    make production-image >"$rendezvous_artifact/normal-after-negatives.log" 2>&1
+    restore_runtime_image >"$rendezvous_artifact/normal-after-negatives.log" 2>&1
     ! strings kernel.elf | grep -Fq '[TIMER][NEGATIVE]'
     ! strings kernel.elf | grep -Fq '[CLOCK][NEGATIVE] HPET_CLOCKSOURCE_STALL'
     ! strings kernel.elf | grep -Fq \
@@ -2452,6 +2497,9 @@ final_build()
             /tmp/hobbyos-lapic-clockevent-jN.elf
         make deps-check
         make production-image
+        if [[ ${HOBBYOS_NUMA_INTEGRATION:-} == c16-v1 ]]; then
+            python3 -B scripts/numa_integration_current.py capture --artifact "$artifact" --role production
+        fi
         # The JOBS builds are debug-profile reproducibility peers.  The
         # production image intentionally rebuilds with debug assertions off,
         # so validate it independently instead of comparing across profiles.

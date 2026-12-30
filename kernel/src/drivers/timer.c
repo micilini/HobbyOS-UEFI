@@ -1,4 +1,6 @@
 #include "timer.h"
+#include "../core/rcu_internal.h"
+#include "../smp/cpu_local.h"
 #include "../timer/hpet.h"
 #include "../apic/lapic.h"
 #include "../shell/shell.h"
@@ -17,6 +19,9 @@ extern void xhci_poll_events(void);
 
 static uint64_t g_last_processed_ms = 0;
 static timer_clockevent_snapshot_t g_clockevent;
+static struct {
+    timer_local_snapshot_t counters;
+} __attribute__((aligned(CPU_LOCAL_ALIGNMENT))) g_local_events[HOBBYOS_MAX_CPUS];
 
 static int g_xhci_poll_counter = 0;
 static const int XHCI_POLL_THRESHOLD = 1;
@@ -69,7 +74,7 @@ void timer_sleep(uint64_t ms)
     task_cancel_point();
 }
 
-void timer_run_deferred_at(uint64_t now_ms)
+static void timer_run_deferred_at(uint64_t now_ms)
 {
     if (!irq_bootstrap_services_are_ready())
         return;
@@ -97,11 +102,6 @@ void timer_run_deferred_at(uint64_t now_ms)
 
         g_xhci_poll_counter = 0;
     }
-}
-
-void timer_run_deferred(void)
-{
-    timer_run_deferred_at(clock_monotonic_ms());
 }
 
 bool timer_clockevent_configure_bsp_lapic(cpu_slot_t bsp_slot,
@@ -148,39 +148,83 @@ bool timer_clockevent_is_active(void)
     return __atomic_load_n(&g_clockevent.active, __ATOMIC_ACQUIRE) != 0;
 }
 
-void timer_clockevent_on_lapic_tick(cpu_slot_t slot, uint64_t now_ns)
+static void timer_global_tick(cpu_slot_t slot, uint64_t now_ns, bool polled)
 {
-    if (!__atomic_load_n(&g_clockevent.configured, __ATOMIC_ACQUIRE))
-        return;
-    if (!__atomic_load_n(&g_clockevent.active, __ATOMIC_ACQUIRE)) {
-        __atomic_add_fetch(&g_clockevent.early_attempts, 1,
-                           __ATOMIC_RELAXED);
-        return;
-    }
     if (slot != g_clockevent.bsp_slot) {
-        __atomic_add_fetch(&g_clockevent.non_bsp_attempts, 1,
-                           __ATOMIC_RELAXED);
+        __atomic_add_fetch(&g_clockevent.non_bsp_attempts, 1, __ATOMIC_RELAXED);
         return;
     }
-    uint64_t previous = __atomic_load_n(&g_clockevent.last_tick_ns,
-                                        __ATOMIC_RELAXED);
-    if (!now_ns || (previous && now_ns < previous)) {
-        __atomic_add_fetch(&g_clockevent.timestamp_regressions, 1,
-                           __ATOMIC_RELAXED);
-        return;
-    }
+    timer_local_snapshot_t *local = &g_local_events[slot].counters;
+    __atomic_add_fetch(&local->maintenance, 1, __ATOMIC_RELAXED);
     __atomic_store_n(&g_clockevent.last_tick_ns, now_ns, __ATOMIC_RELAXED);
     __atomic_add_fetch(&g_clockevent.total_ticks, 1, __ATOMIC_RELAXED);
-
-    uint64_t now_ms = now_ns / 1000000u;
-    timers_poll_at(now_ms);
-    __atomic_add_fetch(&g_clockevent.software_timer_polls, 1,
-                       __ATOMIC_RELAXED);
+    if (polled)
+        __atomic_add_fetch(&g_clockevent.software_timer_polls, 1, __ATOMIC_RELAXED);
     if (irq_bootstrap_services_are_ready()) {
-        timer_run_deferred_at(now_ms);
-        __atomic_add_fetch(&g_clockevent.deferred_polls, 1,
-                           __ATOMIC_RELAXED);
+        timer_run_deferred_at(now_ns / 1000000u);
+        __atomic_add_fetch(&local->services, 1, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&g_clockevent.deferred_polls, 1, __ATOMIC_RELAXED);
     }
+}
+
+void timer_clockevent_on_lapic_tick(cpu_slot_t slot, uint64_t now_ns)
+{
+    if (!__atomic_load_n(&g_clockevent.configured, __ATOMIC_ACQUIRE)) return;
+    if (!timer_clockevent_is_active()) {
+        __atomic_add_fetch(&g_clockevent.early_attempts, 1, __ATOMIC_RELAXED);
+        return;
+    }
+    cpu_slot_t current;
+    if (irq_is_enabled() || slot >= HOBBYOS_MAX_CPUS ||
+        !cpu_local_current_slot(&current) || current != slot) {
+        __atomic_add_fetch(&g_clockevent.identity_failures, 1, __ATOMIC_RELAXED);
+        return;
+    }
+    /* AP enter/return probes precede the local handoff and readiness release. */
+    if (!irq_bootstrap_cpu_irq_ready(slot)) return;
+    timer_local_snapshot_t *local = &g_local_events[slot].counters;
+    uint64_t previous = __atomic_load_n(&local->last_tick_ns, __ATOMIC_RELAXED);
+    if (!now_ns || now_ns < previous) {
+        __atomic_add_fetch(&local->regressions, 1, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&g_clockevent.timestamp_regressions, 1, __ATOMIC_RELAXED);
+        return;
+    }
+    rcu_quiescent();
+    timer_poll_result_t result = timers_poll_at(slot, now_ns / 1000000u);
+    if (result == TIMER_POLL_INVALID) {
+        __atomic_add_fetch(&g_clockevent.identity_failures, 1, __ATOMIC_RELAXED);
+        return;
+    }
+    __atomic_store_n(&local->last_tick_ns, now_ns, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&local->ticks, 1, __ATOMIC_RELAXED);
+    if (result == TIMER_POLL_COMPLETE)
+        __atomic_add_fetch(&local->polls, 1, __ATOMIC_RELEASE);
+#ifdef HOBBYOS_SELFTEST
+    else if (result == TIMER_POLL_PAUSED)
+        __atomic_add_fetch(&local->paused, 1, __ATOMIC_RELAXED);
+#endif
+    else
+        __atomic_add_fetch(&local->busy, 1, __ATOMIC_RELAXED);
+    if (slot == g_clockevent.bsp_slot)
+        timer_global_tick(slot, now_ns, result == TIMER_POLL_COMPLETE);
+}
+
+bool timer_clockevent_local_snapshot(cpu_slot_t slot, timer_local_snapshot_t *out)
+{
+    if (!out || slot >= HOBBYOS_MAX_CPUS || !irq_bootstrap_cpu_irq_ready(slot))
+        return false;
+    timer_local_snapshot_t *local = &g_local_events[slot].counters;
+#define READ_LOCAL(field) out->field = __atomic_load_n(&local->field, __ATOMIC_ACQUIRE)
+    READ_LOCAL(services);
+    READ_LOCAL(maintenance);
+    READ_LOCAL(polls);
+    READ_LOCAL(busy);
+    READ_LOCAL(paused);
+    READ_LOCAL(regressions);
+    READ_LOCAL(ticks);
+    READ_LOCAL(last_tick_ns);
+#undef READ_LOCAL
+    return true;
 }
 
 bool timer_clockevent_snapshot(timer_clockevent_snapshot_t *out)
@@ -200,6 +244,7 @@ bool timer_clockevent_snapshot(timer_clockevent_snapshot_t *out)
                                           __ATOMIC_RELAXED),
         .non_bsp_attempts = __atomic_load_n(&g_clockevent.non_bsp_attempts,
                                             __ATOMIC_RELAXED),
+        .identity_failures = __atomic_load_n(&g_clockevent.identity_failures, __ATOMIC_RELAXED),
         .timestamp_regressions = __atomic_load_n(
             &g_clockevent.timestamp_regressions, __ATOMIC_RELAXED),
         .last_tick_ns = __atomic_load_n(&g_clockevent.last_tick_ns,
@@ -216,11 +261,20 @@ bool timer_clockevent_validate(void)
 {
     timer_clockevent_snapshot_t event;
     hpet_runtime_snapshot_t hpet;
+    for (cpu_slot_t slot = 0; slot < HOBBYOS_MAX_CPUS; ++slot) {
+        if (!irq_bootstrap_cpu_irq_ready(slot)) continue;
+        timer_local_snapshot_t local;
+        if (!timer_clockevent_local_snapshot(slot, &local) || !local.ticks ||
+            !local.last_tick_ns || !local.polls || local.regressions ||
+            local.polls + local.busy + local.paused > local.ticks ||
+            (slot != smp_bsp_cpu_slot() && (local.maintenance || local.services)))
+            return false;
+    }
     return timer_clockevent_snapshot(&event) && hpet_runtime_snapshot(&hpet) &&
            event.configured && event.active &&
            event.source == TIMER_CLOCKEVENT_BSP_LAPIC &&
            event.bsp_slot == smp_bsp_cpu_slot() && event.period_us == 1000u &&
-           event.total_ticks && !event.early_attempts &&
+           event.total_ticks && !event.early_attempts && !event.identity_failures &&
            !event.non_bsp_attempts && !event.timestamp_regressions &&
            hpet.main_counter_enabled && !hpet.legacy_replacement_enabled &&
            !hpet.timer0_interrupt_enabled && !hpet.timer0_periodic_enabled &&
@@ -252,7 +306,7 @@ static bool timer_clockevent_model_activate(timer_clockevent_snapshot_t *event,
     return true;
 }
 
-static void timer_clockevent_model_tick(timer_clockevent_snapshot_t *event,
+static void timer_clockevent_model_global_tick(timer_clockevent_snapshot_t *event,
                                         cpu_slot_t slot, uint64_t now_ns)
 {
     if (!event || !event->configured)
@@ -287,7 +341,7 @@ bool timer_clockevent_model_selftest(void)
     bool prerequisite_rejected =
         !timer_clockevent_model_activate(&event, false);
     timer_clockevent_snapshot_t early_probe = event;
-    timer_clockevent_model_tick(&early_probe, 0, 1000u);
+    timer_clockevent_model_global_tick(&early_probe, 0, 1000u);
     bool early_rejected = early_probe.early_attempts == 1;
     bool setup_ok = wrong_period_rejected && configured &&
                     duplicate_rejected && prerequisite_rejected &&
@@ -313,17 +367,17 @@ bool timer_clockevent_model_selftest(void)
 #else
     bool activated = timer_clockevent_model_activate(&event, true);
 #ifdef HOBBYOS_TIMER_NEGATIVE_GLOBAL_TICK_ON_AP
-    timer_clockevent_model_tick(&event, 1, 1000u);
+    timer_clockevent_model_global_tick(&event, 1, 1000u);
     serial_write_all(setup_ok && activated && event.non_bsp_attempts == 1
         ? "[TIMER][NEGATIVE] NON_BSP_GLOBAL_TICK_DETECTED\n"
         : "[TIMER][NEGATIVE] NON_BSP_GLOBAL_TICK_MISSED\n");
     return false;
 #else
-    timer_clockevent_model_tick(&event, 0, 1000u);
-    timer_clockevent_model_tick(&event, 0, 2000u);
-    timer_clockevent_model_tick(&event, 1, 3000u);
-    timer_clockevent_model_tick(&event, 0, 1500u);
-    timer_clockevent_model_tick(&event, 0, 0);
+    timer_clockevent_model_global_tick(&event, 0, 1000u);
+    timer_clockevent_model_global_tick(&event, 0, 2000u);
+    timer_clockevent_model_global_tick(&event, 1, 3000u);
+    timer_clockevent_model_global_tick(&event, 0, 1500u);
+    timer_clockevent_model_global_tick(&event, 0, 0);
     bool ok = setup_ok && activated && event.total_ticks == 2 &&
               event.non_bsp_attempts == 1 &&
               event.timestamp_regressions == 2 && !event.early_attempts;

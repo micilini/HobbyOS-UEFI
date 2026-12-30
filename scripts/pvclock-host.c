@@ -14,6 +14,11 @@ uint64_t irq_latency_host_read_tsc(void)
     if (action == 1 || (action == 2 && reads == 1)) shared.version += 2;
     if (action == 3) shared.version |= 1;
     if (action == 4) { shared.version += 2; shared.ns_anchor += 1000; }
+    if (action == 5) {
+        shared.flags |= PVCLOCK_FLAG_STOPPED;
+        if (reads > 1) shared.version += 2;
+    }
+    if (action == 6 && reads == 1) shared.flags |= 4;
     return counter;
 }
 
@@ -33,8 +38,57 @@ static pvclock_reference_t point(uint64_t ns)
         .ticks=ns/10,.ns=ns,.period_fs=10000000,.mode=1,.valid=true};
 }
 
+static void reference_classification(void)
+{
+    /* Raw CPU-local endpoints from the retained export-time panic capture. */
+    const pvclock_reference_t previous={
+        .before={.tsc=400773744447,.ns=153470226818,.version=10,.multiplier=3289650196,
+                 .shift=-1,.flags=PVCLOCK_FLAG_STABLE},
+        .after={.tsc=400773946475,.ns=153470304188,.version=10,.multiplier=3289650196,
+                .shift=-1,.flags=PVCLOCK_FLAG_STABLE},
+        .ticks=15260256146,.ns=152602561460,.period_fs=10000000,.mode=1,.valid=true};
+    const pvclock_reference_t current={
+        .before={.tsc=403387664729,.ns=154471268593,.version=10,.multiplier=3289650196,
+                 .shift=-1,.flags=PVCLOCK_FLAG_STABLE},
+        .after={.tsc=403416690783,.ns=154482384575,.version=10,.multiplier=3289650196,
+                .shift=-1,.flags=PVCLOCK_FLAG_STABLE},
+        .ticks=15361467006,.ns=153614670060,.period_fs=10000000,.mode=1,.valid=true};
+    assert(!pvclock_reference_drift(&previous,&current));
+    assert(pvclock_reference_classify(&previous,&current)==PVCLOCK_REFERENCE_UNCERTAIN);
+    pvclock_reference_t a=point(1000000),b=point(1001000000);
+    assert(pvclock_reference_drift(&a,&b));
+    assert(pvclock_reference_classify(&a,&b)==PVCLOCK_REFERENCE_ACCEPTED);
+    for (unsigned mutation=0;mutation<11;++mutation) {
+        pvclock_reference_t bad=b;
+        if(mutation==0)bad.valid=false;
+        if(mutation==1)bad.period_fs+=1;
+        if(mutation==2)bad.mode=2;
+        if(mutation==3)bad.before.multiplier=bad.after.multiplier=1;
+        if(mutation==4)bad.before.shift=bad.after.shift=-1;
+        if(mutation==5)bad.before.ns=a.after.ns;
+        if(mutation==6)bad.before.tsc=a.after.tsc;
+        if(mutation==7)bad.ticks=a.ticks;
+        if(mutation==8)bad.ns=a.ns;
+        if(mutation==9)bad.after.flags=3;
+        if(mutation==10)bad.before.version=3;
+        assert(pvclock_reference_classify(&a,&bad)==PVCLOCK_REFERENCE_INVALID);
+    }
+    for (int direction=-1;direction<=1;direction+=2) {
+        pvclock_reference_t bad=b;
+        bad.before.ns+=direction*INT64_C(20000000);
+        bad.after.ns+=direction*INT64_C(20000000);
+        assert(pvclock_reference_classify(&a,&bad)==PVCLOCK_REFERENCE_MISMATCH);
+    }
+    b.after.ns+=20000000;b.after.tsc+=20000000;
+    assert(pvclock_reference_classify(&a,&b)==PVCLOCK_REFERENCE_UNCERTAIN);
+    assert(!pvclock_reference_drift(&a,&b));
+    assert(pvclock_reference_classify(NULL,&b)==PVCLOCK_REFERENCE_INVALID);
+    assert(pvclock_reference_classify(&a,NULL)==PVCLOCK_REFERENCE_INVALID);
+}
+
 int main(void)
 {
+    reference_classification();
     uint32_t bits=PVCLOCK_FEATURE_SYSTEM_TIME|PVCLOCK_FEATURE_STABLE;
     assert(pvclock_features(0x40000001,0x4b4d564b,0x564b4d56,0x4d,bits));
     assert(!pvclock_features(0x40000000,0x4b4d564b,0x564b4d56,0x4d,bits));
@@ -93,12 +147,49 @@ int main(void)
     shared=page();shared.version=3;reads=0;
     pvclock_sample_t s={0};assert(pvclock_snapshot(&shared,&s)==PVCLOCK_BUSY && !reads);
     shared=page();shared.flags=3;action=0;reads=0;
-    assert(pvclock_snapshot(&shared,&s)==PVCLOCK_STOPPED && reads==1);
+    assert(pvclock_snapshot(&shared,&s)==PVCLOCK_OK && reads==2 &&
+           shared.flags==PVCLOCK_FLAG_STABLE && s.flags==PVCLOCK_FLAG_STABLE && s.stopped && s.ns==1900);
+    shared=page();shared.flags=3;action=5;reads=0;
+    memset(&s,0xa5,sizeof(s));pvclock_sample_t retained=s;
+    assert(pvclock_snapshot(&shared,&s)==PVCLOCK_BUSY && reads==PVCLOCK_SNAPSHOT_ATTEMPTS &&
+           !memcmp(&s,&retained,sizeof(s)));
+    shared=page();shared.flags=3;action=6;reads=0;
+    assert(pvclock_snapshot(&shared,&s)==PVCLOCK_INVALID && shared.flags==5 && reads==2 &&
+           !memcmp(&s,&retained,sizeof(s)));
 
     pvclock_reference_t a=point(1000000),b=point(21000000);
     int64_t lo=9,hi=9;
     assert(pvclock_reference_bounds(&a,&lo,&hi) && lo==-110 && hi==110);
     assert(pvclock_reference_rate(&a,&b));
+    assert(pvclock_reference_resume(&a,&b));
+    pvclock_reference_t resumed=b;
+    resumed.before.ns+=300000;resumed.after.ns+=300000;
+    assert(!pvclock_reference_resume(&a,&resumed));
+    resumed=b;resumed.before.multiplier=resumed.after.multiplier=1;
+    assert(!pvclock_reference_resume(&a,&resumed));
+    resumed=b;resumed.before.flags=3;
+    assert(!pvclock_reference_resume(&a,&resumed));
+    assert(!pvclock_reference_resume(&b,&a));
+    /* Exact endpoint values from the retained four-CPU pause failure. */
+    pvclock_reference_t captured_before={
+        .before={.tsc=14636820168,.ns=5083412324,.version=28,.multiplier=3289650196,
+                 .shift=-1,.flags=PVCLOCK_FLAG_STABLE},
+        .after={.tsc=14636970562,.ns=5083469919,.version=28,.multiplier=3289650196,
+                .shift=-1,.flags=PVCLOCK_FLAG_STABLE},
+        .ticks=430379988,.ns=4303799880,.period_fs=10000000,.mode=1,.valid=true};
+    pvclock_reference_t captured_after={
+        .before={.tsc=14790055084,.ns=5096162679,.version=30,.multiplier=3289650196,
+                 .shift=-1,.flags=PVCLOCK_FLAG_STABLE},
+        .after={.tsc=14790251830,.ns=5096238026,.version=30,.multiplier=3289650196,
+                .shift=-1,.flags=PVCLOCK_FLAG_STABLE},
+        .ticks=431629507,.ns=4316295070,.period_fs=10000000,.mode=1,.valid=true};
+    assert(!pvclock_reference_drift(&captured_before,&captured_after));
+    assert(pvclock_reference_resume(&captured_before,&captured_after));
+    pvclock_reference_t impossible=captured_after;
+    impossible.before.ns+=100000000;impossible.after.ns+=100000000;
+    assert(!pvclock_reference_resume(&captured_before,&impossible));
+    impossible=captured_after;impossible.ns+=100000000;impossible.ticks+=10000000;
+    assert(!pvclock_reference_resume(&captured_before,&impossible));
     assert(pvclock_reference_offset_at(&a,2000000,&lo,&hi) && lo==-10110 && hi==10110);
     assert(!pvclock_reference_offset_at(&a,0,&lo,&hi));
     pvclock_reference_t later=point(1001000000);

@@ -67,6 +67,8 @@ SUBJECTS['calibration-local-order'] = SUBJECTS['calibration']
 SUBJECTS['marker-attribution'] = ['scripts/irq-latency-marker-attribution-host.c', *SUBJECTS['heap-controller'][1:]]
 SUBJECTS['heap-operation'] = ['scripts/irq-latency-heap-operation-host.c', *SUBJECTS['heap-controller'][1:]]
 SUBJECTS['mandatory-controller'] = SUBJECTS['controller']
+SUBJECTS['transfer-controller'] = SUBJECTS['controller']
+SUBJECTS['transfer-activation'] = SUBJECTS['activation-report']
 SUBJECTS['tlb-proof-controller'] = ['scripts/tlb-proof-controller-host.c', *SUBJECTS['controller'][1:],
     'kernel/src/memory/tlb_proof.c']
 SUBJECTS['activation-envelope'] = ['scripts/irq-latency-activation-envelope-host.c', *SUBJECTS['controller'][1:]]
@@ -117,6 +119,8 @@ EXPECTED = {
 }
 EXPECTED['interior-controller'] = EXPECTED['controller']
 EXPECTED['mandatory-controller'] = EXPECTED['controller']
+EXPECTED['transfer-controller'] = EXPECTED['controller']
+EXPECTED['transfer-activation'] = EXPECTED['activation-report']
 EXPECTED['tlb-proof-controller'] = 'TLB actual emitter/controller: PASS capture_wait_copy_in_outer_maximum=1 exact_flags=1\n'
 EXPECTED['activation-envelope'] = 'EARLY_WITNESS [110,300,1,1,0,18446744071562072064,32,3,0,0,1,0,0,0,40,110,0,300,0,0,1,0,0,4294967295,0,40,0,0,0]\n'
 EXPECTED['heap-controller'] = ('IRQ latency actual-C heap controller identity and ownership: PASS minimum_only=1\n'
@@ -142,6 +146,20 @@ MODES = {
     'asan': ['-fsanitize=address', '-fno-omit-frame-pointer'],
 }
 
+if __import__('runqueue_current').enabled():
+    SUBJECTS['cpu-coverage']=['scripts/per-cpu-runqueue-coverage-host.c']
+    SUBJECTS['coverage-admission']=['scripts/per-cpu-runqueue-admission-host.c']
+
+
+def expected_summary(subject):
+    value=EXPECTED[subject]
+    if subject=='coverage-admission' and __import__('task_state_current').enabled():
+        value=value.replace('cases=26','cases=28').replace('privileged_boundaries=HOSTED\n',
+            'privileged_boundaries=HOSTED registry_boundary=HOSTED state_boundary=HOSTED\n')
+        if __import__('runqueue_current').enabled():
+            value=value.replace('state_boundary=HOSTED\n','state_boundary=HOSTED queue_boundary=HOSTED\n')
+    return value
+
 
 def subject_flags(subject):
     if subject=='spinlock-release':
@@ -150,9 +168,13 @@ def subject_flags(subject):
         return ['-DIRQ_LATENCY_HOSTED_CLOCK=1','-DHOBBYOS_IRQ_LATENCY=1','-DHOBBYOS_DEBUG_ASSERT=1','-ffunction-sections','-fdata-sections','-Wl,--gc-sections']
     if subject in ('cpu-coverage','stack-coverage','coverage-admission'):
         return ['-DHOBBYOS_SELFTEST=1','-DHOBBYOS_IRQ_LATENCY=1',
+                *(['-DHOBBYOS_TASK_STATE_ADAPTER=1','-DHOBBYOS_REGISTRY_ACCOUNTING_ADAPTER=1']
+                  if subject in ('cpu-coverage','coverage-admission') and __import__('task_state_current').enabled() else []),
                 '-ffunction-sections','-fdata-sections','-Wl,--gc-sections']
     if subject=='tlb-proof-controller':
         return [*subject_flags('controller'),'-DHOBBYOS_SELFTEST=1','-DHOBBYOS_DEBUG_ASSERT=0']
+    if subject=='transfer-activation':
+        return [*subject_flags('activation-report'),'-DHOBBYOS_SERIAL_PROOF_DIAGNOSTIC=1']
     if subject=='activation-report':
         return ['-DHOBBYOS_SELFTEST=1','-DHOBBYOS_IRQ_LATENCY=1','-DHOBBYOS_IRQ_ENTRY_DIAGNOSTIC=1',
                 '-DHOBBYOS_IRQ_LOCAL_TSC_ORDER=1','-DHOBBYOS_IRQ_LATENCY_DETAILS=0',
@@ -169,6 +191,9 @@ def subject_flags(subject):
         return ['-DHOBBYOS_IRQ_LATENCY_DETAILS='+str(int(subject=='details-enabled'))]
     if subject == 'mandatory-controller':
         return [*subject_flags('controller'),'-DHOBBYOS_IRQ_LATENCY_DETAILS=0']
+    if subject == 'transfer-controller':
+        return [*subject_flags('mandatory-controller'),'-DHOBBYOS_SELFTEST=1',
+                '-DHOBBYOS_SERIAL_PROOF_DIAGNOSTIC=1']
     if subject == 'heap-operation':
         return [*subject_flags('heap-controller'),'-DHOBBYOS_SELFTEST=1','-DHOBBYOS_DEBUG_ASSERT=0']
     if subject == 'marker-attribution':
@@ -206,6 +231,7 @@ def subject_flags(subject):
         return ['-DIRQ_LATENCY_HOSTED_CLOCK=1', '-DHOBBYOS_IRQ_LATENCY=1']
     if subject in ('stress-admission', 'collector', 'terminal'):
         return ['-DHOBBYOS_SELFTEST=1', '-DHOBBYOS_IRQ_LATENCY=1',
+                *(['-pthread'] if subject=='stress-admission' else []),
                 '-ffunction-sections', '-fdata-sections', '-Wl,--gc-sections']
     return []
 
@@ -301,7 +327,10 @@ def finish_source():
 
 def scheduler_selector_source():
     import stack_current
-    return stack_current.functions((E.ROOT/'kernel/src/core/scheduler.c').read_text())['runqueue_take_next_locked']+'\n'
+    functions=stack_current.functions((E.ROOT/'kernel/src/core/scheduler.c').read_text())
+    names=('scheduler_task_reserved_locked','runqueue_preview_locked') if __import__('task_state_current').enabled() else ('runqueue_take_next_locked',)
+    if __import__('runqueue_current').enabled():names=('membership_for_class','scheduler_queue_first')
+    return '\n\n'.join(functions[name] for name in names)+'\n'
 
 
 def run(output):
@@ -325,7 +354,7 @@ def run(output):
                                 {'ASAN_OPTIONS': 'detect_leaks=1:abort_on_error=1',
                                  'UBSAN_OPTIONS': 'halt_on_error=1'})
             summary = (executed / 'stdout.log').read_text()
-            E.require(summary == EXPECTED[subject], 'latency hosted semantic result: ' + subject)
+            E.require(summary == expected_summary(subject), 'latency hosted semantic result: ' + subject)
             rows.append({'subject': subject, 'mode': mode,
                          'compile': compiled.relative_to(output).as_posix(),
                          'execute': executed.relative_to(output).as_posix(),
@@ -379,7 +408,7 @@ def verify(directory):
                     *SUBJECTS[subject], '-o', argv[-1]]
         E.require(argv == expected and executed['argv'] == [argv[-1]] and
                   compiled['build_input_sha256'] == executed['build_input_sha256'] == record['build_input_sha256'] and
-                  stdout == row['summary'] == EXPECTED[subject] and
+                  stdout == row['summary'] == expected_summary(subject) and
                   E.sha(directory / row['execute'] / 'stdout.log') == row['stdout_sha256'],
                   'latency actual compile/execution evidence differs')
     E.require(seen == {(s, m) for s in SUBJECTS for m in MODES},

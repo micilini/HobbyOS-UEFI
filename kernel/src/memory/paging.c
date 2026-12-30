@@ -6,6 +6,12 @@
 #include "boot_address.h"
 #include "bootstrap_tables.h"
 #include "image_walk.h"
+#include "image_snapshot_test.h"
+#include "../core/scheduler.h"
+#include "../core/preempt.h"
+#include "../smp/cpu_local.h"
+#include "../core/interrupts.h"
+#include "../core/interrupt_context.h"
 #include "stack_internal.h"
 #include "../libc/string.h"
 #include "../core/panic.h"
@@ -35,7 +41,7 @@ extern uint8_t bsp_stack_bottom[], bsp_stack_top[];
 
 PageTable *g_kernel_pml4 = NULL;
 static uint64_t g_kernel_root_physical;
-static spinlock_t g_paging_lock;
+static spinlock_t g_paging_lock = SPINLOCK_INITIALIZER(LOCK_CLASS_PAGING);
 static mapping_window_t g_owned_window;
 static ram_map_plan_t g_ram_plan;
 static ram_mtrr_inputs_t g_ram_mtrrs;
@@ -258,7 +264,7 @@ void paging_bootstrap_not_needed(void)
 }
 
 bool paging_bootstrap_create(const bootstrap_claim_t *claim, uint64_t generation,
-    uint64_t intended, const uint32_t *ids, unsigned count, uint64_t *root)
+    const smp_mask_t *intended, const uint32_t *ids, unsigned count, uint64_t *root)
 {
     IRQ_LATENCY_SCOPE(IRQ_PATH_MAPPING);
     if (!root || !paging_low_half_empty() || g_bootstrap_life.state!=BOOTSTRAP_NEW) return false;
@@ -300,7 +306,7 @@ bool paging_bootstrap_create(const bootstrap_claim_t *claim, uint64_t generation
     int n=ksnprintf(line,sizeof(line),
         "[AP_ROOT] CREATED generation=%llu root=%016llx main=%016llx intended=%016llx trampoline=%016llx private=4 low_pages=1 verified=1\n",
         (unsigned long long)generation,(unsigned long long)*root,(unsigned long long)g_kernel_root_physical,
-        (unsigned long long)intended,(unsigned long long)claim->physical);
+        (unsigned long long)intended->words[0],(unsigned long long)claim->physical);
     if (n<=0 || (size_t)n>=sizeof(line)) kpanic("Bootstrap record overflow");
     serial_write_all(line); return true;
 }
@@ -309,6 +315,8 @@ bool paging_bootstrap_start(unsigned slot, uint32_t id, uint64_t generation)
 { return bootstrap_lifetime_start(&g_bootstrap_life,slot,id,generation); }
 bool paging_bootstrap_retry(unsigned slot, uint32_t id, uint64_t generation)
 { return bootstrap_lifetime_retry(&g_bootstrap_life,slot,id,generation); }
+bootstrap_followup_t paging_bootstrap_followup(unsigned slot, uint32_t id, uint64_t generation)
+{ return bootstrap_lifetime_followup(&g_bootstrap_life,slot,id,generation); }
 
 bool paging_bootstrap_handoff_ready(const bootstrap_departure_t *d)
 {
@@ -381,7 +389,7 @@ bool paging_bootstrap_retire(volatile uint64_t *trampoline_root)
     int n=ksnprintf(line,sizeof(line),
         "[AP_ROOT] RETIRED generation=%llu root=%016llx intended=%016llx private=0 freed=%llu free_before=%llu free_after=%llu observer_live=0\n",
         (unsigned long long)g_bootstrap_life.generation,(unsigned long long)g_bootstrap_life.root,
-        (unsigned long long)g_bootstrap_life.intended,(unsigned long long)g_bootstrap_freed,
+        (unsigned long long)g_bootstrap_life.intended.words[0],(unsigned long long)g_bootstrap_freed,
         (unsigned long long)g_bootstrap_free_before,(unsigned long long)g_bootstrap_free_after);
     if (n<=0 || (size_t)n>=sizeof(line)) kpanic("Bootstrap retirement record overflow");
     serial_write_all(line); return true;
@@ -395,7 +403,7 @@ bool paging_boot_requirements(paging_boot_requirements_t *out)
 
 void init_paging(uint64_t fb_base, uint64_t fb_size)
 {
-    spinlock_init(&g_paging_lock);
+    spinlock_init_named(&g_paging_lock, LOCK_CLASS_PAGING);
     uint64_t flags, stack;
     struct { uint16_t limit; uint64_t base; } __attribute__((packed)) gdtr, idtr;
     __asm__ volatile("pushfq; popq %0; mov %%rsp,%1; sgdt %2; sidt %3"
@@ -627,7 +635,7 @@ static bool fixture_table(uint64_t frame)
 static bool fixture_frame(uint64_t frame)
 {
     return frame && !(frame & 4095) && frame < physical_allocation_ceiling() &&
-        frame < pmm_get_total_memory() && !pmm_is_frame_free(frame) &&
+        frame < pmm_physical_span() && !pmm_is_frame_free(frame) &&
         !image_permissions_overlaps(&g_image_permissions,frame,PAGE_SIZE);
 }
 
@@ -1043,7 +1051,7 @@ bool paging_owned_install(uint64_t first, uint64_t physical, uint64_t pages, uin
         !paging_owned_extent_allowed(physical,pages*PAGE_SIZE)) return false;
     irq_flags_t flags = spin_lock_irqsave(&g_paging_lock);
     __atomic_add_fetch(&g_image_mapping_epoch,1,__ATOMIC_ACQ_REL);
-    bool ok = mapping_window_install(&g_owned_window, first, physical, pages, attributes) == MAPPING_OK;
+    bool ok = mapping_window_install_fresh(&g_owned_window, first, physical, pages, attributes) == MAPPING_OK;
 #if HOBBYOS_DEBUG_ASSERT || defined(HOBBYOS_SELFTEST)
     if (ok) ++g_observer_epoch;
 #endif
@@ -1059,13 +1067,23 @@ typedef struct { image_leaf_consumer_t consume; image_owner_consumer_t owners; v
 static const PageTable *image_main_table(void *context,uint64_t frame,unsigned level)
 {
     (void)context;
+#ifdef HOBBYOS_SELFTEST
+    if (level==4) image_snapshot_test_checkpoint();
+#endif
     for (unsigned i=0;i<g_boot_build.count;++i)
         if (g_boot_build.tables[i].table.physical==frame)
             return g_boot_build.tables[i].level==level ? g_boot_build.tables[i].table.cpu : NULL;
 #ifdef HOBBYOS_SELFTEST
+    /* Only this bounded registry lookup excludes publication. The registered
+     * tables live for the boot; the returned pointer needs no held lock. */
+    irq_flags_t flags=spin_lock_irqsave(&g_paging_lock);
+    const PageTable *pointer=NULL;
     for (unsigned i=0;i<g_tlb_fixture_tables;++i)
-        if (g_tlb_fixture_structure[i]==frame)
-            return g_tlb_fixture_levels[i]==level ? table_pointer(frame) : NULL;
+        if (g_tlb_fixture_structure[i]==frame) {
+            pointer=g_tlb_fixture_levels[i]==level ? table_pointer(frame) : NULL;break;
+        }
+    spin_unlock_irqrestore(&g_paging_lock,flags);
+    return pointer;
 #endif
     return NULL;
 }
@@ -1081,32 +1099,87 @@ static bool image_consume_owner(void *context,const stack_owner_view_t *owner)
     return !reader->owners || reader->owners(reader->context,owner);
 }
 
-bool paging_image_snapshot_owners(image_walk_result_t *out,image_leaf_consumer_t consume,
-                                 image_owner_consumer_t owners,void *context)
+image_snapshot_status_t paging_image_observe(image_walk_result_t *out,image_leaf_consumer_t consume,
+    image_owner_consumer_t owners,void *context,image_snapshot_diagnostic_t *d)
 {
     static image_walk_workspace_t workspace;
     static uint32_t owner;
     uint32_t free=0;
-    if (!out || !g_boot_build.activated || !image_permissions_verify(&g_image_permissions,&g_physical_contract) ||
-        !__atomic_compare_exchange_n(&owner,&free,1,false,__ATOMIC_ACQUIRE,__ATOMIC_RELAXED)) return false;
+    if (!d) return IMAGE_SNAPSHOT_INVALID;
+    *d=(image_snapshot_diagnostic_t){.slot=UINT32_MAX,.other_slot=UINT32_MAX,
+        .expected_root=g_kernel_root_physical,.status=IMAGE_SNAPSHOT_INVALID,
+        .stage=IMAGE_STAGE_INPUT,.reason=IMAGE_REASON_ARGUMENT};
+    if (!out) return d->status;
+    if (!g_boot_build.activated) {d->reason=IMAGE_REASON_NOT_READY;return d->status;}
+    if (!image_permissions_verify(&g_image_permissions,&g_physical_contract)) {
+        d->status=IMAGE_SNAPSHOT_VIOLATION;d->reason=IMAGE_REASON_PERMISSIONS;return d->status;
+    }
+    if (!__atomic_compare_exchange_n(&owner,&free,1,false,__ATOMIC_ACQUIRE,__ATOMIC_RELAXED)) {
+        d->status=IMAGE_SNAPSHOT_TRANSIENT;d->stage=IMAGE_STAGE_WORKSPACE;d->reason=IMAGE_REASON_BUSY;return d->status;
+    }
     uint64_t before=__atomic_load_n(&g_image_mapping_epoch,__ATOMIC_ACQUIRE),root;
     __asm__ volatile("mov %%cr3,%0" : "=r"(root));
     image_reader_context_t reader={consume,owners,context};
     image_walk_inputs_t in={.permissions=&g_image_permissions,.ram=&g_ram_plan,.stacks=kernel_stack_layout(),
-        .table=image_main_table,.consume=image_consume,.owner_consume=image_consume_owner,.context=&reader};
+        .table=image_main_table,.consume=consume ? image_consume : NULL,
+        .owner_consume=owners ? image_consume_owner : NULL,.context=&reader};
 #ifdef HOBBYOS_SELFTEST
     for (unsigned i=0;i<TLB_FIXTURE_WINDOWS;++i) in.scratch[i]=(ram_extent_t){
         TLB_FIXTURE_BASE+i*TLB_FIXTURE_STRIDE,TLB_FIXTURE_BASE+i*TLB_FIXTURE_STRIDE+TLB_FIXTURE_PAGES*4096};
 #endif
     image_walk_result_t result;
-    bool ok=!(before&1) && root==g_kernel_root_physical && image_walk_main(&in,root,&workspace,&result) &&
-        before==__atomic_load_n(&g_image_mapping_epoch,__ATOMIC_ACQUIRE);
-    if (ok) *out=result;
-    __atomic_store_n(&owner,0,__ATOMIC_RELEASE);return ok;
+    if (root!=g_kernel_root_physical) {
+        d->status=IMAGE_SNAPSHOT_VIOLATION;d->stage=IMAGE_STAGE_ROOT;d->reason=IMAGE_REASON_ROOT;
+    } else if (before&1) {
+        d->status=IMAGE_SNAPSHOT_TRANSIENT;d->reason=d->consistency=IMAGE_REASON_EPOCH_ACTIVE;
+    } else {
+        (void)image_walk_observe(&in,root,&workspace,&result,d);
+    }
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    d->root=root;d->expected_root=g_kernel_root_physical;d->epoch_before=before;
+    d->epoch_after=__atomic_load_n(&g_image_mapping_epoch,__ATOMIC_RELAXED);
+    if (before!=d->epoch_after && (d->status==IMAGE_SNAPSHOT_OK ||
+        (d->status==IMAGE_SNAPSHOT_VIOLATION && d->epoch_sensitive))) {
+        if (d->status==IMAGE_SNAPSHOT_OK) {d->stage=IMAGE_STAGE_FINAL;d->reason=IMAGE_REASON_EPOCH_CHANGED;}
+        d->status=IMAGE_SNAPSHOT_TRANSIENT;d->consistency=IMAGE_REASON_EPOCH_CHANGED;
+    }
+    if (d->status==IMAGE_SNAPSHOT_OK) *out=result;
+    __atomic_store_n(&owner,0,__ATOMIC_RELEASE);return d->status;
+}
+
+bool paging_image_snapshot_owners(image_walk_result_t *out,image_leaf_consumer_t consume,
+                                 image_owner_consumer_t owners,void *context)
+{
+    image_snapshot_diagnostic_t diagnostic;
+    return paging_image_observe(out,consume,owners,context,&diagnostic)==IMAGE_SNAPSHOT_OK;
 }
 
 bool paging_image_snapshot(image_walk_result_t *out,image_leaf_consumer_t consume,void *context)
 { return paging_image_snapshot_owners(out,consume,NULL,context); }
+
+static image_snapshot_status_t image_attempt(void *context,image_walk_result_t *out,image_snapshot_diagnostic_t *d)
+{ (void)context;return paging_image_observe(out,NULL,NULL,NULL,d); }
+
+static bool image_progress(void *context)
+{
+    (void)context;
+    /* DEVICES executes on the BSP bootstrap/idle stack, which cannot block
+     * on a wait object but can voluntarily schedule after its handoff. */
+    if (!irq_is_enabled() || preempt_count() || !scheduler_is_started()) return false;
+    irq_flags_t flags=irq_save();
+    cpu_slot_t slot;interrupt_cpu_snapshot_t irq;
+    scheduler_preemption_snapshot_t scheduler;
+    bool eligible=cpu_local_current_slot(&slot) && !cpu_local_self_raw()->exception_depth &&
+        interrupt_context_snapshot(slot,&irq) && !irq.depth && !irq.preempt_epilogue &&
+        scheduler_preemption_snapshot(slot,&scheduler) && scheduler.handoff_complete;
+    irq_restore(flags);
+    if (!eligible) return false;
+    /* The workspace is released and no local pointer survives restoration. */
+    schedule_voluntary();return true;
+}
+
+image_snapshot_status_t paging_image_collect(image_walk_result_t *out,image_snapshot_report_t *report)
+{ return image_snapshot_bounded(out,report,image_attempt,image_progress,NULL); }
 
 const image_permissions_t *paging_image_plan(void)
 { return g_boot_build.activated ? &g_image_permissions : NULL; }
@@ -1189,8 +1262,24 @@ bool paging_image_target(uint64_t linked,uint64_t bytes,image_role_t role,
 bool paging_image_boot_check(const char *stage)
 {
     image_walk_result_t snapshot;
-    if (!stage || !paging_image_snapshot(&snapshot,NULL,NULL)) return false;
-    char line[384];
+    image_snapshot_report_t report;
+    if (!stage) return false;
+    image_snapshot_status_t status=paging_image_collect(&snapshot,&report);
+    char line[896];
+    if (status!=IMAGE_SNAPSHOT_OK || report.attempts>1) {
+        const image_snapshot_diagnostic_t *d=&report.first;
+        int length=ksnprintf(line,sizeof(line),
+            "[IMAGE_PROTECTION] OBSERVATION stage=%s status=%u attempts=%u budget=%u first_status=%u scan_stage=%u reason=%u consistency=%u root=%016llx expected=%016llx epoch_before=%llu epoch_after=%llu slot=%u other_slot=%u generation=%llu sequence_before=%llu sequence_after=%llu other_generation=%llu other_sequence_before=%llu other_sequence_after=%llu level=%u address=%016llx physical=%016llx flags=%016llx last_reason=%u\n",
+            stage,status,report.attempts,IMAGE_SNAPSHOT_ATTEMPTS,d->status,d->stage,d->reason,d->consistency,
+            (unsigned long long)d->root,(unsigned long long)d->expected_root,
+            (unsigned long long)d->epoch_before,(unsigned long long)d->epoch_after,d->slot,d->other_slot,
+            (unsigned long long)d->generation,(unsigned long long)d->sequence_before,(unsigned long long)d->sequence_after,
+            (unsigned long long)d->other_generation,(unsigned long long)d->other_sequence_before,(unsigned long long)d->other_sequence_after,
+            d->level,(unsigned long long)d->address,(unsigned long long)d->physical,(unsigned long long)d->flags,report.last.reason);
+        if (length<=0 || (size_t)length>=sizeof(line)) return false;
+        serial_write_all(line);
+    }
+    if (status!=IMAGE_SNAPSHOT_OK) return false;
     int n=ksnprintf(line,sizeof(line),
         "[IMAGE_PROTECTION] SCAN stage=%s root=%016llx tables=%llu leaves=%llu bytes=%llu image_bytes=%llu direct_bytes=%llu managed_bytes=%llu scratch_bytes=%llu rwx_bytes=%llu nx=%u status=PASS\n",
         stage,(unsigned long long)snapshot.root,(unsigned long long)snapshot.tables,(unsigned long long)snapshot.leaves,

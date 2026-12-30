@@ -101,6 +101,9 @@ def verify_manifest(value, expected_digest, root=ROOT, harness=False):
 
 def verify_candidate(candidate, receipt, root=ROOT):
     require(candidate.get('schema') == 2 and receipt.get('schema') == 2, 'frozen candidate receipt schema')
+    import concurrency_current as functional
+    if functional.enabled():
+        root = functional.tested_source_root(candidate, root)
     verify_manifest(candidate['build_inputs'], candidate['source_sha256'], root)
     require(candidate['source_sha256'] == receipt['build_input_sha256'], 'candidate/build source binding')
     require(identity(candidate['harness_inputs']) == candidate['harness_sha256'], 'harness manifest digest')

@@ -2,6 +2,8 @@
 #include "mmio_mapping.h"
 #include "firmware_mapping.h"
 #include "mapping_core.h"
+#include "cache_alias_history.h"
+#include "ram_map_plan.h"
 #include "physical_internal.h"
 #include "boot_address.h"
 #include "kernel_tlb.h"
@@ -22,13 +24,40 @@ typedef struct {
 static owned_view_t g_views[OWNED_MAPPING_CAPACITY];
 static uint8_t g_window_bits[MAPPING_WINDOW_PAGES / 8];
 static Bitmap g_window_bitmap = {g_window_bits, sizeof(g_window_bits), MAPPING_WINDOW_PAGES};
-static spinlock_t g_view_lock;
+static spinlock_t g_view_lock = SPINLOCK_INITIALIZER(LOCK_CLASS_MAPPINGS);
 static uint32_t g_admission;
 static uint64_t g_generation;
 static bool g_bootstrap_closed;
+static cache_alias_history_t g_cache_history;
+static mapping_status_t enter(irq_flags_t *saved);
+static void leave(irq_flags_t saved);
 #ifdef HOBBYOS_SELFTEST
 #include "mapping_probe.h"
+#include "cache_observation.h"
 static mapping_handle_t g_probe_reservation;
+static cache_observation_t g_cache_observations[CACHE_OBSERVATION_CAPACITY];
+static uint32_t g_cache_observation_count;
+static bool g_cache_observation_overflow;
+static cache_observation_t g_cache_current;
+bool owned_cache_observation_count(uint32_t *count)
+{
+    if (!count || __atomic_load_n(&g_cache_observation_overflow, __ATOMIC_ACQUIRE)) return false;
+    *count = __atomic_load_n(&g_cache_observation_count, __ATOMIC_ACQUIRE);
+    return true;
+}
+bool owned_cache_observation_copy(uint32_t index, cache_observation_t *out)
+{
+    uint32_t count;
+    if (!out || !owned_cache_observation_count(&count) || index >= count) return false;
+    *out = g_cache_observations[index];
+    return true;
+}
+static void observe_cache_result(const cpu_request_result_t *result)
+{
+    if (!g_cache_current.cache_requests) g_cache_current.cache_first = result->generation;
+    g_cache_current.cache_last = result->generation;
+    ++g_cache_current.cache_requests;
+}
 bool owned_mapping_sample(unsigned slot, mapping_view_sample_t *out)
 {
     IRQ_LATENCY_SCOPE(IRQ_PATH_MAPPING);
@@ -38,6 +67,24 @@ bool owned_mapping_sample(unsigned slot, mapping_view_sample_t *out)
     bool ok = v->state != VIEW_FREE;
     if (ok) *out = (mapping_view_sample_t){v->view,v->flags,v->source,v->origin,v->state};
     spin_unlock_irqrestore(&g_view_lock, flags); return ok;
+}
+bool owned_mapping_probe_cache_quarantine(mapping_handle_t handle)
+{
+    irq_flags_t saved;
+    if (enter(&saved) != MAPPING_OK) return false;
+    irq_flags_t flags = spin_lock_irqsave(&g_view_lock);
+    bool valid = handle.slot < OWNED_MAPPING_CAPACITY && handle.domain == 1 &&
+        handle.generation && g_probe_reservation.generation == handle.generation &&
+        g_probe_reservation.slot == handle.slot;
+    if (valid) {
+        owned_view_t *v = &g_views[handle.slot];
+        valid = v->state == VIEW_LIVE && v->view.handle.generation == handle.generation &&
+            !v->origin && v->cache == CACHE_WRITE_BACK;
+        if (valid) v->state = VIEW_QUARANTINED;
+    }
+    spin_unlock_irqrestore(&g_view_lock, flags);
+    leave(saved);
+    return valid;
 }
 #endif
 
@@ -62,21 +109,62 @@ static void leave(irq_flags_t saved)
 void owned_mapping_close_bootstrap(void)
 { __atomic_store_n(&g_bootstrap_closed, true, __ATOMIC_RELEASE); }
 
-static bool flush(uint64_t first, uint64_t bytes)
+bool owned_mapping_seal_cache_history(void)
 {
-    return g_bootstrap_closed ? kernel_mapping_invalidate(first, bytes).status == CPU_REQUEST_OK :
-                               kernel_tlb_bootstrap_invalidate(first, bytes);
+    if (!g_bootstrap_closed || g_admission || irq_is_enabled()) return false;
+    bool direct = g_physical_contract.direct_map && g_physical_contract.direct_map->ready;
+    if (!g_physical_contract.identity_retired || !direct || !paging_low_half_empty()) return false;
+    bool ready = cpu_cache_bootstrap_seal();
+    return cache_alias_seal(&g_cache_history, true, direct, ready, ready);
 }
-static bool writeback(void)
+
+static bool flush(uint64_t first, uint64_t bytes, uint64_t *generation)
 {
-    return g_bootstrap_closed ? kernel_cache_writeback().status == CPU_REQUEST_OK :
-                               kernel_cache_bootstrap_writeback();
+    if (!g_bootstrap_closed) return kernel_tlb_bootstrap_invalidate(first, bytes);
+    cpu_request_result_t result = kernel_mapping_invalidate(first, bytes);
+    if (generation) *generation = result.generation;
+    return result.status == CPU_REQUEST_OK;
 }
 static bool overlap(uint64_t first, uint64_t bytes, const mapping_range_t *r)
 { return first < r->first + r->pages * PAGE_SIZE && r->first < first + bytes; }
 
+static bool maintain(const mapping_range_t *range, uint64_t virtual_first,
+                     const cache_alias_plan_t *plan, bool keep_wb)
+{
+    if (plan->method == CACHE_PLAN_NONE) return true;
+    uint64_t generation = 1;
+    if (!g_bootstrap_closed) {
+        if (!kernel_cache_bootstrap_writeback()) return false;
+    } else if (plan->method == CACHE_PLAN_RANGE) {
+        uint32_t cursor = 0;
+        cache_alias_extent_t r;
+        while (cache_alias_next(&g_cache_history, range->first, range->pages * PAGE_SIZE, &cursor, &r)) {
+            cpu_request_result_t result = kernel_cache_range(
+                virtual_first + r.first - range->first, r.end - r.first, r.first);
+#ifdef HOBBYOS_SELFTEST
+            observe_cache_result(&result);
+#endif
+            if (result.status != CPU_REQUEST_OK) return false;
+            generation = result.generation;
+        }
+    } else {
+        cpu_request_result_t result = kernel_cache_writeback();
+#ifdef HOBBYOS_SELFTEST
+        observe_cache_result(&result);
+#endif
+        if (result.status != CPU_REQUEST_OK) return false;
+        generation = result.generation;
+    }
+    bool conservative;
+    /* Only the transitioning interval can be forgotten, never other live WB
+     * mappings touched incidentally by a global fallback. A WB target can refill. */
+    return keep_wb || cache_alias_clean(&g_cache_history, range->first,
+        range->pages * PAGE_SIZE, generation, &conservative);
+}
+
 static mapping_status_t acquire(uint64_t physical, size_t bytes, uint64_t attributes,
-    cache_attribute_t cache, mmio_origin_kind_t origin, uint64_t source, mapping_view_t *out)
+    cache_attribute_t cache, mmio_origin_kind_t origin, uint64_t source,
+    bool firmware_history, mapping_view_t *out)
 {
     IRQ_LATENCY_SCOPE(IRQ_PATH_MAPPING);
     mapping_range_t range;
@@ -89,6 +177,8 @@ static mapping_status_t acquire(uint64_t physical, size_t bytes, uint64_t attrib
     irq_flags_t saved;
     mapping_status_t status = enter(&saved);
     if (status != MAPPING_OK) return status;
+    cpu_cache_capability_t capability = cpu_cache_common();
+    cache_alias_plan_t plan = {0};
     irq_flags_t locked = spin_lock_irqsave(&g_view_lock);
     unsigned slot = OWNED_MAPPING_CAPACITY;
     for (unsigned i = 0; i < OWNED_MAPPING_CAPACITY; ++i) {
@@ -101,6 +191,18 @@ static mapping_status_t acquire(uint64_t physical, size_t bytes, uint64_t attrib
     size_t first = 0;
     if (status == MAPPING_OK && (slot == OWNED_MAPPING_CAPACITY || g_generation == UINT64_MAX ||
         !bitmap_find_zero_run(&g_window_bitmap, 0, range.pages, &first, NULL))) status = MAPPING_EXHAUSTED;
+    /* Permanent direct-map RAM is excluded by MMIO provenance. Every WB alias
+     * eligible for a later device transition, including RO firmware and the
+     * framebuffer reference, must be tracked before any translation changes. */
+    /* Firmware can span both RAM and reserved descriptors. Track its complete
+     * interval conservatively: rejecting the whole interval as MMIO does not
+     * prove that every subinterval is excluded from future device provenance. */
+    if (status == MAPPING_OK && cache == CACHE_WRITE_BACK &&
+        (firmware_history || physical_device_extent_allowed(range.first, range.pages * PAGE_SIZE)) &&
+        !cache_alias_mark(&g_cache_history, range.first, range.pages * PAGE_SIZE))
+        status = MAPPING_EXHAUSTED;
+    if (status == MAPPING_OK && origin && !cache_alias_plan(&g_cache_history,
+        range.first, range.pages * PAGE_SIZE, &capability, &plan)) status = MAPPING_INVALID;
     if (status == MAPPING_OK) {
         (void)bitmap_set_range(&g_window_bitmap, first, range.pages);
         g_views[slot] = (owned_view_t){
@@ -110,19 +212,49 @@ static mapping_status_t acquire(uint64_t physical, size_t bytes, uint64_t attrib
     }
     spin_unlock_irqrestore(&g_view_lock, locked);
     if (status != MAPPING_OK) { leave(saved); return status; }
-    /* No pointer has escaped. All CPU users of a prior device alias must be
-     * absent by the discovery/first-adoption contract. Translation completion
-     * precedes new cache selection; cache completion precedes publication. */
-    if (origin && (!paging_owned_withdraw_identity(range.first, range.pages * PAGE_SIZE) ||
-                   !flush(range.first, range.pages * PAGE_SIZE))) status = MAPPING_QUARANTINED;
+#ifdef HOBBYOS_SELFTEST
+    g_cache_current = (cache_observation_t){.view=g_views[slot].view, .plan=plan,
+        .virtual_first=DEVICE_WINDOW_BASE+first*PAGE_SIZE, .physical_first=range.first,
+        .pages=range.pages, .origin=origin, .selection=cache, .sealed=g_cache_history.sealed};
+#endif
+    uint64_t retired_generation = 0, installed_generation = 0;
+    /* The seal follows the all-CPU boot barrier on the identity-free root.
+     * Window parents are permanent; installation rejects every nonzero leaf.
+     * The bitmap exposes only never-used VAs or VAs whose removal completed on
+     * every CPU. Failed removals retain their bits/owner forever. Thus this is
+     * exclusively P=0 -> P=1, for which x86 needs no new invalidation (Intel
+     * SDM 3A 5.10.4.3, including its prior P=1 -> P=0 proviso).
+     * Keep the conservative protocol before that seal. No pointer escapes
+     * until cache maintenance, when required by physical history, completes. */
+    bool fresh = g_bootstrap_closed && g_cache_history.sealed;
+    if (fresh && !paging_low_half_empty()) status = MAPPING_QUARANTINED;
+    if (!fresh && origin && (!paging_owned_withdraw_identity(range.first, range.pages * PAGE_SIZE) ||
+                   !flush(range.first, range.pages * PAGE_SIZE, &retired_generation))) status = MAPPING_QUARANTINED;
     if (status == MAPPING_OK && !paging_owned_install(first, range.first, range.pages, attributes))
         status = MAPPING_QUARANTINED;
-    if (status == MAPPING_OK && (!flush(DEVICE_WINDOW_BASE + first * PAGE_SIZE, range.pages * PAGE_SIZE) ||
-                               (origin && !writeback()))) status = MAPPING_QUARANTINED;
+    if (status == MAPPING_OK && ((!fresh && !flush(DEVICE_WINDOW_BASE + first * PAGE_SIZE, range.pages * PAGE_SIZE, &installed_generation)) ||
+        (origin && !maintain(&range, DEVICE_WINDOW_BASE + first * PAGE_SIZE, &plan,
+                             cache == CACHE_WRITE_BACK)))) status = MAPPING_QUARANTINED;
     locked = spin_lock_irqsave(&g_view_lock);
     g_views[slot].state = status == MAPPING_OK ? VIEW_LIVE : VIEW_QUARANTINED;
     if (status == MAPPING_OK) *out = g_views[slot].view;
     spin_unlock_irqrestore(&g_view_lock, locked);
+#ifdef HOBBYOS_SELFTEST
+    /* Serialized admission owns this append. Published records are immutable;
+     * printing happens only later, outside maintenance and IRQ callbacks. */
+    if (origin) {
+        g_cache_current.retired_generation = retired_generation;
+        g_cache_current.installed_generation = installed_generation;
+        g_cache_current.status = status;
+        uint32_t index = g_cache_observation_count;
+        if (index == CACHE_OBSERVATION_CAPACITY)
+            __atomic_store_n(&g_cache_observation_overflow, true, __ATOMIC_RELEASE);
+        else {
+            g_cache_observations[index] = g_cache_current;
+            __atomic_store_n(&g_cache_observation_count, index+1, __ATOMIC_RELEASE);
+        }
+    }
+#endif
     leave(saved);
     return status;
 }
@@ -138,7 +270,7 @@ mapping_status_t mmio_mapping_acquire(const mmio_origin_t *origin,
         !physical_device_extent_allowed(range.first, range.pages * PAGE_SIZE)) return MAPPING_INVALID;
     if (!mmio_origin_valid(origin)) return MAPPING_INVALID;
     return acquire(origin->physical, origin->bytes, PAGE_PRESENT | PAGE_RW | selection,
-                   cache, origin->kind, origin->source, out);
+                   cache, origin->kind, origin->source, false, out);
 }
 
 #if defined(HOBBYOS_SELFTEST) && defined(HOBBYOS_FRAMEBUFFER_REFERENCE)
@@ -146,7 +278,7 @@ mapping_status_t mmio_framebuffer_reference(const mmio_origin_t *origin, mapping
 {
     if (!origin || origin->kind!=MMIO_FRAMEBUFFER || !mmio_origin_valid(origin)) return MAPPING_INVALID;
     return acquire(origin->physical, origin->bytes, PAGE_PRESENT|PAGE_RW|PAGE_PAT,
-                   CACHE_WRITE_BACK, origin->kind, origin->source, out);
+                   CACHE_WRITE_BACK, origin->kind, origin->source, false, out);
 }
 #endif
 
@@ -155,7 +287,7 @@ mapping_status_t firmware_mapping_acquire(uint64_t physical, size_t bytes, mappi
     mapping_range_t range;
     if (!mapping_range_checked(physical, bytes, &range) ||
         !physical_provenance_range(range.first, range.pages * PAGE_SIZE, PHYSICAL_FIRMWARE)) return MAPPING_INVALID;
-    return acquire(physical, bytes, PAGE_PRESENT, CACHE_WRITE_BACK, 0, physical, out);
+    return acquire(physical, bytes, PAGE_PRESENT, CACHE_WRITE_BACK, 0, physical, true, out);
 }
 
 mapping_status_t owned_mapping_release(mapping_handle_t handle)
@@ -174,7 +306,7 @@ mapping_status_t owned_mapping_release(mapping_handle_t handle)
     spin_unlock_irqrestore(&g_view_lock, flags);
     if (status != MAPPING_OK) { leave(saved); return status; }
     if (!paging_owned_remove(view.first_page, view.range.first, view.range.pages, view.flags) ||
-        !flush(DEVICE_WINDOW_BASE + view.first_page * PAGE_SIZE, view.range.pages * PAGE_SIZE))
+        !flush(DEVICE_WINDOW_BASE + view.first_page * PAGE_SIZE, view.range.pages * PAGE_SIZE, NULL))
         status = MAPPING_QUARANTINED;
     flags = spin_lock_irqsave(&g_view_lock);
     if (status == MAPPING_OK) {
@@ -254,7 +386,7 @@ mapping_status_t owned_mapping_stress_buffer(const dma_buffer_t *buffer, mapping
         actual.handle.generation != buffer->handle.generation || actual.handle.slot != buffer->handle.slot ||
         address != buffer->device_address) return MAPPING_INVALID;
     return acquire(address, buffer->requested_bytes, PAGE_PRESENT|PAGE_RW,
-                   CACHE_WRITE_BACK, 0, address, out);
+                   CACHE_WRITE_BACK, 0, address, false, out);
 }
 
 mapping_status_t owned_mapping_test_buffer(const dma_buffer_t *buffer, mapping_view_t *out)
@@ -266,7 +398,7 @@ mapping_status_t owned_mapping_test_buffer(const dma_buffer_t *buffer, mapping_v
         address != buffer->device_address) return MAPPING_INVALID;
     mapping_view_t view;
     mapping_status_t status=acquire(address, buffer->requested_bytes, PAGE_PRESENT|PAGE_RW,
-                                    CACHE_WRITE_BACK, 0, address, &view);
+                                    CACHE_WRITE_BACK, 0, address, false, &view);
     if(status==MAPPING_OK) { g_probe_reservation=view.handle; *out=view; }
     return status;
 }

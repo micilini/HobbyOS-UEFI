@@ -13,14 +13,14 @@ uint64_t physical_allocation_ceiling(void) { return ceiling; }
 void serial_write_all(const char *text) { assert(text); }
 irq_flags_t spin_lock_irqsave(spinlock_t *lock)
 {
-    assert(lock==&g_pmm_lock && !lock->locked);
+    assert(lock==&g_pmm_lock && !lock->word);
     irq_flags_t saved=host_flags; host_flags &= ~UINT64_C(0x200);
-    lock->locked=1; locks++; return saved;
+    lock->word=SPINLOCK_HELD; locks++; return saved;
 }
 void spin_unlock_irqrestore(spinlock_t *lock, irq_flags_t saved)
 {
-    assert(lock==&g_pmm_lock && lock->locked && !(host_flags&0x200));
-    lock->locked=0; host_flags=saved; unlocks++;
+    assert(lock==&g_pmm_lock && lock->word && !(host_flags&0x200));
+    lock->word=0; host_flags=saved; unlocks++;
 }
 static void prepare(size_t bits, size_t limit, size_t minimum)
 {
@@ -45,7 +45,7 @@ static void allocate(size_t count, uint64_t expected_frame, bool single)
     irq_flags_t entry=host_flags;
     void *value=single?pmm_alloc_frame():pmm_alloc_contiguous_frames(count);
     assert((uintptr_t)value==expected_frame*PAGE_SIZE);
-    assert(host_flags==entry && locks==unlocks && !g_pmm_lock.locked);
+    assert(host_flags==entry && locks==unlocks && !g_pmm_lock.word);
     if (!expected_frame) {
         assert(g_free_frames==free_before && !memcmp(before,g_bitmap.buffer,g_bitmap.size));
     } else {

@@ -1,4 +1,6 @@
 #include "cpu.h"
+#include "../smp/cpu_local.h"
+#include "../core/panic.h"
 
 #include <stddef.h>
 
@@ -194,6 +196,8 @@ uint64_t cpu_read_msr(uint32_t msr)
 
 void cpu_write_msr(uint32_t msr, uint64_t value)
 {
+    if (!cpu_local_msr_write_allowed(msr))
+        kpanic("CPU local: unauthorized GS-base MSR write");
     uint32_t low = (uint32_t)value;
     uint32_t high = (uint32_t)(value >> 32);
 
@@ -233,6 +237,7 @@ bool cpu_read_msr_safe(uint32_t msr, uint64_t *out)
 
 bool cpu_write_msr_safe(uint32_t msr, uint64_t value)
 {
+    if (!cpu_local_msr_write_allowed(msr)) return false;
     uint32_t low = (uint32_t)value;
     uint32_t high = (uint32_t)(value >> 32);
     uint32_t completed = 0;

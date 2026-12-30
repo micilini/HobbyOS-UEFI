@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import validation_resources
+import lock_word
 import re
 import shutil
 import subprocess
@@ -162,7 +163,37 @@ def arm_commands(symbols, scenario, trigger_slot, lock_name):
     return commands
 
 
-def observer_commands(symbols, before_path, has_lock):
+def observer_offsets(symbols, layout=None):
+    """Current offsets come from the real C producer; None is historical only."""
+    if layout is None:
+        return SCHEDULER_CURRENT_OFFSET, TASK_ID_OFFSET, TASK_GENERATION_OFFSET
+    if (layout['schema'] != 6 or layout['snapshot_schema'] != 5 or
+            layout['maximum_cpus'] != MAX_CPUS or
+            symbols['g_scheduler_cpus']['size'] != layout['cpu']['size'] * MAX_CPUS):
+        raise ValueError('ASSERT_OBSERVER_LAYOUT_EXTENT')
+    result = []
+    for group, field in (('cpu', 'current'), ('task', 'id'),
+                         ('task', 'lifecycle_generation')):
+        offset, width = layout[group][field]
+        if width != 8 or offset < 0 or offset % 8 or offset + width > layout[group]['size']:
+            raise ValueError('ASSERT_OBSERVER_LAYOUT_FIELD')
+        result.append(offset)
+    return tuple(result)
+
+
+def compiled_observer_layout(elf, symbols):
+    if 'scheduler_runqueue_init' not in symbols:
+        return None
+    import task_state_codegen
+    import memory_evidence as evidence
+    layout = task_state_codegen.layout(False)
+    observer_offsets(symbols, layout)
+    return dict(schema=1, elf_sha256=sha256(elf), layout=layout,
+                build_input_sha256=evidence.identity(evidence.manifest()),
+                producer_sha256=sha256(SCRIPT_DIR / 'task-state-layout.c'))
+
+
+def observer_commands(symbols, before_path, has_lock, layout=None):
     state = symbols["g_assertion_test_state"]["address"]
     fixture = symbols["g_assertion_test_fixture"]
     scheduler = symbols["g_scheduler_cpus"]
@@ -172,12 +203,13 @@ def observer_commands(symbols, before_path, has_lock):
     fixture_start = fixture["address"]
     fixture_end = fixture_start + fixture["size"]
     slot_address = state_address(state, "observed_slot")
+    current_offset, id_offset, generation_offset = observer_offsets(symbols, layout)
     commands = [
         f"set $assert_slot = *(unsigned int*)0x{slot_address:x}",
         f"set $sched_stride = {scheduler_stride}",
         f"set $topology_stride = {topology_stride}",
         f"set $current = *(unsigned long long*)(0x{scheduler['address']:x} + "
-        "$assert_slot * $sched_stride + 8)",
+        f"$assert_slot * $sched_stride + {current_offset})",
         'printf "STATE_OBSERVED_SLOT=%u\\n", $assert_slot',
         f'printf "STATE_OBSERVED_CPU_ID=%u\\n", '
         f'*(unsigned int*)0x{state_address(state, "observed_cpu_id"):x}',
@@ -190,9 +222,9 @@ def observer_commands(symbols, before_path, has_lock):
         f'*(unsigned long long*)0x{state_address(state, "task_generation"):x}',
         'printf "SCHEDULER_CURRENT_PTR=0x%lx\\n", $current',
         f'printf "SCHEDULER_TASK_ID=%lu\\n", '
-        f'*(unsigned long long*)($current + {TASK_ID_OFFSET})',
+        f'*(unsigned long long*)($current + {id_offset})',
         f'printf "SCHEDULER_TASK_GENERATION=%lu\\n", '
-        f'*(unsigned long long*)($current + {TASK_GENERATION_OFFSET})',
+        f'*(unsigned long long*)($current + {generation_offset})',
         f"dump binary memory {before_path} "
         f"0x{fixture_start:x} 0x{fixture_end:x}",
     ]
@@ -211,19 +243,20 @@ def observer_commands(symbols, before_path, has_lock):
     return commands
 
 
-def context_observer_commands(symbols):
+def context_observer_commands(symbols, layout=None):
     state = symbols["g_assertion_test_state"]["address"]
     scheduler = symbols["g_scheduler_cpus"]
     topology = symbols["g_cpus"]
     scheduler_stride = scheduler["size"] // MAX_CPUS
     topology_stride = topology["size"] // MAX_CPUS
     slot_address = state_address(state, "context_slot")
+    current_offset, id_offset, generation_offset = observer_offsets(symbols, layout)
     return [
         f"set $context_slot = *(unsigned int*)0x{slot_address:x}",
         f"set $sched_stride = {scheduler_stride}",
         f"set $topology_stride = {topology_stride}",
         f"set $current = *(unsigned long long*)(0x{scheduler['address']:x} + "
-        "$context_slot * $sched_stride + 8)",
+        f"$context_slot * $sched_stride + {current_offset})",
         f'printf "CONTEXT_STATE_CPU_ID=%u\\n", '
         f'*(unsigned int*)0x{state_address(state, "context_cpu_id"):x}',
         f'printf "CONTEXT_STATE_SLOT=%u\\n", '
@@ -238,9 +271,9 @@ def context_observer_commands(symbols):
         f'*(unsigned int*)(0x{topology["address"]:x} + '
         "$context_slot * $topology_stride + 4)",
         f'printf "CONTEXT_SCHEDULER_TASK_ID=%lu\\n", '
-        f'*(unsigned long long*)($current + {TASK_ID_OFFSET})',
+        f'*(unsigned long long*)($current + {id_offset})',
         f'printf "CONTEXT_SCHEDULER_TASK_GENERATION=%lu\\n", '
-        f'*(unsigned long long*)($current + {TASK_GENERATION_OFFSET})',
+        f'*(unsigned long long*)($current + {generation_offset})',
         set_u32(state_address(state, "context_release"), 1),
         'printf "CONTEXT_RELEASED=1\\n"',
     ]
@@ -335,6 +368,10 @@ def main():
         parser.error("scheduler CPU array size is not divisible by max CPUs")
     if symbols["g_cpus"]["size"] % MAX_CPUS:
         parser.error("topology array size is not divisible by max CPUs")
+    layout_receipt = compiled_observer_layout(elf, symbols)
+    observer_layout = layout_receipt['layout'] if layout_receipt else None
+    if layout_receipt:
+        atomic_json(run_dir / 'observer-layout.json', layout_receipt)
 
     working_image = run_dir / "working.img"
     validation_resources.sparse_copy(image, working_image)
@@ -440,7 +477,7 @@ def main():
         before_path = run_dir / "fixture-before.bin"
         observer_text = panic_qemu.gdb_run(
             elf, gdb_path, observer_commands(
-                symbols, before_temporary, lock_name is not None),
+                symbols, before_temporary, lock_name is not None, observer_layout),
             run_dir / "gdb-observer.log")
         shutil.copy2(before_temporary, before_path)
         result["observer_release_monotonic"] = time.monotonic()
@@ -482,7 +519,7 @@ def main():
                     time.monotonic() + args.post_timeout, qmp):
                 raise RuntimeError("assertion context observation timeout")
             context_text = panic_qemu.gdb_run(
-                elf, gdb_path, context_observer_commands(symbols),
+                elf, gdb_path, context_observer_commands(symbols, observer_layout),
                 run_dir / "gdb-context-observer.log")
             context_observed = {
                 "state_cpu_id": marker_value(
@@ -634,7 +671,7 @@ def main():
             if args.scenario == "locked-bug":
                 semantic.extend([
                     state_after["lock_acquired"] == 1,
-                    state_after["lock_after"] == 1,
+                    lock_word.has_owner(state_after["lock_after"]),
                     "[ASSERT_TEST][LOCK_HELD] acquired=1" in transcript,
                 ])
         result["semantic_checks"] = semantic

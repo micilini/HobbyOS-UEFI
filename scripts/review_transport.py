@@ -9,17 +9,20 @@ import os
 from pathlib import Path
 import shutil
 import stat
+import tempfile
 import zipfile
 import zlib
 import memory_evidence as E
 
 CHUNK = 1024 * 1024
 MAX_FILE = 1024 * 1024 * 1024
-MAX_TOTAL = 16 * 1024 * 1024 * 1024
+LEGACY_MAX_TOTAL = 16 * 1024 * 1024 * 1024
+MAX_TOTAL = 32 * 1024 * 1024 * 1024
 MAX_FILES = 100000
 MAX_REFERENCES = 200000
 MAX_ARCHIVE_PAYLOAD = 2 * 1024 * 1024 * 1024
 WORKSPACE_RESERVE = 64 * 1024 * 1024
+INPUT_MODES = (0o444, 0o640, 0o644, 0o700, 0o755)
 LIMITATION = ('Offline replay checks original raw evidence and saved binary facts. '
              'Omitted full ELF/image binaries are neither executed nor rehashed offline.')
 
@@ -27,6 +30,42 @@ def regular(path):
     E.require(stat.S_ISREG(path.lstat().st_mode), 'transport nonregular input: '+str(path))
 
 def digest_bytes(data): return hashlib.sha256(data).hexdigest()
+
+def supported_input_mode(mode, destination, original_mode):
+    """Preserve literal group modes for native and historical source snapshots.
+
+    The section-layout producer also captures its linker script outside its
+    source subtree. Only that exact input role admits its non-executable mode.
+    Two retained consumer-history roles also contain original Python/shell
+    source modes. Admit those direct script children, not arbitrary payloads
+    or other preservation directories. The outer ZIP and object store remain
+    canonical. These source copies are
+    reconstructed inside the private review tree, never installed on the host.
+    """
+    if mode in INPUT_MODES:
+        return True
+    compiler_sources = {
+        'preservation/panic-production-ice-original/kernel/src/memory/image_walk.c': 0o664,
+        'preservation/panic-production-ice-original/kernel/src/memory/image_walk.h': 0o664,
+        'preservation/panic-production-ice-original/scripts/memory-current-regression.py': 0o664,
+        'preservation/panic-production-ice-original/scripts/test-panic-lock-contention.sh': 0o775,
+    }
+    if destination in compiler_sources:
+        return mode == original_mode == compiler_sources[destination]
+    parts = Path(destination).parts
+    native = parts[:3] == ('evidence', 'current-campaign', 'regression-attempts')
+    source_copy = len(parts) > 6 and 'source' in parts[4:-1]
+    linker_copy = (len(parts) == 7 and parts[3].endswith('-section-layout') and
+                   parts[4:] == ('evidence', 'input-inventory', 'link-current.ld') and
+                   mode == 0o664)
+    consumer_history = (len(parts) == 5 and
+                        parts[:2] == ('preservation', 'planning') and
+                        parts[2] in ('installed-consumer-history',
+                                     'installed-lock-progress-consumers') and
+                        parts[3] == 'scripts' and
+                        Path(parts[4]).suffix in ('.py', '.sh'))
+    return (mode in (0o664, 0o775) and mode == original_mode and
+            ((native and (source_copy or linker_copy)) or consumer_history))
 
 def local_binary_only(suffix, prefix, size, synthetic):
     binary=suffix.lower() in ('.elf','.img','.efi','.fd','.o') or prefix==b'\x7fELF'
@@ -67,8 +106,10 @@ class Store:
         source=Path(source);regular(source);E.safe(name)
         E.require(consumers and purpose,'transport object has no consuming validator/purpose')
         size=source.stat().st_size;E.require(size<=MAX_FILE,'transport file expansion limit')
+        permissions=stat.S_IMODE(source.stat().st_mode)
+        E.require(supported_input_mode(permissions,name,permissions),'transport input mode')
         row={'path':name,'size':size,'sha256':E.sha(source),
-             'os_permissions':0o755 if source.stat().st_mode&0o111 else 0o644,
+             'os_permissions':permissions,
              'purpose':purpose,'consumers':sorted(set(consumers)),
              'local_path':str(source.resolve()),'local_os_permissions':stat.S_IMODE(source.stat().st_mode),'group':group,
              'transport':'SYNTHETIC_FILE_DELTA' if blob else 'EXACT_RAW_FILE'}
@@ -133,7 +174,9 @@ def validate(root):
     for path in (root/'objects').rglob('*'):
         E.require(not path.is_symlink() and (path.is_dir() or stat.S_ISREG(path.lstat().st_mode)),
                   'transport nonregular object type')
-    E.require(value['schema']==2 and value['limits']=={'file_bytes':MAX_FILE,'logical_bytes':MAX_TOTAL,
+    logical_limit=value.get('limits',{}).get('logical_bytes')
+    E.require(type(logical_limit) is int and logical_limit in (LEGACY_MAX_TOTAL,MAX_TOTAL) and value['schema']==2 and
+        value['limits']=={'file_bytes':MAX_FILE,'logical_bytes':logical_limit,
         'files':MAX_FILES,'chunk_bytes':CHUNK,'references':MAX_REFERENCES},'transport limits altered')
     blobs=value['blobs'];blob_index={r['path']:r for r in blobs}
     E.require(len(blobs)==len(blob_index),'duplicate compressed object')
@@ -143,10 +186,11 @@ def validate(root):
         name=row['path'];E.safe(name)
         E.require(name not in names,'duplicate transport destination');names.add(name)
         E.require(row['consumers'] and row['purpose'],'transport unused selection')
-        E.require(row['os_permissions'] in (0o644,0o755) and type(row['size']) is int and 0<=row['size']<=MAX_FILE,
+        E.require(supported_input_mode(row['os_permissions'],row['path'],row.get('local_os_permissions')) and
+                  type(row['size']) is int and 0<=row['size']<=MAX_FILE,
                   'transport mode/size limit')
         total+=row['size'];count+=len(row['chunks'])
-        E.require(total<=MAX_TOTAL and count<=MAX_REFERENCES,'transport expansion limit')
+        E.require(total<=logical_limit and count<=MAX_REFERENCES,'transport expansion limit')
         destination=row.get('blob',name);E.safe(destination)
         E.require(destination!='.' and destination.split('/')[0] not in ('objects',), 'reserved transport destination')
         signature=(row['size'],row['sha256'],row['os_permissions'] if 'blob' not in row else 0o644)
@@ -220,6 +264,29 @@ def archive_admission(path, destination):
     E.require(shutil.disk_usage(available).free>=size+WORKSPACE_RESERVE,'insufficient archive extraction space')
     return {'members':len(items),'declared_payload_bytes':size,'limit_bytes':MAX_ARCHIVE_PAYLOAD}
 
+def reconstruction_storage(value, direct, available):
+    """Bound allocation from verified chunks; keep the logical expansion cap."""
+    block=max(1,os.statvfs(available).f_frsize)
+    allocated=lambda size:((size+block-1)//block)*block
+    with tempfile.TemporaryFile(dir=available) as probe:
+        probe.seek(CHUNK-1);probe.write(b'\0');probe.flush()
+        sparse=os.fstat(probe.fileno()).st_blocks*512<CHUNK
+    required=sum(allocated(size) for size in direct.values())
+    zeros={};destinations=set(direct)
+    for row in value['raw']+value['synthetic_deltas']:
+        name=row.get('blob',row['path'])
+        if name in destinations:continue
+        destinations.add(name)
+        if not sparse:
+            required+=allocated(row['size']);continue
+        for ref in row['chunks']:
+            if ref['path'].startswith('source/'):
+                required+=allocated(ref['size']);continue
+            size=ref['size']
+            if size not in zeros:zeros[size]=digest_bytes(bytes(size))
+            if ref['sha256']!=zeros[size]:required+=allocated(size)
+    return required
+
 def materialize(root, destination):
     root=Path(root).resolve();destination=Path(destination).absolute()
     E.require(not destination.exists() and root!=destination and root not in destination.parents and destination not in root.parents,
@@ -229,9 +296,9 @@ def materialize(root, destination):
     direct={p.relative_to(root).as_posix():p.stat().st_size for p in root.rglob('*')
             if p.is_file() and p.relative_to(root).parts[0]!='objects'}
     destinations={row.get('blob',row['path']):row['size'] for row in value['raw']+value['synthetic_deltas']}
-    required=sum(direct.values())+sum(size for name,size in destinations.items() if name not in direct)
     available=destination.parent
     while not available.exists():available=available.parent
+    required=reconstruction_storage(value,direct,available)
     E.require(shutil.disk_usage(available).free>=required+WORKSPACE_RESERVE,'insufficient reconstruction scratch space')
     destination.mkdir(parents=True,exist_ok=False)
     # Direct source and metadata are small, immutable inputs. Objects are streamed
@@ -254,9 +321,13 @@ def materialize(root, destination):
         target.parent.mkdir(parents=True,exist_ok=True)
         with target.open('xb') as out:
             for ref in row['chunks']:
-                if ref['path'].startswith('objects/'):out.write(decode(root/ref['path'],blob_index[ref['path']]))
+                if ref['path'].startswith('objects/'):
+                    data=decode(root/ref['path'],blob_index[ref['path']])
+                    if data==bytes(len(data)):out.seek(len(data),os.SEEK_CUR)
+                    else:out.write(data)
                 else:
                     with (root/ref['path']).open('rb') as stream:shutil.copyfileobj(stream,out,CHUNK)
+            out.truncate(row['size'])
         os.chmod(target,mode)
         E.require(target.stat().st_size==row['size'] and E.sha(target)==row['sha256'],'reconstructed bytes differ')
     return value

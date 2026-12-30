@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import lock_word
 
 
 SCENARIOS = {
@@ -537,7 +538,7 @@ def verify_run(run_dir, expected, candidate_hash):
                                "if": "0"}, "PANIC_ACTION_INVALID")
         if scenario == "locked-bug":
             require(after_values.get("STATE_LOCK_ACQUIRED") == 1 and
-                    after_values.get("ASSERT_LOCK_AFTER") == 1,
+                    lock_word.has_owner(after_values.get("ASSERT_LOCK_AFTER")),
                     "REAL_LOCK_NOT_RETAINED")
             lock_lines = [line for line in serial
                           if line == "[ASSERT_TEST][LOCK_HELD] acquired=1"]
@@ -700,6 +701,39 @@ def verify_production(root):
             "PRODUCTION_IMAGE_KERNEL_MISMATCH")
 
 
+def verify_observer_layout(run_dir, expected, symbols):
+    """Rebuild the layout and check actual GDB reads, independently of PASS."""
+    if expected is None:
+        require(not (run_dir / 'observer-layout.json').exists(),
+                'OBSERVER_UNEXPECTED_CURRENT_LAYOUT')
+        return
+    require_file(run_dir / 'observer-layout.json')
+    require(load_json(run_dir / 'observer-layout.json') == expected,
+            'OBSERVER_COMPILED_LAYOUT_MISMATCH')
+    facts = expected['layout']
+    offset = facts['cpu']['current'][0]
+    for name, slot in (('gdb-observer.cmd', 'assert_slot'),
+                       ('gdb-context-observer.cmd', 'context_slot')):
+        path = run_dir / name
+        if (slot == 'context_slot' and
+                load_json(run_dir / 'result.json')['scenario'] in NONFATAL - {'warn'}):
+            continue  # Non-warning nonfatal scenarios have no context barrier.
+        require_file(path)
+        commands = path.read_text().splitlines()
+        expected_read = (f"set $current = *(unsigned long long*)(0x{symbols['g_scheduler_cpus']['address']:x} + "
+                         f"${slot} * $sched_stride + {offset})")
+        reads = [line for line in commands if line.startswith('set $current = ')]
+        require(reads == [expected_read] and
+                commands.count(f"set $sched_stride = {facts['cpu']['size']}") == 1,
+                'OBSERVER_CURRENT_READ_MISMATCH')
+        for marker, field in (('SCHEDULER_TASK_ID=', 'id'),
+                              ('SCHEDULER_TASK_GENERATION=', 'lifecycle_generation')):
+            reads = [line for line in commands if marker in line]
+            require(len(reads) == 1 and reads[0].endswith(
+                f"*(unsigned long long*)($current + {facts['task'][field][0]})"),
+                'OBSERVER_TASK_READ_MISMATCH')
+
+
 def verify_all(root):
     root = root.resolve()
     require(root.is_dir() and not root.is_symlink(),
@@ -714,6 +748,10 @@ def verify_all(root):
     require_file(elf, candidate.get("elf_sha256"))
     require_file(image, candidate.get("image_sha256"))
     verify_build(root, candidate["elf_sha256"], candidate["image_sha256"])
+    import per_cpu_evidence
+    reader = per_cpu_evidence.module('assert-qemu')
+    symbols = reader.panic_qemu.elf_symbols(elf)
+    observer_layout = reader.compiled_observer_layout(elf, symbols)
     planned = campaign.get("planned_runs")
     require(isinstance(planned, list) and planned,
             "PLANNED_RUNS_MISSING")
@@ -743,6 +781,7 @@ def verify_all(root):
         seen_keys.add(key)
         profiles.add((profile["machine"], profile["accel"], profile["smp"]))
         try:
+            verify_observer_layout(runtime / row['name'], observer_layout, symbols)
             verify_run(runtime / row["name"], row, candidate["elf_sha256"])
         except EvidenceError as error:
             code = str(error).split(":", 1)[0]
@@ -872,7 +911,7 @@ def synthetic_run(root, row, candidate_hash, counter):
         "STATE_IF_BEFORE": 1 if scenario == "warn" else 0,
         "STATE_IF_AFTER": 1 if scenario == "warn" else 0,
         "STATE_LOCK_ACQUIRED": 1 if scenario == "locked-bug" else 0,
-        "ASSERT_LOCK_AFTER": 1 if scenario == "locked-bug" else 0,
+        "ASSERT_LOCK_AFTER": lock_word.HELD if scenario == "locked-bug" else 0,
     }
     (run / "gdb-after.log").write_text("".join(
         f"{key}={value}\n" for key, value in after_values.items()))
@@ -1114,6 +1153,25 @@ def fixtures(output):
             camp["planned_runs"].append(copy.deepcopy(camp["planned_runs"][0]))
             write_json(case / "campaign.json", camp)
         run_negative("duplicate-case", "DUPLICATE_PLANNED_CASE", duplicate)
+
+        def replace_lock(case, word):
+            run, _, _ = run_for(case, "locked-bug")
+            file = run / "gdb-after.log"
+            old = f"ASSERT_LOCK_AFTER={lock_word.HELD}\n"
+            text = file.read_text()
+            require(text.count(old) == 1, "LOCK_FIXTURE_MISSING")
+            file.write_text(text.replace(old, f"ASSERT_LOCK_AFTER={word}\n"))
+            refresh_artifact(run, "gdb-after.log")
+
+        # A promoted waiter or pending reservation can be alone at a stop.
+        # Neither permits attributing actual ownership to this task.
+        for kind, word in (("unlocked", 0), ("depth-missing", 1),
+                           ("pending-only", (1 << 21) | 2),
+                           ("tail-only", (1 << 21) | (1 << 8)),
+                           ("reserved-bits", lock_word.HELD | 4),
+                           ("out-of-range-tail", (2 << 21) | (129 << 8) | 1)):
+            run_negative("locked-bug-" + kind, "REAL_LOCK_NOT_RETAINED",
+                         lambda case, value=word: replace_lock(case, value))
 
         def warn_no_continue(case):
             run, _, _ = run_for(case, "warn")

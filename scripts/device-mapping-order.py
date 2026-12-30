@@ -56,6 +56,12 @@ def validate(source):
     kinit_debug("[CORE] System Core Initialization Complete.\\n");
     }'''
     if guarded_stacks():
+        # The BSP uses the same monotonic sample for the unchanged deadline
+        # and the spinner. Require this exact order before the IF-enabled halt.
+        tail=tail.replace('if (clock_monotonic_ns() >= device_deadline)',
+                          'uint64_t now = clock_monotonic_ns(); if (now >= device_deadline)')
+        tail=tail.replace('__asm__ volatile("hlt"',
+                          'boot_activity_at(now / UINT64_C(1000000)); __asm__ volatile("hlt"')
         mapping='if (!cpu_request_mapping_enable()) kpanic("Device mapping admission precedes CPU IRQ readiness");'
         tail=tail.replace(mapping,mapping+'\n'+STACK_RUNTIME)
         E.require(boot.count(STACK_SEAL)==boot.count(STACK_RUNTIME)==1 and
@@ -82,6 +88,10 @@ def fixtures(source):
         ('duplicate-inline-PCI', source.replace('    kinit_progress("CORE_COMPLETE");', '    pci_init();\n    kinit_progress("CORE_COMPLETE");'))]
     if guarded_stacks():
         cases += [
+            ('spin-instead-of-halt',source.replace('__asm__ volatile("hlt" ::: "memory");','')),
+            ('missing-display-service',source.replace('boot_activity_at(now / UINT64_C(1000000));','')),
+            ('restarted-device-deadline',source.replace('if (now >= device_deadline)',
+                 'if (now >= device_deadline + now)')),
             ('stack-missing-seal',source.replace(STACK_SEAL,'')),
             ('stack-seal-after-AP-launch',source.replace(STACK_SEAL,'').replace('smp_boot_aps();','smp_boot_aps();\n'+STACK_SEAL)),
             ('stack-runtime-before-IF',source.replace(STACK_RUNTIME,'').replace('irq_enable();',STACK_RUNTIME+'\nirq_enable();')),

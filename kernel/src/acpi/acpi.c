@@ -17,8 +17,28 @@ static const AcpiFadt *g_fadt = 0;
 
 static mapping_view_t g_acpi_views[256];
 static uint32_t g_acpi_view_count;
-static spinlock_t g_acpi_view_lock;
+static spinlock_t g_acpi_view_lock = SPINLOCK_INITIALIZER(LOCK_CLASS_ACPI);
 static mapping_view_t g_rsdp_view;
+
+unsigned acpi_retained_observe(const char *signature, const void **address,
+                               uint64_t *physical, uint64_t *mapped_bytes)
+{
+    if (!signature || !address || !physical || !mapped_bytes) return 0;
+    unsigned count = 0;
+    *address = NULL; *physical = 0; *mapped_bytes = 0;
+    irq_flags_t flags = spin_lock_irqsave(&g_acpi_view_lock);
+    for (unsigned i = 0; i < g_acpi_view_count; ++i) {
+        const AcpiSdtHeader *table = g_acpi_views[i].cpu;
+        if (g_acpi_views[i].bytes < sizeof(*table) || memcmp(table->signature, signature, 4)) continue;
+        if (!count) {
+            *address = table; *physical = g_acpi_views[i].physical;
+            *mapped_bytes = g_acpi_views[i].bytes;
+        }
+        ++count;
+    }
+    spin_unlock_irqrestore(&g_acpi_view_lock, flags);
+    return count;
+}
 
 const AcpiSdtHeader *acpi_retained_table(const char *signature, uint64_t *physical)
 {

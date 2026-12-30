@@ -41,7 +41,7 @@ def ranges(elf):
     if __import__('os').environ.get('HOBBYOS_VALIDATION_CONTRACT')=='guarded-kernel-stacks':
         from stack_guard_evidence import fixed_probe_ranges as stack_ranges
         selected.extend(stack_ranges(elf))
-        for name in ('scheduler_reap_zombies','kernel_stack_retire'):
+        for name in ('scheduler_reap_zombies','scheduler_finish_retirement','kernel_stack_retire'):
             symbol=elf.symbol(name)
             E.require(symbol['shndx']==text['index'] and 0<symbol['size']<16384,
                 'ELF stack reaper fragment extent')

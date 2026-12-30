@@ -457,8 +457,19 @@ def verify(mode: str, *, portable=None) -> None:
     require(len(matrix_hashes) == 1 and "" not in matrix_hashes, "matrix kernel drift")
     require(by_stage["soak24"]["kernel_hash"] in matrix_hashes, "soak kernel drift")
     matrix_hash = next(iter(matrix_hashes))
-    require(by_stage["final-build"]["kernel_hash"] == matrix_hash,
-            "final build kernel drift")
+    import concurrency_current as functional
+    import numa_integration_current as integration
+    final_binary = ROOT / 'kernel.elf'
+    if integration.enabled():
+        integration.native_role_binary(ARTIFACT,'selftest',matrix_hash)
+        final_binary=integration.native_role_binary(ARTIFACT,'production',by_stage['final-build']['kernel_hash'])
+    elif functional.enabled():
+        functional.native_role_binary(ARTIFACT, 'selftest', matrix_hash)
+        final_binary = functional.native_role_binary(ARTIFACT, 'production',
+                                                     by_stage['final-build']['kernel_hash'])
+    else:
+        require(by_stage["final-build"]["kernel_hash"] == matrix_hash,
+                "final build kernel drift")
     final_build = require_text(
         ROOT / by_stage["final-build"]["log"],
         "STACK_USAGE limit=2048",
@@ -482,9 +493,9 @@ def verify(mode: str, *, portable=None) -> None:
     require(set(debug_build_hashes) == {"j2", "jN"} and
             len(set(debug_build_hashes.values())) == 1,
             "deterministic j2/jN hashes")
-    undefined = (subprocess.check_output(["nm", "-u", "kernel.elf"], cwd=ROOT,
+    undefined = (subprocess.check_output(["nm", "-u", str(final_binary)], cwd=ROOT,
                                         text=True).strip() if portable is None else
-                 portable.elf_tool(matrix_hash, "undefined").strip())
+                 portable.elf_tool(sha256(final_binary) if integration.enabled() else matrix_hash, "undefined").strip())
     require(not undefined, "undefined kernel symbols")
     soak = require_text(
         ROOT / by_stage["soak24"]["log"],
@@ -511,9 +522,9 @@ def verify(mode: str, *, portable=None) -> None:
         require_text(directory / "reset-serial.log", "[IRQ][SELFTEST] PASS")
         reset_build = require_text(directory / "reset-build.log", "kernel-check: PASS")
         require(f"-D{macro}" not in reset_build, f"{stage}: contaminated reset build")
-    current_strings = (subprocess.check_output(["strings", "kernel.elf"], cwd=ROOT,
+    current_strings = (subprocess.check_output(["strings", str(final_binary)], cwd=ROOT,
                                               text=True, errors="replace") if portable is None else
-                       portable.elf_tool(matrix_hash, "strings"))
+                       portable.elf_tool(sha256(final_binary) if integration.enabled() else matrix_hash, "strings"))
     require("[IRQ][NEGATIVE]" not in current_strings, "negative marker in final kernel")
 
     before = ARTIFACT / "taskman-protected-before.sha256"
@@ -537,6 +548,11 @@ def verify(mode: str, *, portable=None) -> None:
     for name in ("uefi-before-kernel.ppm", "early-core-cleared.ppm", "final-shell.ppm"):
         require((screen_dir / name).exists(), f"missing screenshot {name}")
     require_text(ARTIFACT / "framebuffer.log", "[GRAPHICS][EARLY_CLEAR] PASS")
+    if integration.enabled():
+        import boot_display_evidence
+        require((ARTIFACT / "framebuffer.log").read_text() ==
+                boot_display_evidence.verify(ARTIFACT, matrix_hash),
+                "display replay differs from native capture")
 
     if mode == "all":
         verify_candidate(by_stage, matrix_hash)

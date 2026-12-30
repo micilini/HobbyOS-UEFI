@@ -1,10 +1,16 @@
 #include "shell.h"
+#include "serial_console.h"
+#include "measurement_plan.h"
+#include "serial_workload_control.h"
 #include "../graphics/console.h"
 #include "../libc/string.h"
 #include "../libc/memory.h"
 #include "commands/registry.h"
 #include "../drivers/keyboard.h"
 #include "../drivers/serial.h"
+#ifdef HOBBYOS_SERIAL_WORKLOAD_REBOOT
+#include "../drivers/timer.h"
+#endif
 #include "../drivers/usb/xhci/xhci.h"
 #include "../core/spinlock.h"
 #include "../core/input_router.h"
@@ -59,7 +65,7 @@ static bool shell_consume_routed_event(input_event_t ev, bool apply_to_shell)
     return true;
 }
 
-static spinlock_t g_shell_lock;
+static spinlock_t g_shell_lock = SPINLOCK_INITIALIZER(LOCK_CLASS_SHELL);
 static shell_status_snapshot_t g_shell_status;
 
 _Static_assert(SHELL_STATUS_MESSAGE_MAX == CONSOLE_STATUS_MESSAGE_MAX,
@@ -585,10 +591,15 @@ static int shell_parse_args_inplace(char *line, char **argv, int max_argv)
     return argc;
 }
 
+/* Read-only lab observation on either image. Count all dispatcher entries,
+ * including invalid requests. Never expose a command for modifying it. */
+static uint64_t g_shell_dispatch_count __attribute__((used));
+
 /* Keep the production command observer's exact handler boundary and symbol. */
 static __attribute__((noipa)) int shell_dispatch_command_line(
     const char *line, bool console_unknown)
 {
+    __atomic_add_fetch(&g_shell_dispatch_count, 1, __ATOMIC_RELAXED);
     if (!line || !line[0])
     {
         return 64;
@@ -649,15 +660,23 @@ void shell_thread_entry(void *arg);
 void shell_init(void)
 {
     __atomic_store_n(&g_shell_initialized, 0, __ATOMIC_RELEASE);
-    spinlock_init(&g_shell_lock);
+    spinlock_init_named(&g_shell_lock, LOCK_CLASS_SHELL);
 
     shell_modal_pause_store(false);
     __atomic_store_n(&g_shell_modal_pause_drops, 0, __ATOMIC_RELEASE);
 
     irq_flags_t flags = spin_lock_irqsave(&g_shell_lock);
     memset(&g_shell_status, 0, sizeof(g_shell_status));
+#ifdef HOBBYOS_SERIAL_WORKLOAD_CONTROL
+    /* The shell task may already be waiting for the final boot release.
+     * Reserve input here, when graphics and this lock are initialized. */
+    g_shell_active = false;
+    g_cursor_visible = false;
+    console_write("Automatic serial tests. Local keyboard resumes after completion.\n");
+#else
     g_shell_active = true;
     shell_reset_buffer();
+#endif
     spin_unlock_irqrestore(&g_shell_lock, flags);
     __atomic_store_n(&g_shell_initialized, 1, __ATOMIC_RELEASE);
 }
@@ -883,6 +902,53 @@ void shell_resume_input_from_modal_ui(void)
     spin_unlock_irqrestore(&g_shell_lock, flags);
 }
 
+#ifdef HOBBYOS_SERIAL_CONSOLE
+static bool serial_conflict_locked(void)
+{
+    return !g_shell_active || shell_modal_pause_load() || g_len || g_pos || g_hist_nav != -1;
+}
+
+bool shell_serial_busy(void)
+{
+    if (input_router_route_state() != INPUT_ROUTE_DEFAULT) return true;
+    irq_flags_t flags = spin_lock_irqsave(&g_shell_lock);
+    bool busy = serial_conflict_locked();
+    spin_unlock_irqrestore(&g_shell_lock, flags);
+    return busy;
+}
+
+bool shell_serial_reserve(void)
+{
+    if (input_router_route_state() != INPUT_ROUTE_DEFAULT) return false;
+    irq_flags_t flags = spin_lock_irqsave(&g_shell_lock);
+    bool available = !serial_conflict_locked();
+    if (available) {
+        g_shell_active = false;
+        if (g_cursor_visible) shell_hide_cursor();
+    }
+    spin_unlock_irqrestore(&g_shell_lock, flags);
+    return available;
+}
+
+int shell_serial_dispatch(const char *command)
+{
+    console_begin_batch();
+    console_put_char('\n');
+    int rc = shell_dispatch_command_line(command, false);
+    console_end_batch();
+    return rc;
+}
+
+void shell_serial_release(void)
+{
+    irq_flags_t flags = spin_lock_irqsave(&g_shell_lock);
+    g_shell_active = true;
+    shell_reset_buffer();
+    shell_status_flush_locked();
+    spin_unlock_irqrestore(&g_shell_lock, flags);
+}
+#endif
+
 void shell_thread_entry(void *arg)
 {
     (void)arg;
@@ -891,12 +957,68 @@ void shell_thread_entry(void *arg)
 
     serial_write_all("[SHELL] Shell thread started (waiting for events)\n");
 
+#ifdef HOBBYOS_SERIAL_WORKLOAD_CONTROL
+    /* Exclusive finite workload receiver. This very task executes each
+     * handler synchronously, so there is no independent RX observer. */
+    serial_workload_control_run();
+    /* Discard the bounded queue observed before returning the prompt, so
+     * those queued test-time keys cannot become a later command. */
+    input_router_diagnostics_t workload_input;
+    if (input_router_diagnostics_snapshot(&workload_input)) {
+        for (uint32_t i = 0; i < workload_input.default_queue.count; ++i) {
+            input_event_t event;
+            if (!input_router_default_try_pop(&event)) break;
+        }
+    }
+    irq_flags_t workload_flags = spin_lock_irqsave(&g_shell_lock);
+    g_shell_active = true;
+    shell_reset_buffer();
+    shell_status_flush_locked();
+    spin_unlock_irqrestore(&g_shell_lock, workload_flags);
+    serial_write_all("[WORKLOAD_RX] LOCAL_READY\n");
+#endif
+
+#ifdef HOBBYOS_MEASUREMENT_PLAN
+    irq_flags_t flags = spin_lock_irqsave(&g_shell_lock);
+    g_shell_active = false;
+    if (g_cursor_visible) shell_hide_cursor();
+    spin_unlock_irqrestore(&g_shell_lock, flags);
+    measurement_plan_run();
+    flags = spin_lock_irqsave(&g_shell_lock);
+    g_shell_active = true;
+    shell_reset_buffer();
+    shell_status_flush_locked();
+    spin_unlock_irqrestore(&g_shell_lock, flags);
+#endif
+#ifdef HOBBYOS_SERIAL_CONSOLE
+    if (serial_console_start()) {
+        for (;;) {
+            /* Recheck the two durable sources before blocking. A notification
+             * racing either check leaves a permit for the next wait. */
+            input_event_t event;
+            bool key = input_router_default_try_pop(&event);
+            if (key) (void)shell_consume_routed_event(event, true);
+            serial_console_service();
+            if (!key) serial_console_wait();
+        }
+    }
+#endif
     while (1)
     {
+#ifdef HOBBYOS_SERIAL_WORKLOAD_REBOOT
+        /* This loop starts only after the finite W1 receiver has returned.
+         * Keep local input live while awaiting a separately correlated reboot. */
+        input_event_t ev;
+        if (input_router_default_try_pop(&ev))
+            (void)shell_consume_routed_event(ev, true);
+        serial_workload_control_poll_restart();
+        timer_sleep(1);
+#else
         input_event_t ev = input_router_default_wait();
 
 
         (void)shell_consume_routed_event(ev, true);
+#endif
     }
 }
 

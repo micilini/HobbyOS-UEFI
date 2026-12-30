@@ -3,8 +3,7 @@
 
 static bool ram_type(uint32_t type)
 {
-    return (type >= EFI_LOADER_CODE && type <= EFI_CONVENTIONAL_MEMORY) ||
-        type == EFI_ACPI_RECLAIM_MEMORY || type == EFI_ACPI_MEMORY_NVS;
+    return mmap_is_ram(type);
 }
 
 bool ram_features_decode(uint32_t maximum, uint32_t edx, uint32_t address,

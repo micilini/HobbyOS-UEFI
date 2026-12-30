@@ -7,6 +7,7 @@
 #include "../core/irq_latency.h"
 #include "../smp/cpu_limits.h"
 #include "../smp/smp_topology.h"
+#include "../smp/cpu_local.h"
 
 #include <stddef.h>
 
@@ -99,7 +100,7 @@ static void mmio_trace_hint_publish(uint32_t cpu_id, uint32_t slot)
     }
 }
 
-static bool mmio_trace_resolve_local(uint32_t *cpu_id, uint32_t *slot)
+static bool mmio_trace_resolve_independent(uint32_t *cpu_id, uint32_t *slot)
 {
     uint32_t local_id = 0;
     uint32_t count = __atomic_load_n(&g_cpu_count, __ATOMIC_ACQUIRE);
@@ -142,6 +143,21 @@ static bool mmio_trace_resolve_local(uint32_t *cpu_id, uint32_t *slot)
     *slot = match_slot;
     mmio_trace_hint_publish(local_id, match_slot);
     return true;
+}
+
+static bool mmio_trace_resolve_local(uint32_t *cpu_id, uint32_t *slot)
+{
+#if !defined(HOBBYOS_ARCH_HOST_TEST)
+    extern volatile int g_panic_in_progress;
+    if (!__atomic_load_n(&g_panic_in_progress, __ATOMIC_ACQUIRE) &&
+        cpu_local_access_ready()) {
+        /* The trace token already owns IRQ exclusion for the whole operation. */
+        *slot = cpu_local_slot_raw();
+        *cpu_id = cpu_local_apic_raw();
+        return *slot < g_cpu_count && *slot < HOBBYOS_MAX_CPUS;
+    }
+#endif
+    return mmio_trace_resolve_independent(cpu_id, slot);
 }
 
 static void mmio_trace_publish(mmio_trace_record_t *record,
@@ -282,7 +298,7 @@ bool mmio_trace_snapshot_current(mmio_trace_snapshot_t *snapshot,
         return false;
 
     irq_flags_t flags = irq_save();
-    bool resolved = mmio_trace_resolve_local(&cpu_id, &slot);
+    bool resolved = mmio_trace_resolve_independent(&cpu_id, &slot);
     bool valid = resolved && mmio_trace_snapshot_record(
         slot, cpu_id, true, snapshot, attempt_budget);
     irq_restore(flags);

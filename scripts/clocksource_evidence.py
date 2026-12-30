@@ -11,7 +11,7 @@ def observations(raw,selection):
     V.require(set(clock)==set(tick)==set(samples)=={(c,) for c in range(cpus)},'clocksource observation CPU coverage')
     for key,r in clock.items():
         if n(r,'count'):
-            V.require(n(r,'phase') in ((4,) if selection['source']==2 else (1,2,3)),
+            V.require(n(r,'phase') in ((4,) if selection['source'] in (2,4) else (1,2,3)),
                       'clock body provider differs from selected source')
         if n(tick[key],'count'):
             s=samples[key]
@@ -59,6 +59,18 @@ def drift(a,b,bootstrap=False):
                            'clocksource qualification duration')
 
 def boot(serial,cpus,expected=None):
+    if any(line.startswith('[CLOCKSOURCE] version=4 ') for line in serial.splitlines()):
+        import tsc_current as scope
+        import tsc_evidence as native
+        V.require(scope.enabled(),'native clock schema requires its source-bound successor')
+        native.calibration_revision(serial.splitlines(),scope.contract().get('calibration_revision',1))
+        proof=native.boot(serial.splitlines(),cpus,expected)
+        points=native.records(serial.splitlines(),'[TSC_POINT]')
+        return dict(status='PASS',contract=scope.NAME,source=4,epoch=4,offset=0,
+            origin_ns=proof['configuration']['origin_ns'],native=proof,
+            cpus=[dict(cpu=row['cpu'],status=row['status'],reason=row['reason'],preparation=row,
+                       points=[p for p in points if p['cpu']==row['cpu']]) for row in proof['cpus']],
+            timing_acceptance=False,functional_fallback=False)
     rows={m:[] for m in MARKERS}
     for line in serial.splitlines():
         if not line.startswith('[CLOCKSOURCE'):continue
@@ -106,10 +118,21 @@ def boot(serial,cpus,expected=None):
         midpoint=(abs(lo+hi)//2)*(1 if lo+hi>=0 else -1)
         V.require(lo<=hi and offset==midpoint,'clocksource all-CPU common epoch')
     else:V.require(offset==0,'clocksource HPET origin changed')
-    return dict(status='PASS',contract=CONTRACT,source=source,epoch=epoch,offset=offset,origin_ns=origin,cpus=result,
-                timing_acceptance=False,functional_fallback=source==1)
+    decision=dict(status='PASS',contract=CONTRACT,source=source,epoch=epoch,offset=offset,origin_ns=origin,cpus=result,
+                  timing_acceptance=False,functional_fallback=source==1)
+    if any(line.startswith('[TSC_SOURCE] ') for line in serial.splitlines()):
+        import tsc_current as scope
+        import tsc_evidence as native
+        V.require(scope.enabled(),'native refusal requires its source-bound successor')
+        native.calibration_revision(serial.splitlines(),scope.contract().get('calibration_revision',1))
+        decision['native']=native.native_decision(serial.splitlines(),cpus,source,bsp)
+    return decision
 
 def terminal(raw,selection):
+    if selection['source']==4:
+        import tsc_current,tsc_evidence
+        V.require(tsc_current.enabled(),'native terminal requires its source-bound successor')
+        return tsc_evidence.terminal(raw,selection)
     n=V.number;cpus=len(selection['cpus'])
     prepared={r['cpu']:r for r in selection['cpus']}
     V.require(len(prepared)==cpus and set(prepared)==set(range(cpus)),

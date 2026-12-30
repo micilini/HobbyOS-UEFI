@@ -1,0 +1,85 @@
+--- a/kernel/src/drivers/serial.c
++++ b/kernel/src/drivers/serial.c
+@@ -83,6 +83,18 @@
+ /* One digest over the intended byte stream, including driver-generated CRs.
+  * All writers and both boundaries are serialized by g_serial_lock. */
+ static struct { uint32_t crc; uint64_t bytes; bool active; } capture;
++#ifdef HOBBYOS_MEASUREMENT_PLAN
++/* A synchronous handler may open one inner diagnostic export. The outer
++ * CRC sees the markers and payload at the UART, never the enqueue calls. */
++static task_handle_t capture_owner;
++static bool capture_deferred;
++
++static bool measurement_owner(task_handle_t task)
++{
++    return capture_owner.id == task.id &&
++           capture_owner.lifecycle_generation == task.lifecycle_generation;
++}
++#endif
+
+ static void measurement_byte(uint8_t byte)
+ {
+@@ -350,6 +362,11 @@
+ #if defined(HOBBYOS_MEASUREMENT_PLAN) || defined(HOBBYOS_SERIAL_WORKLOAD_CONTROL)
+ bool serial_measurement_begin(const char *line)
+ {
++#ifdef HOBBYOS_MEASUREMENT_PLAN
++    task_handle_t owner;
++    if (!scheduler_current_task_handle(&owner) || !owner.id || !owner.lifecycle_generation)
++        return false;
++#endif
+     irq_flags_t flags = spin_lock_irqsave(&g_serial_lock);
+     bool ok = g_serial_inited && g_serial_count && line && !capture.active;
+ #ifdef HOBBYOS_SELFTEST
+@@ -360,6 +377,10 @@
+             uart_write_idx(i, g_serial_ports[i], line, 0);
+         capture.crc = UINT32_MAX;
+         capture.bytes = 0;
++#ifdef HOBBYOS_MEASUREMENT_PLAN
++        capture_owner = owner;
++        capture_deferred = false;
++#endif
+         capture.active = true;
+     }
+     spin_unlock_irqrestore(&g_serial_lock, flags);
+@@ -369,7 +390,17 @@
+ bool serial_measurement_end(const char *prefix)
+ {
+     char line[256];
++#ifdef HOBBYOS_MEASUREMENT_PLAN
++    task_handle_t owner;
++    if (!scheduler_current_task_handle(&owner)) return false;
++#endif
+     irq_flags_t flags = spin_lock_irqsave(&g_serial_lock);
++#ifdef HOBBYOS_MEASUREMENT_PLAN
++    if (!capture.active || !measurement_owner(owner) || diagnostic_tx.active) {
++        spin_unlock_irqrestore(&g_serial_lock, flags);
++        return false;
++    }
++#endif
+     int n = ksnprintf(line, sizeof(line), "%s bytes=%llu crc=%08x\n",
+                       prefix, (unsigned long long)capture.bytes, ~capture.crc);
+     bool ok = capture.active && n > 0 && (size_t)n < sizeof(line);
+@@ -691,8 +722,11 @@
+ #if defined(HOBBYOS_SERIAL_PROOF_DIAGNOSTIC) && HOBBYOS_SERIAL_PROOF_DIAGNOSTIC
+     ok = ok && !g_serial_proof_session;
+ #endif
+-#if defined(HOBBYOS_MEASUREMENT_PLAN) || defined(HOBBYOS_SERIAL_WORKLOAD_CONTROL)
++#ifdef HOBBYOS_SERIAL_WORKLOAD_CONTROL
+     ok = ok && !capture.active;
++#elif defined(HOBBYOS_MEASUREMENT_PLAN)
++    if (capture.active)
++        ok = ok && !capture_deferred && measurement_owner(owner);
+ #endif
+     bool port = false;
+     for (unsigned i = 0; ok && i < g_serial_count; ++i) port |= !g_serial_dead[i];
+@@ -703,6 +737,9 @@
+         ok = n > 0 && (size_t)n < sizeof(line);
+     }
+     if (ok) {
++#ifdef HOBBYOS_MEASUREMENT_PLAN
++        if (capture.active) capture_deferred = true;
++#endif
+         diagnostic_tx.owner = owner;
+         ++diagnostic_tx.session;
+         diagnostic_tx.head = diagnostic_tx.length = 0;

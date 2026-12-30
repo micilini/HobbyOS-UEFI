@@ -51,14 +51,18 @@ def verify_tick(raw,cpus):
             hpet=provider==1 and epoch==1 and ((n(q,'mode')==1 and n(q,'retries')<=4) or
                 (n(q,'mode')==2 and n(q,'retries')==0))
             kvm=provider==2 and epoch==2 and n(q,'mode')==0 and n(q,'retries')<4 and stamps[1]<n(q,'ticks')<stamps[2]
-            V.require(n(q,'valid')==1 and n(q,'ticks')>0 and (hpet or kvm),'tick actual counter validity/mode')
+            if provider==4:
+                import tsc_current
+                V.require(tsc_current.enabled(),'native tick schema requires its source-bound successor')
+            native=provider==4 and epoch==4 and n(q,'mode')==0 and n(q,'retries')==0 and stamps[1]<n(q,'ticks')<stamps[2]
+            V.require(n(q,'valid')==1 and n(q,'ticks')>0 and (hpet or kvm or native),'tick actual counter validity/mode')
             bounds=[];counter_bounds=[]
             for role in (0,1):
                 local=[p for p in raw['REFERENCE'] if n(p,'role')==role and n(p,'cpu')==cpu and P.eligible(p,cpus)==0]
                 V.require(local and (not hpet or all(n(p,'mode')==n(q,'mode') for p in local)),'tick calibration counter domain')
                 bounds.append(max(n(p,'tsc_after') for p in local))
                 if hpet:counter_bounds.append(max(n(p,'hpet') for p in local))
-            epoch_ok=bounds[0]<=stamps[0]<stamps[6]<=bounds[1] and (kvm or counter_bounds[0]<=n(q,'ticks')<=counter_bounds[1])
+            epoch_ok=bounds[0]<=stamps[0]<stamps[6]<=bounds[1] and (kvm or native or counter_bounds[0]<=n(q,'ticks')<=counter_bounds[1])
             witness=dict(begin=a,end=b,sample_begin=stamps[1],counter_end=stamps[2],sample_end=stamps[3],after_clock=stamps[4],after_work=stamps[5],
                 sample=q,counter_bounds=counter_bounds,stage_cycles=[stamps[i]-stamps[i-1] for i in range(1,7)],
                 sequence=n(r,'sequence'),outer_sequence=n(r,'outer_sequence'),paths=n(r,'paths'),calibration_bounds=bounds)

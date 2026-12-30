@@ -254,6 +254,7 @@ def verify_qemu_profile(root, name, candidate_hash, *, transport_replay=None):
     if tuple(row.get("payload") for row in rows) != expected_payloads(smp):
         errors.append(f"{name}: command coverage or order differs")
     if not synthetic:
+        transport_schema = 27 if __import__('concurrency_current').enabled() else 26
         transport_verifier = (root / "source/scripts/verify-foundation-regression.py")
         for sequence, row in enumerate(rows, 1):
             record_name = row.get("transport_record")
@@ -265,7 +266,7 @@ def verify_qemu_profile(root, name, candidate_hash, *, transport_replay=None):
                 errors.append(
                     f"{name}: transaction {sequence} transport record is absent")
                 continue
-            if row.get("transport_schema") != 26 or \
+            if row.get("transport_schema") != transport_schema or \
                     row.get("transport_record_sha256") != sha256(record):
                 errors.append(
                     f"{name}: transaction {sequence} transport identity differs")
@@ -283,7 +284,7 @@ def verify_qemu_profile(root, name, candidate_hash, *, transport_replay=None):
                     "schema", "transport_schema", "transport_record",
                     "transport_record_sha256")
             }
-            if raw.get("schema") != 26 or projected != expected_projection:
+            if raw.get("schema") != transport_schema or projected != expected_projection:
                 errors.append(
                     f"{name}: transaction {sequence} projection differs")
                 continue
@@ -455,9 +456,10 @@ def verify_sources(root, base_commit, synthetic):
     if kernel_image_current.enabled():low_current=kernel_image_current
     if stack_current.enabled():low_current=stack_current
     if low_current.enabled():
-        promotion = low_current.contract()["promoted_sources"]["kernel/link.ld"]
+        import concurrency_current as functional
+        promotion = functional.unchanged_source("kernel/link.ld") if functional.enabled() else low_current.contract()["promoted_sources"]["kernel/link.ld"]
         recorded = read_json(root / "static/linker-successor.json", "linker successor")
-        if (base_commit != low_current.BASE or completed.returncode != 0 or
+        if (base_commit != functional.active_base(low_current.BASE) or completed.returncode != 0 or
                 not linker.is_file() or not base_linker.is_file() or
                 completed.stdout != base_linker.read_bytes() or recorded != promotion or
                 hashlib.sha256(completed.stdout).hexdigest() != promotion["baseline_sha256"] or

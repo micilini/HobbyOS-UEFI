@@ -10,7 +10,7 @@
 bool hpet_is_available(void) { return true; }
 uint64_t hpet_frequency_hz(void) { return 100000000; }
 uint64_t hpet_period_fs(void) { return 10000000; }
-void spinlock_init(spinlock_t *p) {p->locked=0;p->tickets=0;}
+void spinlock_init(spinlock_t *p) {p->word=0;}
 int spin_trylock(spinlock_t *p) {(void)p;return 0;}
 void spin_unlock(spinlock_t *p) {(void)p;}
 __attribute__((noreturn)) void kpanic(const char *s) {fprintf(stderr,"panic %s\n",s);abort();}
@@ -67,3 +67,5 @@ int main(void)
     puts("Actual HPET-backed clock/request validity: PASS cases=8 ACK=AFTER_OPERATION quarantine=RETAINED");
     return 0;
 }
+
+#include "tsc-legacy-host.h"

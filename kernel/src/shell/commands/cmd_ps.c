@@ -4,8 +4,10 @@
 #include "../../core/scheduler.h"
 #include "../../core/task_format.h"
 #include "../../core/task_metrics.h"
+#include "../../core/task_observation.h"
 #include "../../drivers/serial.h"
 #include "../../graphics/console.h"
+#include "../../libc/string.h"
 
 #define PS_DEFAULT_PAGE_SIZE 32u
 #define PS_MAX_PAGE_SIZE 128u
@@ -101,6 +103,20 @@ static void serial_snapshot(const task_snapshot_result_t *snapshot,
     serial_write_all("\n");
 }
 
+static void serial_snapshot_rejection(const task_snapshot_result_t *first,
+    uint32_t pages_attempted, uint64_t expected_generation, uint64_t observed_generation)
+{
+    char line[320];
+    int size=ksnprintf(line,sizeof(line),
+        "[PS][SNAPSHOT_REJECT] schema=1 status=%u first=%u stage=%u id=%llu lifecycle=%llu attempts=%u page_attempts=%u probe_generation=%llu observed_generation=%llu\n",
+        (unsigned)first->status,(unsigned)first->first_status,(unsigned)first->first_stage,
+        (unsigned long long)first->first_task.id,
+        (unsigned long long)first->first_task.lifecycle_generation,
+        first->attempts,pages_attempted,(unsigned long long)expected_generation,
+        (unsigned long long)observed_generation);
+    if (size>0 && (uint32_t)size<sizeof(line)) serial_write_all(line);
+}
+
 int cmd_ps(int argc, char **argv)
 {
     if (argc > 3)
@@ -126,11 +142,19 @@ int cmd_ps(int argc, char **argv)
     }
 
     task_snapshot_result_t snapshot = {0};
+    task_snapshot_result_t first_refusal = {0};
+    uint64_t first_expected_generation=0,first_observed_generation=0;
+    uint32_t pages_attempted=0;
     uint32_t pages = 1;
     uint8_t captured = 0;
     for (uint32_t retry = 0; retry < PS_SNAPSHOT_RETRIES; retry++)
     {
+        ++pages_attempted;
         task_snapshot_result_t probe = scheduler_snapshot_tasks(NULL, 0, 0);
+        if (probe.status!=TASK_OBSERVE_OK) {
+            if (first_refusal.status==TASK_OBSERVE_OK) first_refusal=probe;
+            break;
+        }
         pages = probe.total ? (probe.total + page_size - 1u) / page_size : 1u;
         if (page > pages)
         {
@@ -141,6 +165,10 @@ int cmd_ps(int argc, char **argv)
         uint32_t offset = (page - 1u) * page_size;
         task_snapshot_result_t current = scheduler_snapshot_tasks(
             g_ps_tasks, page_size, offset);
+        if (current.status!=TASK_OBSERVE_OK) {
+            if (first_refusal.status==TASK_OBSERVE_OK) first_refusal=current;
+            break;
+        }
         uint32_t expected = current.total > offset ? current.total - offset : 0;
         if (expected > page_size)
             expected = page_size;
@@ -152,10 +180,20 @@ int cmd_ps(int argc, char **argv)
             captured = 1;
             break;
         }
+        if (first_refusal.status==TASK_OBSERVE_OK) {
+            first_refusal=current;
+            first_refusal.status=first_refusal.first_status=TASK_OBSERVE_CHANGED;
+            first_refusal.first_stage=TASK_OBSERVE_MEMBERSHIP;
+            first_refusal.first_task=TASK_HANDLE_INVALID;
+            first_expected_generation=probe.registry_generation;
+            first_observed_generation=current.registry_generation;
+        }
     }
     if (!captured)
     {
-        ps_error("ps: task registry changed repeatedly; retry\n");
+        serial_snapshot_rejection(&first_refusal,pages_attempted,
+            first_expected_generation,first_observed_generation);
+        ps_error("ps: coherent task snapshot unavailable; retry\n");
         return 1;
     }
 

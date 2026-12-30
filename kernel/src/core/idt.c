@@ -1,4 +1,6 @@
+#include "lock_validator.h"
 #include "idt.h"
+#include "preempt.h"
 #if defined(HOBBYOS_IRQ_LATENCY) && HOBBYOS_IRQ_LATENCY
 #include "irq_latency_boundary.h"
 #endif
@@ -91,10 +93,15 @@ void idt_load(void)
 
 void enable_interrupts(void)
 {
+    lock_validator_irqs_enabling(512u);
 #if defined(HOBBYOS_IRQ_LATENCY) && HOBBYOS_IRQ_LATENCY
+    bool bridge=preempt_irq_restore_prepare(512u);
     irq_latency_enable();
+    if (bridge) preempt_enable();
+    else preempt_irq_restore_boundary(512u);
 #else
-    __asm__ volatile("sti\n\t" ::: "memory");
+    preempt_irq_restore_before(512u);
+    __asm__ volatile("sti" ::: "memory");
 #endif
 }
 
@@ -126,15 +133,15 @@ irq_flags_t irq_save(void)
 
 void irq_restore(irq_flags_t flags)
 {
+    lock_validator_irqs_enabling(flags);
 #if defined(HOBBYOS_IRQ_LATENCY) && HOBBYOS_IRQ_LATENCY
+    bool bridge=preempt_irq_restore_prepare(flags);
     irq_latency_restore(flags);
+    if (bridge) preempt_enable();
+    else preempt_irq_restore_boundary(flags);
 #else
-    __asm__ volatile(
-        "pushq %0\n\t"
-        "popfq\n\t"
-        :
-        : "r"(flags)
-        : "memory", "cc");
+    preempt_irq_restore_before(flags);
+    __asm__ volatile("pushq %0; popfq" :: "r"(flags) : "memory", "cc");
 #endif
 }
 

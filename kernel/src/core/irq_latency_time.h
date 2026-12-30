@@ -30,6 +30,10 @@ typedef struct {
 typedef struct {
     irq_latency_reference_point_t begin, end;
     uint64_t period_fs;
+#if defined(HOBBYOS_SERIAL_PROOF_DIAGNOSTIC) && HOBBYOS_SERIAL_PROOF_DIAGNOSTIC
+    /* Diagnostic waiter only. These counts never qualify an endpoint. */
+    uint32_t polls, pause_batches;
+#endif
 } irq_latency_calibration_window_t;
 
 typedef struct {

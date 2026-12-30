@@ -165,7 +165,8 @@ import memory_evidence as E
 directory = Path(sys.argv[1])
 current = kernel_image_current if kernel_image_current.enabled() else low_current
 if stack_current.enabled():current=stack_current
-promotion = current.contract()["promoted_sources"]["kernel/link.ld"]
+import concurrency_current as functional
+promotion = functional.unchanged_source("kernel/link.ld") if functional.enabled() else current.contract()["promoted_sources"]["kernel/link.ld"]
 E.require(E.sha(directory / "base-link.ld") == promotion["baseline_sha256"],
           "statistics linker baseline differs from the approved stack boundary")
 E.write(directory / "linker-successor.json", promotion)
@@ -176,7 +177,7 @@ PY
     for protected in makefile scripts/verify-foundation-regression.py \
                      scripts/test-foundation-regression.sh \
                      scripts/foundation-qemu.py; do
-        if [[ ${HOBBYOS_STATS_CURRENT:-0} == 1 && $protected == makefile ]]; then
+        if [[ ${HOBBYOS_STATS_CURRENT:-0} == 1 && ( $protected == makefile || ${CONCURRENCY_VALIDATION_CONTRACT:-} == functional-regression ) ]]; then
             python3 scripts/memory_current.py taskman-statistics >"$evidence/static/current-scope.json"
         else
             git diff --quiet "$base_commit" -- "$protected"
@@ -511,8 +512,10 @@ rows = [json.loads(line) for line in transport_path.read_text().splitlines()
 if not rows:
     raise SystemExit("transport controller did not append a record")
 row = rows[-1]
+import concurrency_current as functional
+transport_schema = 27 if functional.enabled() else 26
 required = {
-    "schema": 26,
+    "schema": transport_schema,
     "kind": "framed-command",
     "transport_status": "PASS",
     "classification": "PASS",
@@ -533,6 +536,12 @@ required = {
     "input_shell_snapshot_policy":
         "matching-physical-reads-bracketing-keyboard-state",
 }
+if functional.enabled():
+    for name in ("qmp_resume_status", "input_observer_cleanup_status",
+                 "input_observer_cleanup_method", "input_observer_cleanup_return_code"):
+        del required[name]
+    required.update(dispatcher_status="FRAMED_ACCEPT_REQUIRED", debugger_pauses=0,
+                    input_observation="qmp-live-physical-framed-input")
 differences = [name for name, expected in required.items()
                if row.get(name) != expected]
 if differences:
@@ -548,21 +557,23 @@ fields = (
 )
 compatibility = {name: row.get(name) for name in fields}
 compatibility["schema"] = 2
-compatibility["transport_schema"] = 26
+compatibility["transport_schema"] = transport_schema
 compatibility["transport_record"] = output_path.name
 compatibility["transport_record_sha256"] = hashlib.sha256(
     output_path.read_bytes()).hexdigest()
 with compatibility_path.open("a", encoding="utf-8") as stream:
     stream.write(json.dumps(compatibility, sort_keys=True) + "\n")
-print(json.dumps({
+summary = {
     "schema": row["schema"],
     "sequence": row["sequence"],
     "classification": row["classification"],
     "handler_status": row["handler_status"],
     "guest_input_status": row["guest_input_status"],
-    "input_observer_cleanup_status":
-        row["input_observer_cleanup_status"],
-}, sort_keys=True))
+    "dispatcher_status": row["dispatcher_status"],
+}
+if "input_observer_cleanup_status" in row:
+    summary["input_observer_cleanup_status"] = row["input_observer_cleanup_status"]
+print(json.dumps(summary, sort_keys=True))
 PY
         status=$?
     else
@@ -819,7 +830,7 @@ case "$command" in
     current)
         export HOBBYOS_STATS_CURRENT=1
         if [[ ${HOBBYOS_VALIDATION_CONTRACT:-} == guarded-kernel-stacks ]]; then
-            base_commit=$(PYTHONPATH=scripts python3 -c 'import stack_current; print(stack_current.BASE)')
+            base_commit=$(PYTHONPATH=scripts python3 -c 'import stack_current, concurrency_current; print(concurrency_current.active_base(stack_current.BASE))')
         elif [[ ${HOBBYOS_VALIDATION_CONTRACT:-} == kernel-image-protection ]]; then
             base_commit=$(PYTHONPATH=scripts python3 -c 'import kernel_image_current; print(kernel_image_current.BASE)')
         elif [[ ${HOBBYOS_VALIDATION_CONTRACT:-} == low-address-isolation ]]; then

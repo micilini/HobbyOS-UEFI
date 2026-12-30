@@ -49,9 +49,21 @@ void irq_restore(irq_flags_t flags)
     if(ready)irq_latency_after_restore(&b);
 }
 
+static void release_recorders(void)
+{
+    free(g_irq_latency);
+    g_irq_latency=g_irq_calibration_records=NULL;
+}
+
 static void reset(void)
 {
-    memset(g_irq_latency,0,sizeof(g_irq_latency));memset(g_irq_scopes,0,sizeof(g_irq_scopes));
+    if (!g_irq_latency) CHECK(!atexit(release_recorders));
+    release_recorders();
+    CHECK(g_cpu_count && g_cpu_count<=HOBBYOS_MAX_CPUS);
+    g_irq_latency=calloc(2u*g_cpu_count,sizeof(*g_irq_latency));
+    CHECK(g_irq_latency);
+    g_irq_calibration_records=g_irq_latency+g_cpu_count;
+    memset(g_irq_scopes,0,sizeof(g_irq_scopes));
     memset(g_irq_scope_barriers,0,sizeof(g_irq_scope_barriers));memset(g_irq_scope_depth,0,sizeof(g_irq_scope_depth));
     memset(g_irq_switch_sequence,0,sizeof(g_irq_switch_sequence));memset(g_irq_entry_sequence,0,sizeof(g_irq_entry_sequence));
     memset(g_irq_last_exit,0,sizeof(g_irq_last_exit));memset(g_irq_last_exit_entry,0,sizeof(g_irq_last_exit_entry));
@@ -65,7 +77,41 @@ static void reset(void)
     g_irq_interior_fault_sequence=g_irq_interior_fault_overflow=0;
     host_cpu=0;host_flags=IRQ_LATENCY_IF;clock_value=100;owner_generation=1;identity_queries=0;
     g_irq_ready=g_irq_latency_identity_ready=1;g_irq_invalid_boundaries=0;
-    for(unsigned i=0;i<2;++i){CHECK(irq_latency_record_init(&g_irq_latency[i],i,1,1000));g_irq_boundary_allowance[i]=40;g_cpus[i].slot=i;g_cpus[i].apic_id=i;}
+    for(unsigned i=0;i<g_cpu_count;++i){CHECK(irq_latency_record_init(&g_irq_latency[i],i,1,1000));g_irq_boundary_allowance[i]=40;g_cpus[i].slot=i;g_cpus[i].apic_id=i;}
+}
+
+static void idle_return_boundary(void)
+{
+    reset();
+    g_irq_ready=0;
+    host_flags=0;
+    irq_latency_idle_publish();
+    CHECK(!g_irq_invalid_boundaries && !g_irq_latency[0].pending_count);
+    reset();
+    irq_latency_recorder_t *r=&g_irq_latency[0];
+    for (unsigned i=0;i<8;i++) {
+        CHECK(irq_save()==IRQ_LATENCY_IF);
+        CHECK(irq_save()==0);
+        irq_restore(0);
+        CHECK(r->active && !irq_is_enabled());
+        irq_latency_idle_publish();
+        CHECK(!irq_is_enabled() && !r->active && r->pending_count==1);
+        unsigned complete=0;
+        for (unsigned j=0;j<IRQ_LATENCY_PENDING;++j) {
+            irq_latency_pending_t *p=&r->pending[j];
+            if ((p->ready&3)!=2) continue;
+            CHECK(p->witness.cells[IL_END]==clock_value &&
+                  p->witness.cells[IL_OBSERVED_END]==clock_value &&
+                  p->witness.cells[IL_BOUNDARY_ADJUSTMENT]==40 &&
+                  p->witness.cells[IL_END_KIND]==IRQ_BOUNDARY_IRQ_ADJACENT);
+            ++complete;
+        }
+        CHECK(complete==1 && !g_irq_entry_sequence[0]);
+        host_flags=IRQ_LATENCY_IF;
+        clock_value+=100000;
+        CHECK(irq_latency_record_drain(r) && !r->pending_count && !r->missing_begin &&
+              !r->invalid && !g_irq_invalid_boundaries);
+    }
 }
 
 static void calibration_after_snapshot(void)
@@ -364,8 +410,103 @@ static void writeback_continuity(void)
 }
 #endif
 
+#if IRQ_LATENCY_TRANSFER_WITNESS
+static unsigned pin_depth, serviced;
+
+bool cpu_get_cpuid_count(uint32_t leaf, uint32_t subleaf, uint32_t *a,
+                        uint32_t *b, uint32_t *c, uint32_t *d)
+{
+    (void)leaf; (void)subleaf; (void)a; (void)b; (void)c; (void)d;
+    abort(); /* reset() publishes an already prepared identity. */
+}
+
+void preempt_disable(void) { ++pin_depth; }
+void preempt_enable(void)
+{
+    CHECK(pin_depth && irq_is_enabled());
+    CHECK(!g_irq_probe_active[host_cpu] && !g_irq_scope_depth[host_stack]);
+    --pin_depth;
+}
+
+void irq_latency_host_probe_interrupt(void)
+{
+    CHECK(irq_is_enabled() && g_irq_probe_armed[host_cpu]);
+    host_flags=0;
+    uint64_t entry=irq_latency_interrupt_enter(irq_latency_host_read_tsc(),
+        INT_VECTOR_SPURIOUS,IRQ_LATENCY_IF,0);
+    CHECK(entry==3);
+    /* A pending reschedule migrates a preemptible probe in this fixture. */
+    if (!pin_depth) { irq_latency_context_switch(); host_cpu^=1; }
+    irq_latency_tail_t tail=irq_latency_interrupt_exit(INT_VECTOR_SPURIOUS,IRQ_LATENCY_IF,entry);
+    CHECK(tail.pending && tail.probe_end);
+    *tail.probe_end=irq_latency_host_read_tsc();
+    tail.pending->witness.cells[IL_END]=tail.pending->witness.cells[IL_OBSERVED_END]=*tail.probe_end;
+    --tail.pending->ready;
+    host_flags=IRQ_LATENCY_IF;
+    ++serviced;
+#ifdef IRQ_LATENCY_HOST_PROBE_TAIL_HOOK
+    IRQ_LATENCY_HOST_PROBE_TAIL_HOOK();
+#endif
+}
+
+static void probe_lifetime(void)
+{
+    irq_latency_irq_probe_t p;
+    for (unsigned post=0;post<=1;post++) {
+        reset(); g_irq_ready=g_irq_frozen[0]=post;
+        CHECK(irq_latency_record_init(&g_irq_calibration_records[0],0,1,UINT64_MAX));
+        CHECK(irq_latency_irq_probe(&p) && p.valid && p.end_cpu==0 && p.cpu==0);
+        CHECK(irq_is_enabled() && !pin_depth && serviced==post+1 && !g_irq_invalid_boundaries);
+        CHECK(!g_irq_probe_armed[0] && !g_irq_probe_active[0] && !g_irq_scope_depth[host_stack]);
+        g_irq_probe_armed[0]=1;
+        CHECK(!irq_latency_irq_probe(&p) && !pin_depth && g_irq_probe_armed[0]);
+        g_irq_probe_armed[0]=0;
+        host_flags=0;
+        CHECK(!irq_latency_irq_probe(&p) && !irq_is_enabled() && !pin_depth);
+    }
+}
+
+static void software_to_iret(void)
+{
+    for (unsigned fault=0;fault<=4;fault++) {
+        reset(); host_flags=0;
+        uint32_t first=host_stack;
+        uint64_t entry=irq_latency_interrupt_enter(110,34,IRQ_LATENCY_IF,0);
+        CHECK(entry==3);
+        irq_latency_context_switch();
+        ++host_stack;
+        clock_value=150;
+        irq_restore(IRQ_LATENCY_IF);
+        CHECK(irq_save()==IRQ_LATENCY_IF && g_irq_latency[0].active);
+        CHECK(irq_save()==0); /* a nested mask must preserve the opening sequence */
+        irq_restore(0);
+        if (fault!=1) irq_latency_context_switch();
+        host_stack=first;
+        if (fault==2) ++owner_generation;
+        if (fault==3) ++g_irq_mask_open[0].sequence;
+        irq_latency_tail_t tail=irq_latency_interrupt_exit(fault==4 ? 35 : 34,IRQ_LATENCY_IF,entry);
+        CHECK(tail.pending && !tail.probe_end && !g_irq_scope_depth[first]);
+        uint64_t *v=tail.pending->witness.cells;
+        if (!fault) {
+            CHECK(!g_irq_invalid_boundaries && v[IL_CONTEXT]==IRQ_LATENCY_THREAD);
+            CHECK(v[IL_OWNER_SLOT]==first && v[IL_OWNER_GENERATION]==1);
+            CHECK(v[IL_SWITCH_BEGIN]==1 && v[IL_SWITCH_END]==2 && v[IL_RETURN_VECTOR]==34);
+            CHECK(v[IL_END_SITE]==34 && v[IL_CLOSE_ADJUSTMENT]==40 && (tail.pending->ready&3)==3);
+        } else {
+            CHECK(g_irq_invalid_boundaries==1 && g_irq_invalid_sites[30]==1);
+            CHECK(!v[IL_SWITCH_BEGIN] && !v[IL_SWITCH_END] && !v[IL_RETURN_VECTOR]);
+        }
+    }
+}
+#endif
+
 int main(void)
 {
+#if IRQ_LATENCY_TRANSFER_WITNESS
+    probe_lifetime();
+    software_to_iret();
+#endif
+    idle_return_boundary();
     calibration_after_snapshot();
     activation_during_interrupt();
     nested_ticket();token_invalidation();masked_identity_reuse();masked_identity_boundaries();switch_publication_order();migration_before_cli();

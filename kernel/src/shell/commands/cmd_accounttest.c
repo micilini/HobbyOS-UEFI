@@ -28,10 +28,23 @@ static void u64(uint64_t v){char b[21];uint32_t n=0;do{b[n++]=(char)('0'+v%10);v
 static uint32_t parse(const char*s,uint32_t f){uint64_t v=0;if(!s||!*s)return f;while(*s){if(*s<'0'||*s>'9')return f;v=v*10+(uint32_t)(*s++-'0');if(v>180000)return f;}return(uint32_t)v;}
 static uint32_t account_current_slot(void){scheduler_cpu_pin_t pin;if(!scheduler_cpu_pin(&pin))return TASK_CPU_SLOT_NONE;uint32_t slot=pin.slot;scheduler_cpu_unpin(&pin);return slot;}
 static void worker(void*arg){worker_ctx_t*c=arg;uint32_t last=TASK_CPU_SLOT_NONE;__atomic_store_n(&c->started,1,__ATOMIC_RELEASE);while(!__atomic_load_n(&g_stop,__ATOMIC_ACQUIRE)){uint64_t begin=clock_monotonic_ns(),end=begin+1000000ULL;volatile uint64_t x=c->index+1;while(clock_monotonic_ns()<end)x=x*6364136223846793005ULL+1;(void)x;uint32_t slot=account_current_slot();if(slot!=TASK_CPU_SLOT_NONE&&last!=TASK_CPU_SLOT_NONE&&slot!=last)__atomic_add_fetch(&g_migrations,1,__ATOMIC_RELAXED);if(slot!=TASK_CPU_SLOT_NONE)last=slot;if(c->mode==1)timer_sleep(9);else if(c->mode==2)schedule_voluntary();}__atomic_store_n(&c->finished,1,__ATOMIC_RELEASE);}
-static uint32_t snapshot(task_snapshot_t*out){return scheduler_snapshot_tasks(out,ACCT_MAX_SNAP,0).written;}
+static bool g_snapshot_valid;
+static uint64_t g_snapshot_time;
+static uint32_t snapshot(task_snapshot_t *out)
+{
+    task_snapshot_result_t result=scheduler_snapshot_tasks(out,ACCT_MAX_SNAP,0);
+    if (result.status!=TASK_OBSERVE_OK || result.truncated) {
+        g_snapshot_valid=false;
+        serial_write_all("[ACCOUNT][SNAPSHOT] FAIL status=");u64(result.status);
+        serial_write_all(" attempts=");u64(result.attempts);serial_write_all("\n");
+        return 0;
+    }
+    g_snapshot_time=result.sample_time_ns;
+    return result.written;
+}
 static bool wait_workers(uint32_t count,bool started,uint32_t timeout){for(uint32_t elapsed=0;elapsed<timeout;elapsed++){uint32_t done=0;for(uint32_t i=0;i<count;i++)done+=started?__atomic_load_n(&g_workers[i].started,__ATOMIC_ACQUIRE):__atomic_load_n(&g_workers[i].finished,__ATOMIC_ACQUIRE);if(done==count)return true;timer_sleep(1);}return false;}
 static bool start_workers(uint32_t count,uint32_t mode){if(count>ACCT_MAX_WORKERS)return false;g_stop=0;g_migrations=0;for(uint32_t i=0;i<count;i++){g_workers[i]=(worker_ctx_t){.mode=mode,.index=i};task_handle_t h;if(!thread_create_named_handle(worker,&g_workers[i],"account-worker",&h))return false;g_workers[i].id=h.id;g_workers[i].handle=h;}return wait_workers(count,true,2000);}
-static int workload(const char*kind,uint32_t window,uint32_t workers,uint32_t mode){task_cpu_sampler_reset(&g_sampler);if(!start_workers(workers,mode)){serial_write_all("[ACCOUNT][WORKLOAD] FAIL reason=worker-start-timeout\n");return 1;}timer_sleep(10);uint32_t n=snapshot(g_before);uint64_t start=clock_monotonic_ns();task_cpu_sampler_sample(&g_sampler,g_before,n,start,g_samples,ACCT_MAX_SNAP);timer_sleep(window);uint32_t m=snapshot(g_after);uint64_t end=clock_monotonic_ns();bool sampled=task_cpu_sampler_sample(&g_sampler,g_after,m,end,g_samples,ACCT_MAX_SNAP);__atomic_store_n(&g_stop,1,__ATOMIC_RELEASE);bool finished=wait_workers(workers,false,3000);uint64_t total=0,nonidle=0,max=0,anomalies=0;for(uint32_t i=0;i<m;i++)if(g_samples[i].valid){total+=g_samples[i].cpu_x10;if(!g_after[i].is_idle)nonidle+=g_samples[i].cpu_x10;if(g_samples[i].cpu_x10>max)max=g_samples[i].cpu_x10;if(g_samples[i].anomalous)anomalies++;}uint64_t expected=(uint64_t)g_cpu_count*1000ULL,tolerance=expected/10+100;bool ok=sampled&&finished&&!anomalies&&total+tolerance>=expected&&total<=expected+tolerance;if(!strcmp(kind,"BUSY")&&g_cpu_count==1)ok=ok&&nonidle>=900;if(!strcmp(kind,"SHARE")&&g_cpu_count==1)ok=ok&&nonidle>=900&&max>=350&&max<=650;if(!strcmp(kind,"SLEEP")&&g_cpu_count==1)ok=ok&&nonidle>=30&&nonidle<=300;if(!strcmp(kind,"MIGRATE")&&g_cpu_count>1)ok=ok&&g_migrations>0;serial_write_all("[ACCOUNT][");serial_write_all(kind);serial_write_all(ok?"] PASS":"] FAIL");serial_write_all(" cpus=");u64(g_cpu_count);serial_write_all(" aggregate_x10=");u64(total);serial_write_all(" nonidle_x10=");u64(nonidle);serial_write_all(" expected_x10=");u64(expected);serial_write_all(" max_x10=");u64(max);serial_write_all(" anomalies=");u64(anomalies);serial_write_all(" finished=");u64(finished?workers:0);if(mode==2){serial_write_all(" migrations=");u64(g_migrations);}serial_write_all("\n");
+static int workload(const char*kind,uint32_t window,uint32_t workers,uint32_t mode){g_snapshot_valid=true;task_cpu_sampler_reset(&g_sampler);if(!start_workers(workers,mode)){serial_write_all("[ACCOUNT][WORKLOAD] FAIL reason=worker-start-timeout\n");return 1;}timer_sleep(10);uint32_t n=snapshot(g_before);uint64_t start=g_snapshot_time;task_cpu_sampler_sample(&g_sampler,g_before,n,start,g_samples,ACCT_MAX_SNAP);timer_sleep(window);uint32_t m=snapshot(g_after);uint64_t end=g_snapshot_time;bool sampled=g_snapshot_valid&&task_cpu_sampler_sample(&g_sampler,g_after,m,end,g_samples,ACCT_MAX_SNAP);__atomic_store_n(&g_stop,1,__ATOMIC_RELEASE);bool finished=wait_workers(workers,false,3000);uint64_t total=0,nonidle=0,max=0,anomalies=0;for(uint32_t i=0;i<m;i++)if(g_samples[i].valid){total+=g_samples[i].cpu_x10;if(!g_after[i].is_idle)nonidle+=g_samples[i].cpu_x10;if(g_samples[i].cpu_x10>max)max=g_samples[i].cpu_x10;if(g_samples[i].anomalous)anomalies++;}uint64_t expected=(uint64_t)g_cpu_count*1000ULL,tolerance=expected/10+100;bool ok=sampled&&finished&&!anomalies&&total+tolerance>=expected&&total<=expected+tolerance;if(!strcmp(kind,"BUSY")&&g_cpu_count==1)ok=ok&&nonidle>=900;if(!strcmp(kind,"SHARE")&&g_cpu_count==1)ok=ok&&nonidle>=900&&max>=350&&max<=650;if(!strcmp(kind,"SLEEP")&&g_cpu_count==1)ok=ok&&nonidle>=30&&nonidle<=300;if(!strcmp(kind,"MIGRATE")&&g_cpu_count>1)ok=ok&&g_migrations>0;serial_write_all("[ACCOUNT][");serial_write_all(kind);serial_write_all(ok?"] PASS":"] FAIL");serial_write_all(" cpus=");u64(g_cpu_count);serial_write_all(" aggregate_x10=");u64(total);serial_write_all(" nonidle_x10=");u64(nonidle);serial_write_all(" expected_x10=");u64(expected);serial_write_all(" max_x10=");u64(max);serial_write_all(" anomalies=");u64(anomalies);serial_write_all(" finished=");u64(finished?workers:0);if(mode==2){serial_write_all(" migrations=");u64(g_migrations);}serial_write_all("\n");
 #ifdef HOBBYOS_ACCOUNT_NEGATIVE_IRQ_TICKS
 if(!ok)serial_write_all("[ACCOUNT][NEGATIVE] IRQ_TICK_MODEL_DETECTED\n");
 #endif
@@ -732,12 +745,13 @@ static bool lifecycle_matches(const task_snapshot_t *task,
 
 static int lifecycle(void)
 {
+    g_snapshot_valid=true;
     task_cpu_sampler_t *sampler = &g_lifecycle_sampler;
     task_cpu_sample_t *samples = g_lifecycle_samples;
     task_cpu_sampler_reset(sampler);
     uint32_t count = snapshot(g_before);
     bool first = task_cpu_sampler_sample(sampler, g_before, count,
-                                         clock_monotonic_ns(), samples,
+                                         g_snapshot_time, samples,
                                          ACCT_MAX_SNAP);
     for (uint32_t i = 0; i < count; i++)
         if (g_before[i].state != TASK_ZOMBIE && samples[i].valid)
@@ -748,7 +762,7 @@ static int lifecycle(void)
     task_handle_t worker = g_workers[0].handle;
     count = snapshot(g_after);
     bool sampled = task_cpu_sampler_sample(sampler, g_after, count,
-                                            clock_monotonic_ns(), samples,
+                                            g_snapshot_time, samples,
                                             ACCT_MAX_SNAP);
     bool new_ok = false;
     for (uint32_t i = 0; i < count; i++)
@@ -758,7 +772,7 @@ static int lifecycle(void)
     timer_sleep(100);
     count = snapshot(g_after);
     sampled = task_cpu_sampler_sample(sampler, g_after, count,
-                                      clock_monotonic_ns(), samples,
+                                      g_snapshot_time, samples,
                                       ACCT_MAX_SNAP);
     for (uint32_t i = 0; i < count; i++)
         if (lifecycle_matches(&g_after[i], worker))
@@ -785,7 +799,7 @@ static int lifecycle(void)
             if (lifecycle_matches(&g_after[i], worker) &&
                 g_after[i].state == TASK_ZOMBIE) {
                 (void)task_cpu_sampler_sample(
-                    sampler, g_after, count, clock_monotonic_ns(), samples,
+                    sampler, g_after, count, g_snapshot_time, samples,
                     ACCT_MAX_SNAP);
                 frozen = g_after[i].runtime_ns_total == zombie_runtime &&
                          samples[i].valid && samples[i].cpu_x10 == 0;
@@ -795,7 +809,7 @@ static int lifecycle(void)
     accounttest_worker_quiescence_t quiescence = {0};
     bool removed = accounttest_wait_workers_reaped(
         &worker, 1, 30000, &quiescence);
-    bool ok = first && new_ok && finished && zombie && frozen && removed &&
+    bool ok = g_snapshot_valid && first && new_ok && finished && zombie && frozen && removed &&
               quiescence.handles_gone == 1 && !quiescence.free_inflight;
     serial_write_all("[ACCOUNT][LIFECYCLE] ");
     serial_write_all(ok ? "PASS" : "FAIL");

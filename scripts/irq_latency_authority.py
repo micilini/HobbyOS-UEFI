@@ -63,14 +63,16 @@ def option(argv, name):
     return argv[argv.index(name)+1]
 
 
-def verify_snapshot(row, launch, guest_cpus=8, *, require_capacity=True, diagnostic_backend=False):
-    require(row['schema'] == 1 and row['guest_cpus'] == guest_cpus and row['placement_changed'] is False,
+def verify_snapshot(row, launch, guest_cpus=8, *, require_capacity=True, diagnostic_backend=False,
+                    placement_plan=None):
+    placed = placement_plan is not None
+    require(row['schema'] == 1 and row['guest_cpus'] == guest_cpus and row['placement_changed'] is placed,
             'host profile or changed placement')
     usable, rate = capacity(row['affinity'], row['online'], row['cgroup'])
     require(row['usable_cpus'] == sorted(usable) and
             Fraction(row['capacity_numerator'], row['capacity_denominator']) == rate and
             row['capacity_sufficient'] == (rate >= guest_cpus), 'host reported capacity differs')
-    require(not require_capacity or rate >= guest_cpus, 'host oversubscription')
+    require(placed or not require_capacity or rate >= guest_cpus, 'host oversubscription')
     require(row['kvm_open'] == 'PASS' and row['vm_pid'] == row['observed_pid'], 'host observed VM identity')
     processes = row['qemu_processes']
     require(len(processes) == 1 and processes[0]['pid'] == row['vm_pid'], 'host concurrent or missing VM')
@@ -93,11 +95,28 @@ def verify_snapshot(row, launch, guest_cpus=8, *, require_capacity=True, diagnos
     require(len(set(tids)) == guest_cpus and set(tids) <= {thread['tid'] for thread in threads},
             'host vCPU to native thread identity')
     vcpus = [thread for thread in threads if thread['tid'] in tids]
+    placement_proof = None
+    if placed:
+        import host_tickless_boot as B
+        import host_tickless_placement as P
+        recorded = row['host_placement']
+        require(recorded['contract'] == 'ISOLATED_HOST_DIAGNOSTIC' and
+                recorded['plan_sha256'] == P.identity(placement_plan), 'host placement contract identity')
+        B.readiness(placement_plan, recorded['host_configuration'])
+        require(recorded['host_configuration']['boot_id'] == row['host_boot_id'] and
+                0 < recorded['applied_monotonic_ns'] < row['collection_begin_ns'],
+                'host placement epoch or chronology')
+        require(P.lifetime(row['process_stat_begin']) == P.lifetime(row['process_stat_end']) ==
+                tuple(recorded['vm_lifetime']), 'host placement process lifetime')
+        require(row['affinity'] == next(t['affinity'] for t in threads if t['tid'] == row['vm_pid']),
+                'host placement main thread differs')
+        placement_proof = B.assignment(placement_plan, row)
     for thread in threads:
         thread_usable, thread_rate = capacity(thread['affinity'], row['online'], thread['cgroup'])
-        require(thread_usable == usable and thread['affinity'] == row['affinity'] and
-                thread_rate == rate and (not require_capacity or thread_rate >= guest_cpus),
-                'host thread affinity or quota contradicts default placement')
+        if not placed:
+            require(thread_usable == usable and thread['affinity'] == row['affinity'] and
+                    thread_rate == rate and (not require_capacity or thread_rate >= guest_cpus),
+                    'host thread affinity or quota contradicts default placement')
         require(len(thread['schedstat'].split()) == 3 and all(v.isdecimal() for v in thread['schedstat'].split()),
                 'host scheduler observation unavailable')
     topology = row['topology']
@@ -121,13 +140,18 @@ def verify_snapshot(row, launch, guest_cpus=8, *, require_capacity=True, diagnos
         require(fields.get('memory.current', '').isdecimal() and 'memory.events' in fields,
                 'host memory accounting unavailable')
         memory_limits.append({'path': ancestor['path'], 'maximum': limit, 'high': fields['memory.high']})
-    return {'usable_cpus': sorted(usable), 'capacity': str(rate), 'vm_pid': row['vm_pid'],
-            'vcpu_threads': [thread['tid'] for thread in vcpus], 'memory_limits': memory_limits}
+    return {'usable_cpus': sorted(cpus(placement_plan['experiment_cpus'])) if placed else sorted(usable),
+            'capacity': placement_proof['capacity'] if placed else str(rate), 'vm_pid': row['vm_pid'],
+            'vcpu_threads': [thread['tid'] for thread in vcpus], 'memory_limits': memory_limits,
+            **({'placement': placement_proof, 'application_ns': recorded['applied_monotonic_ns'],
+                'main_thread_capacity': str(rate)} if placed else {})}
 
 
-def verify_series(rows, launch, guest_cpus=8, *, require_capacity=True, diagnostic_backend=False):
+def verify_series(rows, launch, guest_cpus=8, *, require_capacity=True, diagnostic_backend=False,
+                  placement_plan=None):
     require(len(rows) >= 3, 'host temporal coverage')
-    results = [verify_snapshot(row, launch, guest_cpus, require_capacity=require_capacity, diagnostic_backend=diagnostic_backend) for row in rows]
+    results = [verify_snapshot(row, launch, guest_cpus, require_capacity=require_capacity,
+               diagnostic_backend=diagnostic_backend, placement_plan=placement_plan) for row in rows]
     require(len({row['host_boot_id'] for row in rows}) == 1 and
             all(a['monotonic_ns'] < b['monotonic_ns'] for a, b in zip(rows, rows[1:])), 'host epoch or chronology')
     require(all(result == results[0] for result in results), 'host execution capacity changed')
@@ -142,15 +166,18 @@ def verify_series(rows, launch, guest_cpus=8, *, require_capacity=True, diagnost
     return {'status': 'PASS', 'authority': 'CAPTURED_HOST_CAPACITY_ONLY', **results[0]}
 
 
-def verify_profile_series(rows, launch, role, guest_cpus, *, diagnostic_backend=False):
+def verify_profile_series(rows, launch, role, guest_cpus, *, diagnostic_backend=False, placement_plan=None):
     require(role in ('DIAGNOSTIC_NO_ACCEPTANCE','CURRENT_TIMING_QUALIFICATION',
-                     'CURRENT_FUNCTIONAL_STRESS'), 'host unknown execution role')
+                     'CURRENT_FUNCTIONAL_STRESS','ISOLATED_HOST_DIAGNOSTIC'), 'host unknown execution role')
+    require((role == 'ISOLATED_HOST_DIAGNOSTIC') == (placement_plan is not None),
+            'host isolated placement role required')
     functional = role == 'CURRENT_FUNCTIONAL_STRESS'
     require(role=='DIAGNOSTIC_NO_ACCEPTANCE' or not any(arg in launch.get('argv',[]) for arg in ('-trace','-msg')),
             'diagnostic QEMU tracing cannot supply acceptance')
     require(not diagnostic_backend or role=='DIAGNOSTIC_NO_ACCEPTANCE', 'diagnostic RAM cannot supply timing acceptance')
     require(guest_cpus == (24 if functional else 8), 'host role/topology contract')
-    result = verify_series(rows, launch, guest_cpus, require_capacity=not functional, diagnostic_backend=diagnostic_backend)
+    result = verify_series(rows, launch, guest_cpus, require_capacity=not functional,
+                           diagnostic_backend=diagnostic_backend, placement_plan=placement_plan)
     return dict(result, guest_cpus=guest_cpus, role=role,
                 capacity_sufficient=Fraction(result['capacity']) >= guest_cpus,
                 timing_authority_eligible=role=='CURRENT_TIMING_QUALIFICATION' and not diagnostic_backend,

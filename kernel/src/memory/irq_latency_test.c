@@ -17,13 +17,31 @@
 #include "../smp/smp_topology.h"
 #include "../smp/cpu_request.h"
 #include "paging.h"
+#include "heap.h"
 #include "../libc/memory.h"
 #include "../libc/string.h"
 
 #if defined(HOBBYOS_SERIAL_PROOF_DIAGNOSTIC) && HOBBYOS_SERIAL_PROOF_DIAGNOSTIC
 #define latency_report stack_test_emit_checked
+#define CAL_WAITER_FORMAT " waiter=hpet-pause-v1"
 #else
 #define latency_report stack_test_emit
+#define CAL_WAITER_FORMAT ""
+#endif
+
+#if defined(HOBBYOS_IRQ_SMT_DIAGNOSTIC) && HOBBYOS_IRQ_SMT_DIAGNOSTIC
+#include "../core/irq_latency_sibling.h"
+#if defined(HOBBYOS_IRQ_SMT_GUARD) && HOBBYOS_IRQ_SMT_GUARD
+#define CAL_SIBLING_FORMAT " sibling=smt-hpet-guard-v3"
+#else
+#define CAL_SIBLING_FORMAT " sibling=smt-hpet-v1"
+#endif
+#define CAL_TAGS_FORMAT " tag_before=%llu tag_after=%llu"
+#define CAL_TAGS(probe) , U64((probe)->sibling_before), U64((probe)->sibling_after)
+#else
+#define CAL_SIBLING_FORMAT ""
+#define CAL_TAGS_FORMAT ""
+#define CAL_TAGS(probe)
 #endif
 
 #define CAL_WINDOWS_PER_CPU 64u
@@ -45,7 +63,11 @@ typedef struct {
     uint32_t worker, valid, complete, acquisition;
 } calibration_attempt_t;
 typedef struct {
+#if __STDC_HOSTED__
     calibration_attempt_t attempt[CAL_WINDOWS];
+#else
+    calibration_attempt_t *attempt;
+#endif
     irq_latency_capabilities_t caps[HOBBYOS_MAX_CPUS];
     uint32_t caps_seen[HOBBYOS_MAX_CPUS];
     irq_latency_timebase_t timebase[HOBBYOS_MAX_CPUS];
@@ -53,10 +75,18 @@ typedef struct {
     uint32_t valid_windows[HOBBYOS_MAX_CPUS], valid_probes[HOBBYOS_MAX_CPUS];
     uint64_t overhead[HOBBYOS_MAX_CPUS];
     uint32_t clock_errors[HOBBYOS_MAX_CPUS], observer_errors[HOBBYOS_MAX_CPUS];
+#if __STDC_HOSTED__
     irq_latency_point_ref_t points[2 * CAL_WINDOWS];
     irq_latency_point_disposition_t disposition[2 * CAL_WINDOWS];
     irq_latency_pair_t pairs[CAL_WINDOWS];
-    uint32_t order[2 * CAL_WINDOWS], pair_count, pairing_complete;
+    uint32_t order[2 * CAL_WINDOWS];
+#else
+    irq_latency_point_ref_t *points;
+    irq_latency_point_disposition_t *disposition;
+    irq_latency_pair_t *pairs;
+    uint32_t *order;
+#endif
+    uint32_t pair_count, pairing_complete;
     uint32_t next, stop, failed, workers, limit, joined;
 } calibration_series_t;
 typedef struct { task_handle_t handle; uint32_t series, index, done; } calibration_worker_t;
@@ -115,6 +145,9 @@ static bool calibration_collect(unsigned role)
 {
     calibration_series_t *series = &g_calibration[role];
     series->limit = CAL_WINDOWS_PER_CPU * g_cpu_count;
+#if defined(HOBBYOS_IRQ_SMT_DIAGNOSTIC) && HOBBYOS_IRQ_SMT_DIAGNOSTIC
+    irq_sibling_prepare();
+#endif
     for (unsigned i = 0; i < g_cpu_count; ++i) {
         calibration_worker_t *worker = &g_calibration_workers[role][i];
         worker->series = role; worker->index = i;
@@ -169,7 +202,7 @@ static bool calibration_select(unsigned role)
         }
     }
     series->pairing_complete=irq_latency_pairs_build(series->points,2*series->limit,
-        g_cpu_count,1,role,series->order,series->disposition,series->pairs,CAL_WINDOWS,&series->pair_count);
+        g_cpu_count,1,role,series->order,series->disposition,series->pairs,series->limit,&series->pair_count);
     for (unsigned i=0;i<series->pair_count;++i)
         if (series->pairs[i].valid) ++series->valid_windows[series->pairs[i].cpu];
     bool valid = series->pairing_complete;
@@ -233,8 +266,11 @@ static bool calibration_report(unsigned role, bool valid)
     if (!series->joined)
         return latency_report("[IRQ_LATENCY][CALIBRATION_INCOMPLETE] role=%u workers=%u joined=0 status=UNAVAILABLE_TIMEBASE\n",
                                role, series->workers) && false;
-    bool ok = latency_report("[IRQ_LATENCY][PAIRING] role=%u epoch=1 method=cpu-local-reference-pairs version=1 attempts=%u points=%u probes=%u workers=%u target_ns=20000000 deadline_ms=120000 pairs=%u complete=%u\n",
+    bool ok = latency_report("[IRQ_LATENCY][PAIRING] role=%u epoch=1 method=cpu-local-reference-pairs version=1 attempts=%u points=%u probes=%u workers=%u target_ns=20000000 deadline_ms=120000 pairs=%u complete=%u" CAL_WAITER_FORMAT CAL_SIBLING_FORMAT "\n",
         role,series->limit,2*series->limit,4*series->limit,series->workers,series->pair_count,series->pairing_complete);
+#if defined(HOBBYOS_IRQ_SMT_DIAGNOSTIC) && HOBBYOS_IRQ_SMT_DIAGNOSTIC
+    ok &= irq_sibling_report(role);
+#endif
     for (unsigned i=0;i<series->workers;++i) {
         const calibration_worker_t *worker=&g_calibration_workers[role][i];
         ok &= latency_report("[IRQ_LATENCY][CALIBRATION_WORKER] role=%u index=%u task=%llu lifecycle=%llu done=%u joined=%u\n",
@@ -242,8 +278,14 @@ static bool calibration_report(unsigned role, bool valid)
     }
     for (unsigned i = 0; i < series->limit; ++i) {
         const calibration_attempt_t *attempt = &series->attempt[i];
+#if defined(HOBBYOS_SERIAL_PROOF_DIAGNOSTIC) && HOBBYOS_SERIAL_PROOF_DIAGNOSTIC
+        ok &= latency_report("[IRQ_LATENCY][WINDOW] role=%u index=%u worker=%u complete=%u valid=%u acquisition=%u polls=%u pause_batches=%u\n",
+                              role, i, attempt->worker, attempt->complete, attempt->valid, attempt->acquisition,
+                              attempt->window.polls, attempt->window.pause_batches);
+#else
         ok &= latency_report("[IRQ_LATENCY][WINDOW] role=%u index=%u worker=%u complete=%u valid=%u acquisition=%u\n",
                               role, i, attempt->worker, attempt->complete, attempt->valid, attempt->acquisition);
+#endif
         ok &= point_line(role, i, "begin", &attempt->window.begin, attempt->window.begin.period_fs);
         ok &= point_line(role, i, "end", &attempt->window.end, attempt->window.end.period_fs);
         for (unsigned j = 0; j < CAL_PROBES_PER_WINDOW; ++j) {
@@ -253,8 +295,8 @@ static bool calibration_report(unsigned role, bool valid)
                 U64(probe->inner_end), U64(probe->outer_end), U64(probe->switch_before), U64(probe->switch_after),
                 U64(probe->sequence_before), U64(probe->sequence_after), U64(probe->irq_before), U64(probe->irq_after), probe->valid);
 #if defined(HOBBYOS_IRQ_ENTRY_DIAGNOSTIC) && HOBBYOS_IRQ_ENTRY_DIAGNOSTIC
-            ok &= latency_report("[IRQ_LATENCY][ENTRY_CHECKPOINT] role=%u epoch=1 index=%u probe=%u cpu=%u sequence=%llu method=entry-return-checkpoints version=2 tsc=%llu exit_tsc=%llu\n",
-                role, i, j, probe->cpu, U64(probe->sequence_after), U64(probe->entry_checkpoint), U64(probe->exit_checkpoint));
+            ok &= latency_report("[IRQ_LATENCY][ENTRY_CHECKPOINT] role=%u epoch=1 index=%u probe=%u cpu=%u sequence=%llu method=entry-return-checkpoints version=2 tsc=%llu exit_tsc=%llu" CAL_TAGS_FORMAT "\n",
+                role, i, j, probe->cpu, U64(probe->sequence_after), U64(probe->entry_checkpoint), U64(probe->exit_checkpoint) CAL_TAGS(probe));
 #endif
         }
     }
@@ -305,7 +347,7 @@ static bool witness_line(unsigned cpu, const char *kind, unsigned index,
 static bool component_report(uint32_t cpu)
 {
     bool ok = true;
-    for (unsigned operation = 1; operation <= 4; ++operation) {
+    for (unsigned operation = 1; operation <= 5; ++operation) {
         irq_latency_component_t callback, request;
         if (!irq_latency_components(cpu, operation, &callback, &request)) return false;
         uint64_t ns = 0, hz = g_calibration[0].timebase[cpu].conversion_hz;
@@ -431,7 +473,7 @@ static bool heap_stage_report(unsigned cpu)
         bool frequency=!g_calibration[0].clock_errors[cpu] && !g_calibration[1].clock_errors[cpu] &&
             irq_latency_interior_minimum(r->maximum_cycles,g_calibration[0].timebase[cpu].upper_hz,
                 g_calibration[1].timebase[cpu].upper_hz,&upper,&minimum);
-        ok &= latency_report("[IRQ_LATENCY][HEAP_STAGE] cpu=%u operation=%u method=continuous-mask-heap-stages version=1 epoch=1 count=%llu invalid=%llu last_sequence=%llu sequence=%llu cycles=%llu marks=%llu metadata_count=%llu interpretation=OBSERVER_INCLUSIVE_STAGE wait_start=%llu acquired=%llu pending_begin=%llu pending_end=%llu requested_pages=%llu frequency_upper=%llu minimum_ns=%llu frequency_valid=%u authority=DIAGNOSTIC_MINIMUM_EXPOSURE_ONLY below_budget=NOT_ESTABLISHED\n",
+        ok &= latency_report("[IRQ_LATENCY][HEAP_STAGE] cpu=%u operation=%u method=continuous-mask-heap-stages version=2 epoch=1 count=%llu invalid=%llu last_sequence=%llu sequence=%llu cycles=%llu marks=%llu metadata_count=%llu interpretation=OBSERVER_INCLUSIVE_STAGE wait_start=%llu acquired=%llu pending_begin=%llu pending_end=%llu requested_pages=%llu frequency_upper=%llu minimum_ns=%llu frequency_valid=%u authority=DIAGNOSTIC_MINIMUM_EXPOSURE_ONLY below_budget=NOT_ESTABLISHED\n",
             cpu,op,U64(r->count),U64(r->invalid),U64(r->last_sequence),U64(e->sequence),U64(r->maximum_cycles),
             U64(e->marks),U64(r->metadata_count),U64(e->wait_start),U64(e->acquired),U64(e->pending_begin),U64(e->pending_end),
             U64(e->requested_pages),U64(upper),U64(minimum),frequency);
@@ -509,6 +551,20 @@ static bool clocksource_terminal_report(unsigned cpu)
 {
     const clocksource_terminal_t *s=clocksource_terminal_read(cpu);
     if(!s)return false;
+    if(s->source==CLOCKSOURCE_TSC || s->epoch==5) {
+        bool ok=latency_report("[IRQ_LATENCY][TSC_TERMINAL] version=1 cpu=%u source=%u epoch=%llu reason=%u busy=%u reads=%llu references=%llu maximum_reference_ns=%llu last_tsc=%llu last_ns=%llu frequency=%llu multiplier=%llu origin_counter=%llu origin_ns=%llu result=%u\n",
+            cpu,s->source,U64(s->epoch),s->reason,s->busy,U64(s->reads),U64(s->references),
+            U64(s->maximum_reference_ns),U64(s->last_tsc),U64(s->last_ns),
+            U64(s->native_conversion.frequency),U64(s->native_conversion.multiplier),
+            U64(s->native_conversion.origin_counter),U64(s->native_conversion.origin_ns),s->native_result);
+        for(unsigned point=0;s->references && point<2;++point) {
+            const tsc_reference_t *p=point ? &s->native_maximum : &s->native_previous;
+            ok &= latency_report("[IRQ_LATENCY][TSC_REFERENCE] version=1 cpu=%u epoch=%llu point=%u before=%llu after=%llu ticks=%llu ns=%llu period=%llu mode=%u retries=%u valid=%u\n",
+                cpu,U64(s->epoch),point,U64(p->before),U64(p->after),U64(p->ticks),U64(p->ns),
+                U64(p->period_fs),p->mode,p->retries,p->valid);
+        }
+        return ok && !s->busy && s->source==CLOCKSOURCE_TSC && !s->reason;
+    }
     bool ok=latency_report("[IRQ_LATENCY][CLOCKSOURCE_TERMINAL] version=3 cpu=%u source=%u epoch=%llu reason=%u busy=%u registered=%u reads=%llu references=%llu maximum_reference_ns=%llu last_tsc=%llu last_ns=%llu\n",
         cpu,s->source,U64(s->epoch),s->reason,s->busy,s->registered,U64(s->reads),U64(s->references),
         U64(s->maximum_reference_ns),U64(s->last_tsc),U64(s->last_ns));
@@ -660,10 +716,10 @@ static bool activation_report(bool valid)
 #else
 #define IRQ_PROOF_OUTPUT_VERSION "2"
 #endif
-    return latency_report("[IRQ_LATENCY][BEGIN] cpus=%u budget_ns=50000 epoch=1 calibration=cpu-local-reference-pairs calibration_version=1 witness_cells=29 schema=2 primitive=" IRQ_LATENCY_PRIMITIVE " identity_method=stack-mask-identity-v2 entry_admission=entry-admission-cookie-v1 observer_updates=nested-observer-precheck-v2 mmio_identity=continuous-mask-mmio-identity-v1 writeback_method=%s request_timing=request-local-cycles-v1 proof_output=" IRQ_PROOF_OUTPUT_VERSION " heap_method=%s heap_operation_method=%s clock_body_method=%s tick_body_method=%s detail_policy=%s closure=snapshot-before-post-calibration-v1 status=%s\n",
+    return latency_report("[IRQ_LATENCY][BEGIN] cpus=%u budget_ns=50000 epoch=1 calibration=cpu-local-reference-pairs calibration_version=1 " IRQ_LATENCY_WITNESS_FORMAT " primitive=" IRQ_LATENCY_PRIMITIVE " identity_method=stack-mask-identity-v2 entry_admission=entry-admission-cookie-v1 observer_updates=nested-observer-precheck-v2 mmio_identity=continuous-mask-mmio-identity-v1 writeback_method=%s request_timing=request-local-cycles-v1 cache_operations=5 proof_output=" IRQ_PROOF_OUTPUT_VERSION " heap_method=%s heap_operation_method=%s clock_body_method=%s tick_body_method=%s detail_policy=%s closure=snapshot-before-post-calibration-v1 status=%s\n",
                          g_cpu_count,
 #if defined(HOBBYOS_IRQ_ENTRY_DIAGNOSTIC) && HOBBYOS_IRQ_ENTRY_DIAGNOSTIC
-        "continuous-mask-wbinvd-v1","continuous-mask-heap-stages-v1","heap-metadata-callsite-v1","masked-clock-segment-v3","lapic-handler-body-v4",
+        "continuous-mask-wbinvd-v1","continuous-mask-heap-stages-v2","heap-metadata-callsite-v1","masked-clock-segment-v3","lapic-handler-body-v4",
 #else
         "unavailable","unavailable","unavailable","unavailable","unavailable",
 #endif
@@ -676,11 +732,53 @@ static bool activation_report(bool valid)
         latency_report("[IRQ_LATENCY][STACK_COVERAGE_METHOD] version=1 cpus=%u epoch=1\n", g_cpu_count);
 }
 
+#if !__STDC_HOSTED__
+/* Both passes are retained through reporting. The single begin owner
+ * allocates before launching workers or measuring an interrupt boundary. */
+static bool calibration_storage(void)
+{
+    if (!g_cpu_count || g_cpu_count > HOBBYOS_MAX_CPUS) return false;
+    size_t n = CAL_WINDOWS_PER_CPU * g_cpu_count;
+    for (unsigned role=0;role<2;++role) {
+        calibration_series_t *s=&g_calibration[role];
+        s->attempt=kmalloc(n*sizeof(*s->attempt));
+        s->points=kmalloc(2*n*sizeof(*s->points));
+        s->disposition=kmalloc(2*n*sizeof(*s->disposition));
+        s->pairs=kmalloc(n*sizeof(*s->pairs));
+        s->order=kmalloc(2*n*sizeof(*s->order));
+        if (!s->attempt || !s->points || !s->disposition || !s->pairs || !s->order) {
+            for (unsigned i=0;i<=role;++i) {
+                calibration_series_t *p=&g_calibration[i];
+                if (p->attempt) kfree(p->attempt);
+                if (p->points) kfree(p->points);
+                if (p->disposition) kfree(p->disposition);
+                if (p->pairs) kfree(p->pairs);
+                if (p->order) kfree(p->order);
+                p->attempt=NULL; p->points=NULL; p->disposition=NULL; p->pairs=NULL; p->order=NULL;
+            }
+            return false;
+        }
+        memset(s->attempt,0,n*sizeof(*s->attempt));
+        memset(s->points,0,2*n*sizeof(*s->points));
+        memset(s->disposition,0,2*n*sizeof(*s->disposition));
+        memset(s->pairs,0,n*sizeof(*s->pairs));
+        memset(s->order,0,2*n*sizeof(*s->order));
+    }
+    return true;
+}
+#endif
+
 int irq_latency_test_begin(void)
 {
     uint32_t expected = 0;
     if (!irq_is_enabled() || !tlb_fixture_proof_configured() || !__atomic_compare_exchange_n(&g_latency_test_state, &expected, 1,
             false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) return 1;
+#if !__STDC_HOSTED__
+    if (!calibration_storage()) {
+        __atomic_store_n(&g_latency_test_state,5,__ATOMIC_RELEASE);
+        return 1;
+    }
+#endif
     bool valid = irq_latency_identity_prepare() && calibration_collect(0);
     if (valid) valid = calibration_select(0);
     valid = calibration_report(0, valid) && valid;
@@ -741,10 +839,10 @@ int irq_latency_test_audit(void)
     for (uint64_t generation = 1; ok && generation <= completed; ++generation) {
         cpu_request_audit_t audit;
         if (!cpu_request_audit_copy(generation, &audit)) return 1;
-        const cpu_request_spec_t *s = &audit.spec;
+        const cpu_request_audit_spec_t *s=&audit.spec;
         const cpu_request_result_t *r = &audit.result;
         char identities[384]; size_t used = 0;
-        for (unsigned slot = 0; slot < g_cpu_count; ++slot) if (s->targets & (1u << slot)) {
+        for (unsigned slot = 0; slot < g_cpu_count; ++slot) if (slot<s->count) {
             int n = ksnprintf(identities + used, sizeof(identities) - used, "%s%u:%u", used ? "," : "", slot, s->apic[slot]);
             if (n < 1 || (size_t)n >= sizeof(identities) - used) return 1;
             used += (size_t)n;
@@ -755,7 +853,7 @@ int irq_latency_test_audit(void)
             U64(s->interval.last), U64(s->interval.pages), (unsigned)s->interval.strategy,
             r->requested, r->acknowledged, r->missing, r->failed, r->sent, r->send_failed,
             r->notifications, (unsigned)r->status, U64(r->elapsed_ns), identities);
-        for (unsigned slot=0;ok && slot<g_cpu_count;++slot) if (s->targets & (1u << slot)) {
+        for (unsigned slot=0;ok && slot<g_cpu_count;++slot) if (slot<s->count) {
             cpu_request_timing_t timing;
             char data[512];
             ok=cpu_request_timing_copy(generation,slot,&timing) &&

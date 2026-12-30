@@ -92,8 +92,8 @@ static void roots(void)
     e=&temporary.tables[2].cpu->entries[0]; saved=*e;
     *e=0x83; CHECK(!bootstrap_tables_verify(&temporary)); *e=saved; CHECK(bootstrap_tables_verify(&temporary));
     const uint32_t ids[]={0,2,4,6};
-    CHECK(!bootstrap_lifetime_begin(&life,9,UINT64_C(0x100000000),build.tables[0].table.physical,14,ids,4));
-    CHECK(bootstrap_lifetime_begin(&life,9,temporary.tables[0].physical,build.tables[0].table.physical,14,ids,4));
+    CHECK(!bootstrap_lifetime_begin(&life,9,UINT64_C(0x100000000),build.tables[0].table.physical,&(smp_mask_t){{14}},ids,4));
+    CHECK(bootstrap_lifetime_begin(&life,9,temporary.tables[0].physical,build.tables[0].table.physical,&(smp_mask_t){{14}},ids,4));
     temporary.published=true;
     CHECK(!bootstrap_tables_abort(&temporary));
     CHECK(!bootstrap_tables_retire(&temporary,&life));
@@ -158,7 +158,7 @@ static void absence(void)
     bootstrap_lifetime_t empty={0};
     CHECK(!bootstrap_lifetime_not_needed(&empty,0x100000,4));
     CHECK(bootstrap_lifetime_not_needed(&empty,0x100000,1));
-    CHECK(empty.state==BOOTSTRAP_NOT_NEEDED && !empty.root && !empty.count && !empty.intended);
+    CHECK(empty.state==BOOTSTRAP_NOT_NEEDED && !empty.root && !empty.count && smp_empty(&empty.intended));
     CHECK(!bootstrap_lifetime_not_needed(&empty,0x100000,1));
     CHECK(!bootstrap_lifetime_start(&empty,0,0,1));
     CHECK(!bootstrap_lifetime_seal(&empty,0x100000));
