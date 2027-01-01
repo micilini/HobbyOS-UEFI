@@ -6,12 +6,13 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <stddef.h>
+#include "../../../core/interrupt_vectors.h"
+#include "usb_ownership.h"
 
 #define USB_HUB_MAX_DEPTH 5
 
-#define USB_HUB_MAX_PORTS 15
-
-#define USB_HUB_MAX_HUBS 16
+/* A hub uses one of the controller's admitted nonzero device slots. */
+#define USB_HUB_MAX_HUBS 63
 
 #define USB_CLASS_HUB 0x09
 
@@ -93,6 +94,7 @@ typedef struct __attribute__((packed))
 
 typedef struct
 {
+    unsigned controller;
     uint8_t valid;
     uint8_t slot_id;
     uint8_t hub_depth;
@@ -118,6 +120,7 @@ typedef struct
 
 typedef struct usb_device_context
 {
+    unsigned controller;
     uint8_t slot_id;
     uint8_t root_port;
     uint32_t route_string;
@@ -134,11 +137,12 @@ typedef struct usb_device_context
 
 } usb_device_context_t;
 
-void usb_hub_init(void);
+void usb_hub_init(unsigned hc);
 
 int usb_is_hub_device(uint8_t dev_class);
 
 int usb_hub_enumerate(
+    unsigned hc,
     uint8_t slot_id,
     uint8_t root_port,
     uint32_t route_string,
@@ -147,50 +151,59 @@ int usb_hub_enumerate(
     uint8_t port_on_parent,
     int is_usb3);
 
-int usb_hub_get_descriptor(uint8_t slot_id, int is_usb3, void *out_desc);
+int usb_hub_get_descriptor(unsigned hc, uint8_t slot_id, int is_usb3, void *out_desc);
 
-int usb_hub_get_port_status(uint8_t slot_id, uint8_t port, usb_hub_port_status_t *out_status);
+int usb_hub_get_port_status(unsigned hc, uint8_t slot_id, uint8_t port, usb_hub_port_status_t *out_status);
 
-int usb_hub_set_port_feature(uint8_t slot_id, uint8_t port, uint8_t feature);
+int usb_hub_set_port_feature(unsigned hc, uint8_t slot_id, uint8_t port, uint8_t feature);
 
-int usb_hub_clear_port_feature(uint8_t slot_id, uint8_t port, uint8_t feature);
+int usb_hub_clear_port_feature(unsigned hc, uint8_t slot_id, uint8_t port, uint8_t feature);
 
-int usb_hub_reset_port(uint8_t slot_id, uint8_t port);
+int usb_hub_reset_port(unsigned hc, uint8_t slot_id, uint8_t port);
 
-int usb_hub_set_depth(uint8_t slot_id, uint8_t depth);
+int usb_hub_set_depth(unsigned hc, uint8_t slot_id, uint8_t depth);
 
-int usb_hub_power_on_ports(uint8_t slot_id, uint8_t num_ports);
+int usb_hub_power_on_ports(unsigned hc, uint8_t slot_id, uint8_t num_ports);
 
-uint32_t usb_hub_calc_route_string(uint32_t parent_route, uint8_t port);
+uint32_t usb_hub_calc_route_string(unsigned hc, uint32_t parent_route, uint8_t port);
 
-uint8_t usb_hub_get_port_speed(uint16_t port_status, int is_usb3_hub);
+uint8_t usb_hub_get_port_speed(unsigned hc, uint16_t port_status, int is_usb3_hub);
 
-usb_hub_info_t *usb_hub_find_by_slot(uint8_t slot_id);
+usb_hub_info_t *usb_hub_find_by_slot(unsigned hc, uint8_t slot_id);
 
-uint8_t usb_hub_get_root_port(usb_device_context_t *ctx);
+uint8_t usb_hub_get_root_port(unsigned hc, usb_device_context_t *ctx);
 
 int usb_hub_build_device_context(
+    unsigned hc,
     uint8_t parent_hub_slot,
     uint8_t port_on_hub,
     uint8_t device_speed,
     usb_device_context_t *out_ctx);
 
-bool usb_hub_context_current(const usb_device_context_t *ctx);
+bool usb_hub_context_current(unsigned hc, const usb_device_context_t *ctx);
 
-int usb_hub_needs_tt(uint8_t device_speed, uint8_t parent_hub_speed);
+int usb_hub_needs_tt(unsigned hc, uint8_t device_speed, uint8_t parent_hub_speed);
 
-int usb_hub_probe_ports(int hub_idx);
+int usb_hub_probe_ports(unsigned hc, int hub_idx);
 
-void usb_hub_print_tree(void);
+void usb_hub_print_tree(unsigned hc);
 
-usb_hub_info_t *usb_hub_get_list(void);
+usb_hub_info_t *usb_hub_get_list(unsigned hc);
 
-int usb_hub_get_count(void);
+int usb_hub_get_count(unsigned hc);
 
-void usb_hub_poll_all(void);
+void usb_hub_poll_all(unsigned hc);
 #ifdef HOBBYOS_SELFTEST
-bool usb_hub_snapshot(unsigned index, usb_hub_info_t *out);
+bool usb_hub_snapshot(unsigned hc, unsigned index, usb_hub_info_t *out);
 #endif
-void usb_hub_invalidate_by_slot(uint8_t slot_id);
+/* A root and every reachable child, with each slot represented at most once.
+ * The IRQ invalidates input immediately. Only deferred work issues commands. */
+typedef struct {
+    uint8_t count, slots[63];
+    uint64_t generation[63];
+} usb_hub_retirement_t;
+void usb_hub_disconnect_tree(unsigned hc, uint8_t slot, usb_hub_retirement_t *tree);
+bool usb_hub_retire_tree(unsigned hc, usb_hub_retirement_t *tree);
+void usb_hub_invalidate_by_slot(unsigned hc, uint8_t slot_id);
 
 #endif

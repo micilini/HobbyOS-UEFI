@@ -24,8 +24,8 @@ https://cdrdv2-public.intel.com/868137/325462-089-sdm-vol-1-2abcd-3abcd-4.pdf
 The rules used are Volume 1, Chapter 21, Tables 21-14 (04H), 21-31/32 (0BH),
 21-62 (1AH), 21-69/70 (1FH), and Volume 3A section 10.9.4 for APIC partitioning.
 This identifies the consulted edition/sections, not authentication of the entire
-manual. Linux's x86 topology documentation and Intel's hybrid architecture guide
-are conceptual references only; no implementation is copied.
+manual. The x86 topology and hybrid architecture guides provided conceptual
+background for the original HobbyOS implementation.
 
 ## Bounded collection and publication
 

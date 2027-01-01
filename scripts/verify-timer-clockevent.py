@@ -192,7 +192,7 @@ def verify_fair_source_manifests(scope: str) -> None:
         "scripts/test-timer-clockevent.sh",
         "scripts/verify-timer-clockevent.py",
         "docs/timer-clocksource-clockevent.md",
-        "docs/test-reports/TIMER_CLOCKEVENT_CERTIFICATION.md",
+        "docs/development/TIMER_CLOCKEVENT_CERTIFICATION.md",
         "AGENTS.md", "README.md",
     }
     require(set(parse_manifest(source_before)) == expected_source,

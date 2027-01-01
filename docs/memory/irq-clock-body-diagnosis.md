@@ -51,15 +51,12 @@ the current complete workload/calibration and mandatory-maxima detail policy.
 Its sole changed feature is this clock-body observation. Its role is
 diagnostic; its outcome cannot become a timing-series success.
 
-The architectural ordering audit is separate. Linux v6.12
-[`rdtsc_ordered`](https://raw.githubusercontent.com/torvalds/linux/v6.12/arch/x86/include/asm/msr.h)
-documents a locally ordered read, whereas HobbyOS currently also drains prior
-stores. That distinction warrants an architectural proof before any change;
-this experiment retains the existing primitive. Linux's
-[`timekeeping`](https://raw.githubusercontent.com/torvalds/linux/v6.12/kernel/time/timekeeping.c)
-separates sampling and publication under different synchronization assumptions.
-No implementation is copied, and moving a sample outside masking without
-revalidating HobbyOS CPU-local history is not justified by that example.
+The architectural ordering audit is separate. The reference helper
+`rdtsc_ordered` in version 6.12 orders a local read. HobbyOS also drains prior
+stores, so this experiment keeps the existing primitive. The reference clock
+samples and publishes time under different synchronization rules. Moving a
+sample outside the masked interval in HobbyOS would require revalidating the
+CPU-local history.
 
 ## Revalidated sampling successor
 

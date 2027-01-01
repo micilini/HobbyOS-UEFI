@@ -1036,9 +1036,9 @@ report_gate(){
   current_stage=report
   ensure_ledger
   ledger_json_write
-  [[ -f docs/test-reports/TMV1-CL-13-taskman-v1-certification.md ]]
-  [[ -f docs/test-reports/TMV1-CL-13-visual-checklist.md ]]
-  [[ -f docs/test-reports/TMV1-CL-13-FIX12-soak-status-oracle.md ]]
+  [[ -f docs/taskman-v1/TMV1-CL-13-taskman-v1-certification.md ]]
+  [[ -f docs/taskman-v1/TMV1-CL-13-visual-checklist.md ]]
+  [[ -f docs/taskman-v1/TMV1-CL-13-FIX12-soak-status-oracle.md ]]
   local item stage scenario
   local -a required
   required=(
@@ -1063,7 +1063,7 @@ if data.get("status") != "PASS":
 PY
   record report certification 0 host documentation \
     'ledger + certification report' PASS 0 \
-    docs/test-reports/TMV1-CL-13-taskman-v1-certification.md
+    docs/taskman-v1/TMV1-CL-13-taskman-v1-certification.md
   ledger_json_write
 }
 

@@ -41,6 +41,15 @@ typedef struct {
 } scheduler_queue_snapshot_t;
 bool scheduler_queue_snapshot(cpu_slot_t slot, scheduler_queue_snapshot_t *out);
 
+#ifdef HOBBYOS_SCALING_PROBE
+/* Independent monotonic counters, never used to make scheduling decisions. */
+typedef struct {
+    uint64_t published, local, coalesced, submitted, received, redundant;
+    uint64_t pre_timeout, send_failed, indeterminate;
+} scheduler_notice_counters_t;
+bool scheduler_notice_counters(cpu_slot_t slot, scheduler_notice_counters_t *out);
+#endif
+
 typedef struct
 {
     uint64_t idle_rsp;
@@ -121,6 +130,10 @@ typedef struct
     uint32_t test_stack_node_plus_one;
     /* Synchronous input only, consumed before scheduler publication. */
     struct stack_test_batch *test_stack_batch;
+#ifdef HOBBYOS_BACKGROUND_PROBE
+    /* Synchronous output before the publishing queue is released. */
+    uint64_t *test_ready_ns;
+#endif
 #endif
     /* NULL permits every admitted participant. Explicit masks are copied. */
     const cpu_topology_mask_t *affinity;
@@ -287,7 +300,7 @@ typedef enum {
     TASK_TRANSITION_NONE, TASK_TRANSITION_WAIT, TASK_TRANSITION_EXIT,
     TASK_TRANSITION_INVALID, TASK_TRANSITION_WAKE
 } task_transition_t;
-#define TASK_SNAPSHOT_SCHEMA 5u
+#define TASK_SNAPSHOT_SCHEMA 6u
 
 typedef enum {
     TASK_OBSERVE_OK, TASK_OBSERVE_INVALID, TASK_OBSERVE_CAPACITY,
@@ -348,7 +361,15 @@ typedef struct
     uint32_t runqueue_slot;
     uint64_t runqueue_generation;
     task_wake_intent_t wake_intent;
+    /* Zero end time means there is no completed CPU interval yet. */
+    uint64_t last_run_end_ns;
+    uint32_t last_run_slot;
+    uint16_t allowed_count, first_allowed_cpu;
+    uint8_t affinity_restricted;
 } task_snapshot_t;
+
+/* Read the immutable policy only for the selected lifetime. */
+bool scheduler_snapshot_affinity(task_handle_t handle, task_affinity_t *out);
 
 typedef struct
 {
@@ -364,6 +385,10 @@ typedef struct
     task_handle_t first_task;
 } task_snapshot_result_t;
 
+/* Reusable scratch belongs to a single observer and never retains pins. */
+size_t scheduler_snapshot_workspace_bytes(uint32_t capacity);
+task_snapshot_result_t scheduler_snapshot_buffered(task_snapshot_t *out_entries,
+    uint32_t capacity, uint32_t offset, void *workspace, size_t bytes);
 task_snapshot_result_t scheduler_snapshot_tasks(task_snapshot_t *out_entries,
                                                 uint32_t capacity,
                                                 uint32_t offset);
@@ -473,6 +498,8 @@ typedef struct {uint64_t scans,batches,candidates,claimed,reaped,current_zombies
  uint64_t free_inflight,structural_faults,deferred_registry_ref;
  uint64_t retired_pending,free_running,reservation_refusals;} task_reaper_stats_t;
 void scheduler_reaper_stats_snapshot(task_reaper_stats_t *out);
+/* Fixed task and stack bytes pending retirement, already part of RAM usage. */
+uint64_t scheduler_pending_release_bytes(void);
 #ifdef HOBBYOS_SELFTEST
 /* Check after observing all fixture handles absent. The claim transaction
  * accounts for pending and running destructors before releasing S. */

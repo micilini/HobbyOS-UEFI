@@ -4,15 +4,29 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+#include "kernel/src/acpi/numa_topology.h"
 #include "kernel/src/drivers/serial.h"
 #include "kernel/src/graphics/console.h"
 #include "kernel/src/memory/heap.h"
+#include "kernel/src/memory/physical_internal.h"
 #include "kernel/src/memory/pmem.h"
 #include "kernel/src/shell/commands/cmd_mem.h"
 
+physical_contract_t g_physical_contract;
 static PmmReachability physical;
 static bool available;
-static unsigned checks;
+static unsigned checks, reports;
+
+PmmNumaInfo pmm_numa_info(void)
+{
+    return (PmmNumaInfo){.nodes = 2, .cpus = 4, .metadata_bytes = 128};
+}
+
+bool numa_topology_report(bool raw)
+{
+    ++reports;
+    return !raw;
+}
 
 uint64_t pmm_get_total_memory(void)
 {
@@ -87,7 +101,8 @@ int main(int argc, char **argv)
 
     char *command[] = {"mem", NULL};
     int status = cmd_mem(1, command);
-    if (checks != (unsigned)available || ferror(stdout) || ferror(stderr))
+    if (checks != (unsigned)available || reports != (unsigned)available ||
+        ferror(stdout) || ferror(stderr))
         return 2;
     return status;
 }

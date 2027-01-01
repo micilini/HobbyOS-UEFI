@@ -1,4 +1,4 @@
-# Console serial do HobbyOS no QEMU
+# Console serial de laboratório do HobbyOS
 
 C11.5-SERIAL permite consultas em uma UART 16550 de I/O em laboratório.
 O RX exige `SELFTEST=1 SERIAL_CONSOLE=1`. A produção conserva a transmissão
@@ -7,6 +7,49 @@ exige a opção adicional `SERIAL_PROOF_CONTROL=1`, descrita abaixo.
 Use uma conexão local privada. O CRC detecta
 corrupção de transporte e a sessão identifica o boot. Nenhum deles autentica
 um operador.
+
+## Diagnóstico de plataforma e migração
+
+O perfil `SERIAL_PLATFORM_CONTROL=1` usa o protocolo H2 numa UART do
+inventário. É uma opção explícita de laboratório. A produção continua
+com entrada pelo teclado e somente transmissão pela serial.
+
+Para uma imagem de laboratório com menu e UART em `0x40c0`, execute
+
+```sh
+make image SELFTEST=1 SELFTEST_AUTORUN=0 BOOT_MENU=1 \
+    SERIAL_CONSOLE=1 SERIAL_PLATFORM_CONTROL=1 SERIAL_CONSOLE_IO=0x40c0
+```
+
+Para a imagem de migração, acrescente `SCALING_PROBE=1 LOCK_VALIDATOR=1`.
+Use diretórios de construção separados e registre as identidades das imagens.
+O protocolo identifica o perfil em `@H2 P`. O coletor confere o menu, a
+seleção, o identificador da compilação, a porta e a sessão antes da carga.
+
+1. O controlador em `scripts/serial_platform_control.py` envia somente
+   sequências definidas. Cada solicitação tem identidade, sequência e CRC.
+   Uma falha encerra a tentativa. O controlador não repete o comando.
+2. No laboratório, o coletor consulta CPU, PCI, diagnósticos, USB e entrada.
+   Há duas pausas para retirar o hub externo e recolocá-lo. Uma seta para
+   a esquerda, pressionada e solta com o hub fora, testa o teclado
+   independente. Os contadores distinguem o teclado do canal serial.
+3. O teste ao vivo envia a saída modal após dez quadros conferidos. O
+   coletor verifica a memória e a liberação das quatro tarefas. Em seguida
+   roda a carga de 512 tarefas e consulta `mem` durante a execução. Registra
+   separadamente o progresso antes e depois do comando. Valores iguais
+   significam que nenhum lote terminou nesse intervalo.
+4. Durante essa carga, cada lote de até 16 tarefas guarda os registros
+   de alocação e liberação de pilhas. O controlador envia as linhas completas
+   antes de iniciar outro lote. O coletor confere os 512 pares, os endereços,
+   as gerações, as confirmações das CPUs e os CRCs. O tempo inclui a saída
+   serial e não serve para comparar a vazão do escalonador.
+5. Na migração, `cpu` fornece o mapa de APICs antes de selecionar os dois
+   slots. A tarefa que lê a serial precisa estar fora da CPU durante a prova.
+   Só se admite uma migração por partida.
+6. O reinício remoto exige um perfil habilitado, sessão limpa, estatísticas
+   finais e autorização vinculada à captura verificada. A confirmação
+   do pedido e o retorno efetivo ao GRUB são verificações distintas.
+   `shutdown` e comandos de texto livre ficam fora desse perfil.
 
 ## Controle finito das três cargas
 
@@ -131,7 +174,7 @@ já recebidos que aguardam a PTY. Os testes usam tráfego fragmentado, comunica�
 nos dois sentidos e encerramento sob pressão da PTY. Essa melhoria do transporte
 não atribui causa às falhas anteriores nem altera o UART ou os prazos do kernel.
 
-## Picocom no Linux
+## Picocom na máquina de captura
 
 O perfil de prova com controle exige `SELFTEST=1 IRQ_LATENCY=1
 SERIAL_CONSOLE=1 SERIAL_PROOF_DIAGNOSTIC=1 SERIAL_PROOF_CONTROL=1` e um
@@ -178,7 +221,7 @@ fragmentação de um byte, contrapressão do PTY, comandos simultâneos e a
 cobertura do fragmento final usando sockets e PTYs reais.
 
 Use Bash na raiz do repositório. O exemplo reserva um diretório curto e
-privado. O Linux abre o listener e o QEMU se conecta como cliente. Cada
+privado. O computador de captura abre o listener e o QEMU se conecta como cliente. Cada
 execução precisa de um diretório de saída novo.
 
 ```bash
@@ -228,7 +271,7 @@ launcher segue disponível ao omitir as duas variáveis de socket.
 
 O exemplo reutiliza a imagem COM1. O plano comum inclui consultas,
 duplicata, corrupção de CRC e comando proibido. O ensaio com teclado
-ocupado fica no validador de aceitação. Em um Linux com KVM disponível
+ocupado fica no validador de aceitação. Em uma máquina com KVM disponível
 execute o bloco seguinte no mesmo Bash após encerrar a VM anterior.
 
 ```bash
@@ -252,7 +295,7 @@ python3 -B scripts/hobbyos-serial.py replay "$lab/smoke"
 No lugar de `plan scripts/serial-smoke.json` também são aceitos `hello`,
 `stats` e `command 'mem'`. O modo `--listen` espera o banner e o marcador
 `[BOOT][RUNTIME_READY] PASS`, depois confirma a sessão por consulta.
-`--socket CAMINHO` conecta a um servidor Unix já ativo. `--tty CAMINHO`
+`--socket CAMINHO` conecta a um servidor local já ativo. `--tty CAMINHO`
 seleciona explicitamente uma TTY configurada em 115200 8N1, sem controle
 de fluxo. Esses dois modos permitem consulta após o banner.
 
@@ -294,7 +337,7 @@ um resultado incerto antes de qualquer ação adicional.
   `BUSY`. O dispatcher e os handlers do registro executam em contexto
   da task, após liberar os locks. O caminho serial só admite retorno
   síncrono. O histórico local não recebe o comando serial.
-- A lista completa no laboratório é `help`, `mem`, `cpu`, `ps`,
+- A lista de consultas no laboratório inclui `help`, `mem`, `cpu`, `ps`, `pci`, `diag`,
   `cpu topology`, `irq check`, `taskdiag check` e `taskdiag rcu`.
   O texto de `help` descreve o registro local mais amplo. A lista serial
   permanece restrita. Produção aceita zero comandos seriais.
@@ -302,6 +345,29 @@ um resultado incerto antes de qualquer ação adicional.
   Reúne texto do vídeo e, no modo automático, os registros específicos
   de topologia e RCU. A saída humana reaproveita as mensagens já emitidas
   e envia o texto que faltava pela porta selecionada.
+
+### Consulta de emergência
+
+Use `diag` sem argumentos. A saída indica se há vídeo de texto, se houve
+entrada PS/2, quantos teclados USB estão conectados e se a leitura serial
+está liberada. O primeiro evento PS/2 confirma o teclado. A presença da
+controladora por si só deixa a entrada em `input-unconfirmed`.
+
+- `rx=off` indica produção ou receptor indisponível. No laboratório
+  `pending` significa que o leitor ainda aguarda o fim do boot e `lab`
+  indica que o terminal serial já foi liberado. O valor `workload` identifica
+  o perfil separado W1 e não confirma um leitor ativo.
+- `[DIAG][CURRENT]` descreve este boot. `[DIAG][PREVIOUS]` pertence ao
+  firmware. `[DIAG][LAST]` usa a última falha observada entre as controladoras
+  xHCI. Uma controladora ocupada ou uma disputa pelo horário mais recente
+  deixa a causa indefinida. Uma recuperação preserva o histórico da falha.
+- `global_free` inclui apenas páginas livres no alocador global. A leitura
+  não espera pelo alocador se ele estiver ocupado. Para o censo detalhado
+  use `mem`. Os contadores podem mudar entre linhas.
+- A falta de fonte de texto ainda permite o envio pela UART. A ausência
+  de GOP antes da entrega ao kernel provoca parada do carregador, com
+  `[UEFI][STOP]` se houver uma UART operacional. O terminal não inicia
+  nesse caso. Sem saída funcional não há garantia de diagnóstico externo.
 
 ## Transmissão H2 e limites
 
@@ -452,7 +518,7 @@ O modo `--verify` relê bytes e recibos sem abrir um terminal ou iniciar VM.
 ## C12 futura, somente após autorização do mantenedor
 
 William identifica a placa PCI, o BAR de I/O 16550 aceito no BootInfo,
-a pinagem e o caminho estável do adaptador no Linux. Selecione a base
+a pinagem e o caminho estável do adaptador na máquina de captura. Selecione a base
 observada em `SERIAL_CONSOLE_IO`. Registre o identificador da imagem.
 William grava e inicia a máquina manualmente. Confirme a porta real e o
 boot no banner, feche o terminal de logs e só então use a TTY escolhida.
@@ -467,6 +533,6 @@ python3 -B scripts/hobbyos-serial.py replay c12-mem
 ```
 
 Compare a sessão, a porta, a identificação do build, o status, a integridade
-e as páginas livres. Receber logs comprova apenas HobbyOS → Linux.
+e as páginas livres. Receber logs comprova apenas HobbyOS → computador de captura.
 O cabo de retorno, a capacidade da placa real, a meta de 50 µs com IRQs
 mascaradas e o desempenho do i9 continuam pendentes.

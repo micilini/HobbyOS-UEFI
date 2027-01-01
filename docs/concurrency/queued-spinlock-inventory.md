@@ -84,7 +84,7 @@ that must survive a complete lock and unlock cycle.
 | `scripts/task-state-lock-host.c` | 165, 168, 170 | Task, transfer or queue ownership and isolation |
 | `scripts/task-state-locks-host.py` | 142 | Boundary and code generation mutations |
 | `scripts/task-state-scheduler-host.c` | 97, 303, 424 | Task, transfer or queue ownership and isolation |
-| `scripts/tests/per_cpu_preemption_test.c` | 46, 92, 116, 183, 189, 291, 292 | Boundary and code generation mutations |
+| `scripts/per_cpu_preemption_test.c` | 46, 92, 116, 183, 189, 291, 292 | Boundary and code generation mutations |
 | `scripts/usb-control-host.c` | 22, 24 | Explicit exclusion or IRQ model |
 | `scripts/usb-enumeration-host.c` | 36, 37, 47 | Explicit exclusion or IRQ model |
 | `scripts/usb-hotplug-host.c` | 11, 12, 13, 16, 18, 20, 22, 23 | Explicit exclusion or IRQ model |

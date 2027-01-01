@@ -191,7 +191,7 @@ class Live:
 
     def feed(self, data):
         # Opening the physical FTDI can supply an idle NUL prefix while the i9
-        # is still in Linux. Retain those bytes, but they are not a boot witness.
+        # is still running its host system. Retain those bytes, but they are not a boot witness.
         # Once any non-NUL arrives, the original 240-second budget is fixed.
         if data and self.deadline is None and (self.environment != 'physical' or data.strip(b'\0')):
             self.deadline = time.monotonic() + 240

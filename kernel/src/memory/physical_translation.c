@@ -180,11 +180,13 @@ bool physical_provenance_range(uint64_t first, uint64_t bytes, physical_kind_t k
 {
     uint64_t end;
     if (!g_physical_contract.ready || !physical_range_valid(first, bytes, &end)) return false;
+    if (kind == PHYSICAL_FIRMWARE && first < PHYSICAL_PAGE_BYTES) return false;
     uint64_t cursor = first;
     for (unsigned i = 0; i < g_physical_contract.count && cursor < end; ++i) {
         const physical_region_t *r = &g_physical_contract.regions[i];
         if (r->end <= cursor) continue;
         if (r->first > cursor || !(r->kind & kind)) return false;
+        if (kind == PHYSICAL_FIRMWARE && !firmware_storage_type(r->type)) return false;
         cursor = r->end < end ? r->end : end;
     }
     return cursor == end;

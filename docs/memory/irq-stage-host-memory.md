@@ -49,7 +49,6 @@ guest operation nor enumerate every KVM/EPT event. Zero faults do not exclude
 interference. No host time is subtracted. Historical rejected envelopes remain
 rejected, and preallocation cannot silently change the final timing profile.
 
-Conceptual references, with no implementation copied:
-[QEMU invocation](https://www.qemu.org/docs/master/system/invocation.html),
-[KVM timekeeping](https://docs.kernel.org/virt/kvm/x86/timekeeping.html), and
-[Linux v6.12 ordered TSC helper](https://raw.githubusercontent.com/torvalds/linux/v6.12/arch/x86/include/asm/msr.h).
+The review covered [QEMU invocation](https://www.qemu.org/docs/master/system/invocation.html),
+KVM timekeeping and the ordered TSC helper in version 6.12. The HobbyOS
+implementation is independent.

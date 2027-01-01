@@ -9,7 +9,7 @@ import memory_evidence as E
 import tlb_current as T
 
 SOURCE='kernel/src/core/scheduler.c'
-TEST='scripts/tests/scheduler_panic_identity_test.c'
+TEST='scripts/scheduler_panic_identity_test.c'
 FUNCTION='current_cpu_slot_pinned_or_panic'
 EXPECTED='SCHEDULER_PANIC_IDENTITY: PASS cases=6 peer=QUIET late_publication=HALTED unknown=REJECTED pin=REQUIRED\n'
 MUTATIONS=[

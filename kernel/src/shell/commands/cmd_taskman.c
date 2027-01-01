@@ -1,9 +1,17 @@
 #include "cmd_taskman.h"
+#ifdef HOBBYOS_SELFTEST
+#include "cmd_taskmantest.h"
+#include "taskman_cost.h"
+#include "../../core/input_router.h"
+#endif
 #include "taskman_view.h"
 #include "cmd_killtest.h"
 #include "cmd_reaptest.h"
 #include "../../core/modal_session.h"
 #include "../../core/modal_ui.h"
+#ifdef HOBBYOS_INPUT_TIMING
+#include "../../core/input_timing.h"
+#endif
 #include "../../core/task_metrics.h"
 #include "../../core/task_format.h"
 #include "../../core/spinlock.h"
@@ -46,9 +54,15 @@ typedef struct {
     uint64_t stable_frame_full_clears,tail_rows_cleared_by_present;
     uint64_t schema_builds,schema_failures,separator_mismatches;
     uint64_t field_overflows,field_truncations,split_overlaps;
+    uint64_t route_generation, next_sample_ms;
+    uint32_t painted_first, painted_selection;
+    bool painted;
+#ifdef HOBBYOS_INPUT_TIMING
+    input_event_t timed_selection;
+#endif
 } taskman_ui_context_t;
 
-static task_cpu_sampler_t g_taskman_sampler;
+static task_usage_sampler_t g_taskman_sampler;
 static taskman_stats_t g_taskman_stats;
 static spinlock_t g_taskman_stats_lock = SPINLOCK_INITIALIZER(LOCK_CLASS_TASKMAN_STATS);
 static volatile uint32_t g_test_cap=TASKMAN_V1_MAX_ENTRIES;
@@ -66,8 +80,6 @@ static uint64_t monotonic_delta(uint64_t end,uint64_t begin)
 {return end>=begin?end-begin:0;}
 static const char *layout_mode_name(taskman_layout_mode_t mode)
 {return mode==TASKMAN_LAYOUT_WIDE?"WIDE":mode==TASKMAN_LAYOUT_COMPACT?"COMPACT":mode==TASKMAN_LAYOUT_TOO_NARROW?"TOO_NARROW":"TOO_SHORT";}
-static void serial_dec(uint64_t value)
-{char digits[21];uint32_t count=0;do{digits[count++]=(char)('0'+value%10);value/=10;}while(value);while(count)serial_putc_all(digits[--count]);}
 static void record_full_frame(taskman_ui_context_t *c)
 {uint64_t now=clock_monotonic_ns();if(!c->full_frames)c->first_full_frame_ns=now;else{uint64_t gap=monotonic_delta(now,c->last_full_frame_ns);if(gap>c->max_full_frame_gap_ns)c->max_full_frame_gap_ns=gap;}c->last_full_frame_ns=now;c->full_frames++;}
 
@@ -87,9 +99,11 @@ bool taskman_layout_compute(uint32_t cols,uint32_t rows,uint32_t x,uint32_t y,ta
     uint32_t compact_min=taskman_table_minimum_width(TASKMAN_LAYOUT_COMPACT);
     uint32_t wide_min=taskman_table_minimum_width(TASKMAN_LAYOUT_WIDE);
     o->minimum_cols=compact_min;
-    if(x>=cols||cols-x<compact_min){o->mode=TASKMAN_LAYOUT_TOO_NARROW;o->summary_rows=2;o->footer_rows=2;o->minimum_rows=o->title_rows+o->summary_rows+o->column_header_rows+o->footer_rows+1;o->region_width=x<cols?cols-x:0;o->region_height=y<rows?rows-y:0;return true;}
+    if(x>=cols||cols-x<compact_min){o->mode=TASKMAN_LAYOUT_TOO_NARROW;o->summary_rows=2;o->footer_rows=4;o->minimum_rows=o->title_rows+o->summary_rows+o->column_header_rows+o->footer_rows+1;o->region_width=x<cols?cols-x:0;o->region_height=y<rows?rows-y:0;return true;}
     o->mode=cols-x>=wide_min?TASKMAN_LAYOUT_WIDE:TASKMAN_LAYOUT_COMPACT;
-    o->summary_rows=2;o->footer_rows=2;
+    o->summary_rows=2;
+    /* On a short console use the secondary summary and selection rows. */
+    o->footer_rows=y<rows && rows-y>=11 ? 6 : 4;
     uint32_t fixed=o->title_rows+o->summary_rows+o->column_header_rows+o->footer_rows;
     o->minimum_rows=fixed+1;
     if(y>=rows||rows-y<o->minimum_rows){o->mode=TASKMAN_LAYOUT_TOO_SHORT;o->region_width=cols-x;o->region_height=y<rows?rows-y:0;return true;}
@@ -116,31 +130,98 @@ void taskman_summary_compute(const task_snapshot_t *a,uint32_t n,taskman_summary
 {if(!o)return;memset(o,0,sizeof(*o));o->total_captured=n;for(uint32_t i=0;i<n;i++){switch(a[i].state){case TASK_RUNNING:o->running++;break;case TASK_READY:o->ready++;break;case TASK_BLOCKED:o->blocked++;break;case TASK_SLEEPING:o->sleeping++;break;case TASK_ZOMBIE:o->zombies++;break;default:break;}if(a[i].is_idle)o->idle++;if(a[i].kill_pending)o->kill_pending++;if(a[i].flags&TASK_FLAG_KILL_PROTECTED)o->protected_tasks++;else if(a[i].flags&TASK_FLAG_KILLABLE)o->killable++;}}
 
 void taskman_navigation_reconcile(taskman_navigation_t *v,const task_snapshot_t *a,uint32_t n,uint32_t rows)
-{if(!v)return;if(!rows)rows=1;v->page_count=n?(n+rows-1)/rows:1;uint32_t found=UINT32_MAX;if(v->selected_id)for(uint32_t i=0;i<n;i++)if(a[i].id==v->selected_id){found=i;break;}if(!n){v->page_index=0;v->selected_index=0;v->selected_id=0;}else{if(found!=UINT32_MAX)v->selected_index=found;
+{
+    if (!v) return;
+    if (!rows) rows=1;
+    v->page_count=n ? 1+(n-1)/rows : 1;
+    v->selection_changed=0;
+    uint32_t found=UINT32_MAX;
+    if (v->selected_id) {
+        for (uint32_t i=0;i<n;i++)
+            if (a[i].id==v->selected_id && a[i].lifecycle_generation==v->selected_generation) {
+                found=i;
+                break;
+            }
+        v->selection_changed=found==UINT32_MAX;
+    }
+    if (v->selection_changed || !n) v->affinity_page=v->affinity_pages=0;
+    if (!n) {
+        v->page_index=v->selected_index=0;
+        v->selected_id=v->selected_generation=0;
+    } else {
+        if (found!=UINT32_MAX) v->selected_index=found;
 #ifndef HOBBYOS_TASKMAN_NEGATIVE_NO_PAGE_CLAMP
-else if(v->selected_index>=n){v->selected_index=n-1;v->clamps++;}
-if(v->page_index>=v->page_count){v->page_index=v->page_count-1;v->clamps++;}
+        else if (v->selected_index>=n) {v->selected_index=n-1;v->clamps++;}
+        if (v->page_index>=v->page_count) {v->page_index=v->page_count-1;v->clamps++;}
 #endif
-if(v->selected_index<n){if(v->selected_index/rows!=v->page_index)v->page_index=v->selected_index/rows;v->selected_id=a[v->selected_index].id;}}v->first_visible=v->page_index*rows;v->last_visible=n?v->first_visible+rows-1:0;if(v->last_visible>=n&&n)v->last_visible=n-1;}
+        if (v->selected_index<n) {
+            /* Do not silently follow a recycled ID in the same ordinal slot. */
+            if (v->selection_changed && n>1 && a[v->selected_index].id==v->selected_id)
+                v->selected_index=v->selected_index+1<n ? v->selected_index+1 : v->selected_index-1;
+            v->page_index=v->selected_index/rows;
+            v->selected_id=a[v->selected_index].id;
+            v->selected_generation=a[v->selected_index].lifecycle_generation;
+        }
+    }
+    v->first_visible=v->page_index*rows;
+    v->last_visible=n ? v->first_visible+rows-1 : 0;
+    if (n && v->last_visible>=n) v->last_visible=n-1;
+}
 
-taskman_input_action_t taskman_navigation_input(taskman_navigation_t *v,input_event_t e,uint32_t n,uint32_t rows)
-{if(!v)return TASKMAN_ACTION_NONE;if(e.type==INPUT_EVENT_CHAR){
+taskman_input_action_t taskman_navigation_input(taskman_navigation_t *v, input_event_t e,
+                                                uint32_t n, uint32_t rows)
+{
+    if (!v) return TASKMAN_ACTION_NONE;
+    if (e.type == INPUT_EVENT_CHAR) {
 #ifdef HOBBYOS_TASKMAN_NEGATIVE_EXIT_ANY_KEY
-return TASKMAN_ACTION_EXIT;
+        return TASKMAN_ACTION_EXIT;
 #else
-return e.value==27?TASKMAN_ACTION_EXIT:TASKMAN_ACTION_NONE;
+        return e.value == 27 ? TASKMAN_ACTION_EXIT : TASKMAN_ACTION_NONE;
 #endif
-}if(e.type!=INPUT_EVENT_SPECIAL||!n)return TASKMAN_ACTION_NONE;if(!rows)rows=1;uint32_t old=v->selected_index,oldp=v->page_index;switch(e.value){case KEY_SPECIAL_UP:if(v->selected_index)v->selected_index--;break;case KEY_SPECIAL_DOWN:if(v->selected_index+1<n)v->selected_index++;break;case KEY_SPECIAL_PAGE_UP:v->selected_index=v->selected_index>=rows?v->selected_index-rows:0;break;case KEY_SPECIAL_PAGE_DOWN:v->selected_index=(v->selected_index+rows<n)?v->selected_index+rows:n-1;break;case KEY_SPECIAL_HOME:v->selected_index=0;break;case KEY_SPECIAL_END:v->selected_index=n-1;break;default:
+    }
+    /* A fallback screen can retain an older model without any visible rows. */
+    if (e.type != INPUT_EVENT_SPECIAL || !n || !rows) return TASKMAN_ACTION_NONE;
+    uint32_t old = v->selected_index, old_page = v->page_index;
+    uint32_t target = old < n ? old : n - 1;
+    switch (e.value) {
+    case KEY_SPECIAL_LEFT:
+    case KEY_SPECIAL_RIGHT:
+        if (v->affinity_pages<2) return TASKMAN_ACTION_NONE;
+        if (e.value==KEY_SPECIAL_LEFT && v->affinity_page) --v->affinity_page;
+        if (e.value==KEY_SPECIAL_RIGHT && v->affinity_page+1<v->affinity_pages) ++v->affinity_page;
+        return TASKMAN_ACTION_SELECTION;
+    case KEY_SPECIAL_UP: if (target) --target; break;
+    case KEY_SPECIAL_DOWN: if (target < n - 1) ++target; break;
+    case KEY_SPECIAL_PAGE_UP: target = target < rows ? 0 : target - rows; break;
+    case KEY_SPECIAL_PAGE_DOWN: target = rows < n - target ? target + rows : n - 1; break;
+    case KEY_SPECIAL_HOME: target = 0; break;
+    case KEY_SPECIAL_END: target = n - 1; break;
+    default:
 #ifdef HOBBYOS_TASKMAN_NEGATIVE_EXIT_ANY_KEY
-return TASKMAN_ACTION_EXIT;
+        return TASKMAN_ACTION_EXIT;
 #else
-return TASKMAN_ACTION_NONE;
+        return TASKMAN_ACTION_NONE;
 #endif
-}v->selected_id=0;v->page_index=v->selected_index/rows;if(old!=v->selected_index)v->selection_changes++;if(oldp!=v->page_index)v->page_changes++;return oldp!=v->page_index?TASKMAN_ACTION_PAGE:TASKMAN_ACTION_SELECTION;}
+    }
+    /* Repeats at a boundary must keep the selected identity across refresh. */
+    if (target != old) {
+        v->selected_index = target;
+        v->selected_id = 0;
+        v->selected_generation=0;
+        v->affinity_page=v->affinity_pages=0;
+        ++v->selection_changes;
+    }
+    v->page_index = target / rows;
+    if (old_page != v->page_index) {
+        ++v->page_changes;
+        return TASKMAN_ACTION_PAGE;
+    }
+    return TASKMAN_ACTION_SELECTION;
+}
 
 bool taskman_refresh_parse(const char *s,uint32_t *out){if(!s||!*s||!out)return false;uint64_t v=0;for(;*s;s++){if(*s<'0'||*s>'9')return false;v=v*10+(uint64_t)(*s-'0');if(v>UINT32_MAX)return false;}if(v<TASKMAN_MIN_REFRESH_MS||v>TASKMAN_MAX_REFRESH_MS)return false;*out=(uint32_t)v;return true;}
 
-void taskman_model_release(taskman_model_t *m){if(!m)return;if(m->tasks)kfree(m->tasks);if(m->samples)kfree(m->samples);memset(m,0,sizeof(*m));}
+void taskman_model_release(taskman_model_t *m){if(!m)return;if(m->tasks)kfree(m->tasks);if(m->samples)kfree(m->samples);if(m->workspace)kfree(m->workspace);memset(m,0,sizeof(*m));}
 static void *model_alloc(uint64_t bytes){if(__atomic_exchange_n(&g_fail_next_allocation,0,__ATOMIC_ACQ_REL))return NULL;if(bytes>SIZE_MAX)return NULL;return kmalloc((size_t)bytes);}
 static bool model_grow(taskman_model_t *m,uint32_t need,uint32_t limit)
 {uint32_t cap=m->capacity?m->capacity:TASKMAN_INITIAL_CAPACITY;
@@ -148,7 +229,7 @@ static bool model_grow(taskman_model_t *m,uint32_t need,uint32_t limit)
 limit=128;
 #endif
 if(!limit||limit>TASKMAN_V1_MAX_ENTRIES)limit=TASKMAN_V1_MAX_ENTRIES;
-while(cap<need&&cap<limit){if(cap>limit/2){cap=limit;break;}cap*=2;}if(cap>limit)cap=limit;if(cap<=m->capacity)return need<=m->capacity;task_snapshot_t *t=model_alloc((uint64_t)cap*sizeof(*t));task_cpu_sample_t *s=t?model_alloc((uint64_t)cap*sizeof(*s)):NULL;if(!t||!s){if(t)kfree(t);if(s)kfree(s);m->allocation_failed=1;return false;}if(m->tasks&&m->count)memcpy(t,m->tasks,m->count*sizeof(*t));if(m->tasks)kfree(m->tasks);if(m->samples)kfree(m->samples);m->tasks=t;m->samples=s;m->capacity=cap;m->reallocations++;return true;}
+while(cap<need&&cap<limit){if(cap>limit/2){cap=limit;break;}cap*=2;}if(cap>limit)cap=limit;if(cap<=m->capacity)return need<=m->capacity;task_snapshot_t *t=model_alloc((uint64_t)cap*sizeof(*t));task_cpu_sample_t *s=t?model_alloc((uint64_t)cap*sizeof(*s)):NULL;if(!t||!s){if(t)kfree(t);if(s)kfree(s);m->allocation_failed=1;return false;}if(m->tasks&&m->count){memcpy(t,m->tasks,m->count*sizeof(*t));memcpy(s,m->samples,m->count*sizeof(*s));}if(m->tasks)kfree(m->tasks);if(m->samples)kfree(m->samples);m->tasks=t;m->samples=s;m->capacity=cap;m->reallocations++;return true;}
 uint32_t taskman_rows_requested(uint32_t count,uint32_t visible){
 #ifdef HOBBYOS_TASKMAN_NEGATIVE_RENDER_ALL_ROWS
 return count;
@@ -161,19 +242,24 @@ bool taskman_model_capture_from_source(taskman_model_t *m,taskman_snapshot_sourc
 {
     if (!m || !source) return false;
     m->allocation_failed=0;
+    m->capture_stale=m->frames!=0;
+    m->capture_changed=0;
     uint32_t prior_cap=__atomic_load_n(&g_test_cap,__ATOMIC_ACQUIRE);
     uint32_t effective=max_entries && max_entries<prior_cap?max_entries:prior_cap;
     bool captured=false;
     for (uint32_t retry=0;retry<4;retry++) {
         task_snapshot_result_t probe=source(NULL,0,0,ctx);
-        if (probe.status!=TASK_OBSERVE_OK) return false;
+        if (probe.status!=TASK_OBSERVE_OK) break;
         uint32_t want=probe.total>effective?effective:probe.total;
         bool grown=model_grow(m,want,effective);
         if (!grown && !m->capacity) return false;
         task_snapshot_result_t page=source(m->tasks,m->capacity,0,ctx);
         /* A refused producer preserves its output. Retain the previous model;
          * never interpret refusal as an empty successful frame. */
-        if (page.status!=TASK_OBSERVE_OK) return false;
+        if (page.status!=TASK_OBSERVE_OK) break;
+        m->capture_changed |= retry || probe.attempts>1 || page.attempts>1 ||
+            probe.first_status!=TASK_OBSERVE_OK || page.first_status!=TASK_OBSERVE_OK ||
+            probe.registry_generation!=page.registry_generation || probe.total!=page.total;
         m->count=page.written;m->total=page.total;
         m->registry_generation=page.registry_generation;m->sample_time_ns=page.sample_time_ns;
         m->truncated=!grown || page.truncated || page.total>m->capacity;
@@ -182,14 +268,34 @@ bool taskman_model_capture_from_source(taskman_model_t *m,taskman_snapshot_sourc
         ++m->snapshot_retries;
     }
     if (!captured) return false;
+    m->capture_stale=0;
     taskman_sort_by_pid(m->tasks,m->count);++m->sort_passes;++m->frames;
 #ifdef HOBBYOS_TASKMAN_NEGATIVE_FIXED_128
     m->truncated=0;
 #endif
     return true;
 }
-static task_snapshot_result_t scheduler_source(task_snapshot_t*b,uint32_t cap,uint32_t off,void*ctx){(void)ctx;return scheduler_snapshot_tasks(b,cap,off);}
-static bool model_capture(taskman_model_t*m){return taskman_model_capture_from_source(m,scheduler_source,NULL,TASKMAN_V1_MAX_ENTRIES);}
+static task_snapshot_result_t scheduler_source(task_snapshot_t *out,uint32_t cap,uint32_t off,void *ctx)
+{
+    taskman_model_t *m=ctx;
+    size_t bytes=scheduler_snapshot_workspace_bytes(cap);
+    if (bytes>m->workspace_bytes) {
+        void *next=model_alloc(bytes);
+        if (!next) {
+            m->allocation_failed=1;
+            return (task_snapshot_result_t){.status=TASK_OBSERVE_CAPACITY};
+        }
+        if (m->workspace) kfree(m->workspace);
+        m->workspace=next;
+        m->workspace_bytes=bytes;
+    }
+    return scheduler_snapshot_buffered(out,cap,off,m->workspace,m->workspace_bytes);
+}
+
+static bool model_capture(taskman_model_t *m)
+{
+    return taskman_model_capture_from_source(m,scheduler_source,m,TASKMAN_V1_MAX_ENTRIES);
+}
 
 bool taskman_format_row(const taskman_layout_t*l,const task_snapshot_t*t,
  const task_cpu_sample_t*s,bool selected,char*out,uint32_t cap,
@@ -261,15 +367,119 @@ static void account_view_diag(taskman_ui_context_t*c,
 {c->separator_mismatches+=d->separator_mismatches;c->field_overflows+=d->field_overflows;
  c->field_truncations+=d->field_truncations;c->split_overlaps+=d->split_overlaps;}
 
-static bool render(taskman_ui_context_t *c)
+/* Only a selected, restricted multi-CPU task needs a second lookup. Its
+ * creation mask is immutable. Never borrow a mask across an ID change. */
+static bool selected_affinity(const task_snapshot_t *t, taskman_navigation_t *nav,
+                              uint32_t width, char *out, size_t size)
 {
+    nav->affinity_pages=1;
+    if (!t->allowed_count) return false;
+    if (!t->affinity_restricted) {
+        ksnprintf(out,size,"all 0-%u",(unsigned)t->allowed_count-1u);
+        return true;
+    }
+    if (t->allowed_count==1) {
+        ksnprintf(out,size,"%u",(unsigned)t->first_allowed_cpu);
+        return true;
+    }
+    task_affinity_t mask;
+    task_handle_t handle={t->id,t->lifecycle_generation};
+    if (!scheduler_snapshot_affinity(handle,&mask) || !mask.restricted) return false;
+    uint32_t per=width>=118 ? 8u : 2u;
+    uint32_t pages=1+(t->allowed_count-1)/per;
+    if (nav->affinity_page>=pages) nav->affinity_page=0;
+    uint32_t start=nav->affinity_page*per, count=0;
+    size_t used=0;
+    for (uint32_t cpu=0;cpu<HOBBYOS_MAX_CPUS;++cpu) {
+        if (!task_mask_has(&mask.allowed,cpu)) continue;
+        if (!count && cpu!=t->first_allowed_cpu) return false;
+        if (count>=start && count<start+per) {
+            int n=ksnprintf(out+used,size-used,"%s%u",used ? "," : "",cpu);
+            if (n<0 || (size_t)n>=size-used) return false;
+            used+=(size_t)n;
+        }
+        ++count;
+    }
+    if (count!=t->allowed_count) return false;
+    nav->affinity_pages=pages;
+    if (pages>1)
+        ksnprintf(out+used,size-used," %u/%u <>",nav->affinity_page+1,pages);
+    return true;
+}
+
+static void age_text(char *out,size_t size,uint64_t later,uint64_t earlier,const char *unit)
+{
+    if (!earlier || later<earlier) ksnprintf(out,size,"unknown");
+    else ksnprintf(out,size,"%llums %s",(unsigned long long)((later-earlier)/1000000u),unit);
+}
+
+#define DETAIL_CAP 160u
+static void selected_details(const taskman_model_t *m,taskman_navigation_t *nav,
+                             uint64_t now,uint32_t width,char lines[2][DETAIL_CAP])
+{
+    if (nav->selected_index>=m->count) {
+        ksnprintf(lines[0],DETAIL_CAP,"No task selected");
+        ksnprintf(lines[1],DETAIL_CAP,"%s",m->capture_stale ? "STALE" :
+                  (m->capture_changed || nav->selection_changed) ? "CHANGED" : "");
+        return;
+    }
+    const task_snapshot_t *t=&m->tasks[nav->selected_index];
+    char cpu[12]="-", last[12]="-", allowed[64], progress[32], age[32];
+    bool active=t->is_current || t->on_cpu;
+    if (active) ksnprintf(cpu,sizeof(cpu),"%u",t->current_cpu_slot);
+    if (t->last_run_end_ns && t->last_run_slot!=TASK_CPU_SLOT_NONE)
+        ksnprintf(last,sizeof(last),"%u",t->last_run_slot);
+    bool known=selected_affinity(t,nav,width,allowed,sizeof(allowed));
+    ksnprintf(lines[0],DETAIL_CAP,"CPU %s | Last %s | Allowed %s | Wait %s",
+              cpu,last,known ? allowed : "unknown",task_format_wait_reason(t));
+    if (active) ksnprintf(progress,sizeof(progress),"active");
+    else if (!t->last_run_end_ns) ksnprintf(progress,sizeof(progress),"never");
+    else age_text(progress,sizeof(progress),m->sample_time_ns,t->last_run_end_ns,"ago");
+    age_text(age,sizeof(age),now,m->sample_time_ns,"old");
+    const char *flag=m->capture_stale ? " | STALE" :
+        (!known || m->capture_changed || nav->selection_changed) ? " | CHANGED" : "";
+    int n=ksnprintf(lines[1],DETAIL_CAP,"Last run %s | Sample %s | Gen %llu%s",
+                    progress,age,(unsigned long long)t->lifecycle_generation,flag);
+    if (n<0 || (uint32_t)n>width)
+        ksnprintf(lines[1],DETAIL_CAP,"Run %s | Sample %s%s",progress,age,flag);
+}
+
+static void sample_memory_and_cpu(taskman_model_t *m)
+{
+    m->interval_ns = g_taskman_sampler.cpu.initialized ?
+        monotonic_delta(m->sample_time_ns, g_taskman_sampler.cpu.sample_time_ns) : 0;
+    m->ram_valid = pmm_try_live_stats(&m->ram);
+    m->heap_valid = heap_try_live_stats(&m->heap);
+    m->pending_bytes = scheduler_pending_release_bytes();
+    m->memory_partial = 0;
+    if ((g_taskman_sampler.cpu.initialized && !m->interval_ns) ||
+        !task_usage_sample(&g_taskman_sampler, m->tasks, m->count, m->sample_time_ns,
+                           m->samples, m->capacity, heap_task_usage)) {
+        memset(m->samples, 0, m->count * sizeof(*m->samples));
+        m->memory_partial = 1;
+        return;
+    }
+    for (uint32_t i=0; i<m->count; ++i)
+        if (!m->samples[i].memory_valid) m->memory_partial = 1;
+}
+
+static bool render(taskman_ui_context_t *c, bool sample)
+{
+    /* Reuse only a completely presented table. A failed or fallback frame
+     * makes the next attempt visit every visible row, including the tail. */
+    bool retained = !sample && c->painted;
+    c->painted = false;
     taskman_layout_t l;
     if (!taskman_layout_compute(console_get_max_cols(), console_get_max_rows(),
                                 c->cursor_x, c->cursor_y, &l)) return false;
     console_region_t r={l.region_x,l.region_y,l.region_width,l.region_height};
     if(!r.width||!r.height||r.width>CONSOLE_MAX_COLS_STORAGE)return false;
     if(!visual_workspace_ensure(c))return false;
+    retained = retained && c->previous_valid && region_equal(&c->previous_region, &r) &&
+        c->layout.mode == l.mode && c->layout.visible_task_rows == l.visible_task_rows &&
+        c->scroll_before == console_scroll_count() && !console_is_render_suspended();
 #ifdef HOBBYOS_TASKMAN_NEGATIVE_CLEAR_EVERY_FRAME
+    retained = false;
     if(c->previous_valid){if(!console_region_clear(&c->previous_region,
        CONSOLE_COLOR_HOBBYOS_BLUE))return false;c->stable_frame_full_clears++;}
 #else
@@ -283,7 +493,7 @@ static bool render(taskman_ui_context_t *c)
     char*line=c->visual->text_scratch;
     taskman_view_diagnostics_t diag;
     if(l.mode==TASKMAN_LAYOUT_TOO_NARROW||l.mode==TASKMAN_LAYOUT_TOO_SHORT){
-        text_line(line,r.width,"HobbyOS TASKMAN");
+        text_line(line,r.width,"HobbyOS TASKMAN V2");
         if(!taskman_view_text_cells(line,r.width,TASKMAN_VIEW_TEXT_TITLE,r.width,
           c->visual->row_cells,c->visual->row_capacity)||!present_row(c,&r,0,false))return false;
         for(uint32_t row=1;row<r.height;row++){
@@ -300,17 +510,29 @@ static bool render(taskman_ui_context_t *c)
     if(!taskman_table_schema_build(l.mode,r.width,&c->visual->schema)){
         c->schema_failures++;return false;
     }
-    if (!model_capture(&c->model)) return false;
-    memset(c->model.samples, 0, c->model.capacity * sizeof(*c->model.samples));
-    if (!g_taskman_sampler.initialized ||
-        c->model.sample_time_ns > g_taskman_sampler.sample_time_ns)
-        task_cpu_sampler_sample(&g_taskman_sampler,c->model.tasks,c->model.count,
-          c->model.sample_time_ns,c->model.samples,c->model.capacity);
-    for(uint32_t i=0;i<c->model.count;i++)if(c->model.tasks[i].state==TASK_ZOMBIE)
+#ifdef HOBBYOS_SELFTEST
+    if (sample) taskman_cost_collect(true);
+#endif
+    bool fresh=sample && model_capture(&c->model);
+    if (sample && !fresh && !c->model.capture_stale) {
+        text_line(line,r.width,"HobbyOS TASKMAN V2 | Sample unavailable | Retrying | ESC exits");
+        if (taskman_view_text_cells(line,r.width,TASKMAN_VIEW_TEXT_FALLBACK,r.width,
+                                   c->visual->row_cells,c->visual->row_capacity))
+            present_row(c,&r,0,false);
+        return false;
+    }
+    if (fresh) sample_memory_and_cpu(&c->model);
+    else if (sample) for (uint32_t i=0; i<c->model.count; ++i)
+        c->model.samples[i].valid = c->model.samples[i].delta_valid = 0;
+    for(uint32_t i=0;fresh && i<c->model.count;i++)if(c->model.tasks[i].state==TASK_ZOMBIE)
         reaptest_zombie_mem_observe_taskman(c->model.tasks[i].id,
                                             c->model.tasks[i].kernel_mem_est_bytes);
-    for(uint32_t i=0;i<c->model.count;i++)task_view_trace_emit("TASKMAN",
+    for(uint32_t i=0;fresh && i<c->model.count;i++)task_view_trace_emit("TASKMAN",
         &c->model.tasks[i],&c->model.samples[i]);
+#ifdef HOBBYOS_SELFTEST
+    taskman_cost_collect(false);
+    if (fresh) taskmantest_live_select(&c->nav);
+#endif
     taskman_navigation_reconcile(&c->nav,c->model.tasks,c->model.count,
                                  l.visible_task_rows);
     uint64_t page_bad=c->nav.page_index>=c->nav.page_count;
@@ -339,7 +561,8 @@ static bool render(taskman_ui_context_t *c)
     if(summary_count!=2u||format_truncated){irq_flags_t sf=spin_lock_irqsave(&g_taskman_stats_lock);
       g_taskman_stats.summary_format_failures++;g_taskman_stats.builder_truncations+=format_truncated;
       spin_unlock_irqrestore(&g_taskman_stats_lock,sf);return false;}
-    for(uint32_t i=0;i<2u;i++){if(!taskman_view_text_cells(formatted[i],r.width,
+    bool short_view=l.footer_rows==4;
+    for(uint32_t i=0;i<(short_view?1u:2u);i++){if(!taskman_view_text_cells(formatted[i],r.width,
       TASKMAN_VIEW_TEXT_SUMMARY,r.width,c->visual->row_cells,c->visual->row_capacity)||
       !present_row(c,&r,1u+i,false))return false;}
 
@@ -352,7 +575,14 @@ static bool render(taskman_ui_context_t *c)
                        c->model.count-c->nav.first_visible:0;
     uint32_t requested=taskman_rows_requested(remaining,l.visible_task_rows);
     if(requested>l.visible_task_rows)return false;
+    retained = retained && c->painted_first == c->nav.first_visible &&
+               requested == c->previous_task_rows;
     for(uint32_t shown=0;shown<l.visible_task_rows;shown++){
+        /* The title, summaries, header and all detail lines are always
+         * presented. In a retained page only two task rows can change. */
+        uint32_t index = c->nav.first_visible + shown;
+        if (retained && index != c->painted_selection && index != c->nav.selected_index)
+            continue;
         bool tail=shown>=requested&&shown<c->previous_task_rows;
         if(shown<requested){uint32_t i=c->nav.first_visible+shown;
           if(!taskman_view_build_row(&c->visual->schema,&c->model.tasks[i],
@@ -365,29 +595,163 @@ static bool render(taskman_ui_context_t *c)
     }
     c->previous_task_rows=requested;
 
+    char details[2][DETAIL_CAP];
+    selected_details(&c->model,&c->nav,clock_monotonic_ns(),r.width,details);
+    uint32_t footer_row=r.height-l.footer_rows;
+    if (!taskman_memory_lines(&c->model, c->nav.selected_index, r.width, formatted))
+        return false;
+    for (unsigned i=0; i<2; ++i) {
+        uint32_t row=short_view ? (i ? r.height-2 : 2) : footer_row+i;
+        if (!taskman_view_text_cells(formatted[i],r.width,TASKMAN_VIEW_TEXT_SUMMARY,
+            r.width,c->visual->row_cells,c->visual->row_capacity) ||
+            !present_row(c,&r,row,false)) return false;
+    }
+    if (!short_view) footer_row+=2;
+    for (uint32_t i=0;i<2u;i++) {
+        text_line(line,r.width,details[i]);
+        if (!taskman_view_text_cells(line,r.width,TASKMAN_VIEW_TEXT_SUMMARY,r.width,
+            c->visual->row_cells,c->visual->row_capacity) ||
+            !present_row(c,&r,footer_row+i,false)) return false;
+    }
     uint32_t footer_count=taskman_format_footer_lines(&l,&c->model,&c->nav,
       formatted,2,&format_truncated);
     if(footer_count!=2u||format_truncated){irq_flags_t sf=spin_lock_irqsave(&g_taskman_stats_lock);
       g_taskman_stats.footer_format_failures++;g_taskman_stats.builder_truncations+=format_truncated;
       spin_unlock_irqrestore(&g_taskman_stats_lock,sf);return false;}
-    uint32_t footer_row=r.height-l.footer_rows;
-    for(uint32_t i=0;i<2u;i++){if(!taskman_view_text_cells(formatted[i],r.width,
+    footer_row+=2u;
+    for(uint32_t i=short_view?1u:0u;i<2u;i++){if(!taskman_view_text_cells(formatted[i],r.width,
       TASKMAN_VIEW_TEXT_FOOTER,r.width,c->visual->row_cells,c->visual->row_capacity)||
       !present_row(c,&r,footer_row+i,false))return false;}
+    c->painted_first = c->nav.first_visible;
+    c->painted_selection = c->nav.selected_index;
+    c->painted = !console_is_render_suspended();
+    if (!fresh) return true; /* Retained rows do not count as a new observation. */
     if(!c->full_frames)c->first_frame_full_presents++;
     record_full_frame(c);return true;
 }
 
 static taskman_input_action_t process_input(taskman_ui_context_t *c,modal_session_token_t token)
-{input_event_t e;taskman_input_action_t last=TASKMAN_ACTION_NONE;while(modal_session_try_pop(token,&e)==MODAL_INPUT_OK){c->inputs++;taskman_input_action_t a=taskman_navigation_input(&c->nav,e,c->model.count,c->layout.visible_task_rows);if(a==TASKMAN_ACTION_EXIT)return a;if(a==TASKMAN_ACTION_NONE)c->ignored++;else last=a;}return last;}
-static int ui_entry(modal_session_token_t token,void *arg)
-{taskman_ui_context_t *c=arg;if(!c)return 1;console_get_cursor(&c->cursor_x,&c->cursor_y);c->cursor_valid=1;c->scroll_before=console_scroll_count();console_region_stats_t before;console_region_stats_snapshot(&before);c->clipped_before=before.clipped_writes;task_cpu_sampler_reset(&g_taskman_sampler);for(;;){task_cancel_point();if(process_input(c,token)==TASKMAN_ACTION_EXIT)break;console_begin_batch();bool rendered=render(c);if(!rendered)c->render_failures++;console_end_batch();if(rendered&&c->auto_exit_target_full_frames&&c->full_frames>=c->auto_exit_target_full_frames){c->auto_exit_reached=1;break;}timer_sleep(c->refresh_ms);}return 0;}
+{
+    input_event_t e;
+#ifdef HOBBYOS_INPUT_TIMING
+    c->timed_selection = (input_event_t){0};
+#endif
+    /* Present each navigation action before consuming another one. Bound
+     * ignored traffic too so it cannot starve sampling or cancellation. */
+    for (unsigned i = 0; i < 16 && modal_session_try_pop(token, &e) == MODAL_INPUT_OK; ++i) {
+        c->inputs++;
+#if defined(HOBBYOS_INPUT_COST_ENABLED) || defined(HOBBYOS_INPUT_TIMING)
+        uint32_t previous = c->nav.selected_index;
+#endif
+        taskman_input_action_t action = taskman_navigation_input(
+            &c->nav, e, c->model.count, c->layout.visible_task_rows);
+        if (action == TASKMAN_ACTION_EXIT) {
+#ifdef HOBBYOS_INPUT_TIMING
+            if (e.type == INPUT_EVENT_CHAR && e.value == 27) input_timing_finish();
+#endif
+            return action;
+        }
+#ifdef HOBBYOS_INPUT_TIMING
+        if (previous != c->nav.selected_index) c->timed_selection = e;
+#endif
+#ifdef HOBBYOS_INPUT_COST_ENABLED
+        if (previous != c->nav.selected_index && e.type == INPUT_EVENT_SPECIAL &&
+            (e.value == KEY_SPECIAL_UP || e.value == KEY_SPECIAL_DOWN))
+            taskman_cost_selection(e);
+#endif
+        if (action != TASKMAN_ACTION_NONE) return action;
+        c->ignored++;
+    }
+    return TASKMAN_ACTION_NONE;
+}
+
+/* Keep an absolute sampling grid. A selection redraw uses the previous
+ * observation and leaves both the grid and the CPU/heap baselines intact. */
+static bool sample_due(uint64_t now, uint32_t period, uint64_t *next)
+{
+    if (now < *next) return false;
+    uint64_t remaining = period - (*next ? (now - *next) % period : 0);
+    *next = now + remaining;
+    return true;
+}
+
+static int ui_entry(modal_session_token_t token, void *arg)
+{
+    taskman_ui_context_t *c = arg;
+    if (!c) return 1;
+    c->route_generation = token.route_generation;
+    task_handle_t owner = {token.owner_task_id, token.owner_lifecycle_generation};
+    console_get_cursor(&c->cursor_x, &c->cursor_y);
+    c->cursor_valid = 1;
+    c->scroll_before = console_scroll_count();
+    console_region_stats_t before;
+    console_region_stats_snapshot(&before);
+    c->clipped_before = before.clipped_writes;
+    task_cpu_sampler_reset(&g_taskman_sampler.cpu);
+    for (;;) {
+        task_cancel_point();
+#ifdef HOBBYOS_SELFTEST
+        taskman_cost_begin_frame();
+#endif
+        taskman_input_action_t action = process_input(c, token);
+        if (action == TASKMAN_ACTION_EXIT) break;
+        bool sample = sample_due(clock_monotonic_ms(), c->refresh_ms, &c->next_sample_ms);
+        if (sample || action != TASKMAN_ACTION_NONE) {
+#ifdef HOBBYOS_INPUT_TIMING
+            if (c->timed_selection.type == INPUT_EVENT_SPECIAL)
+                input_timing_begin_draw(c->timed_selection);
+#endif
+            console_begin_batch();
+            bool rendered = render(c, sample);
+            if (!rendered) c->render_failures++;
+            console_end_batch();
+#ifdef HOBBYOS_INPUT_TIMING
+            if (rendered && c->timed_selection.type == INPUT_EVENT_SPECIAL)
+                input_timing_present(c->timed_selection);
+#endif
+#ifdef HOBBYOS_SELFTEST
+            if (!taskman_cost_end_frame(&c->model, rendered, c->full_frames, c->next_sample_ms))
+                break;
+            if (sample && taskmantest_live_frame(&c->model, &c->nav, c->full_frames, rendered))
+                break;
+#endif
+            if (rendered && c->auto_exit_target_full_frames &&
+                c->full_frames >= c->auto_exit_target_full_frames) {
+                c->auto_exit_reached = 1;
+                break;
+            }
+        }
+        task_wait_result_t wait = input_router_modal_wait_until(
+            owner, token.route_generation, c->next_sample_ms);
+        if (wait == TASK_WAIT_RESULT_CANCELLED) task_cancel_point();
+        if (wait == TASK_WAIT_RESULT_CANCELLED || wait == TASK_WAIT_RESULT_ERROR) {
+            ++c->render_failures;
+            return 1;
+        }
+    }
+    return 0;
+}
 
 static void auto_exit_sentinel(const taskman_ui_context_t *c,bool pass)
-{serial_write_all(pass?"[TASKMAN][AUTO_EXIT] PASS target=":"[TASKMAN][AUTO_EXIT] FAIL target=");serial_dec(c->auto_exit_target_full_frames);serial_write_all(" full_frames=");serial_dec(c->full_frames);serial_write_all(" fallback_frames=");serial_dec(c->fallback_frames);serial_write_all(" mode=");serial_write_all(layout_mode_name(c->layout.mode));serial_write_all(" pages=");serial_dec(c->nav.page_count);serial_write_all(" captured=");serial_dec(c->model.count);serial_write_all(" render_failures=");serial_dec(c->render_failures);serial_write_all(" modal_scroll=");serial_dec(c->modal_scroll_delta);serial_write_all(" shell_exit_scroll=");serial_dec(c->shell_exit_scroll_delta);serial_write_all(" max_gap_ms=");serial_dec(c->max_full_frame_gap_ns/1000000ULL);serial_write_all("\n");}
+{
+    /* Other CPUs may retire stacks while this summary is in flight. */
+    char line[384];
+    int n=ksnprintf(line,sizeof(line),
+        "[TASKMAN][AUTO_EXIT] %s target=%u full_frames=%llu fallback_frames=%llu"
+        " mode=%s pages=%u captured=%u render_failures=%llu modal_scroll=%llu"
+        " shell_exit_scroll=%llu max_gap_ms=%llu\n",
+        pass ? "PASS" : "FAIL",c->auto_exit_target_full_frames,
+        (unsigned long long)c->full_frames,(unsigned long long)c->fallback_frames,
+        layout_mode_name(c->layout.mode),c->nav.page_count,c->model.count,
+        (unsigned long long)c->render_failures,(unsigned long long)c->modal_scroll_delta,
+        (unsigned long long)c->shell_exit_scroll_delta,c->max_full_frame_gap_ns/1000000ULL);
+    serial_write_all(n>0 && (size_t)n<sizeof(line) ? line :
+                     "[TASKMAN][AUTO_EXIT] FAIL reason=format\n");
+}
 
 static void ui_cleanup(void *arg,int result,bool completed)
 {(void)result;(void)completed;taskman_ui_context_t*c=arg;if(!c)return;
+ input_router_modal_disarm(c->route_generation);
  c->cleanup_recorded=1;uint32_t stale=0;if(c->previous_valid){
   if(console_region_clear(&c->previous_region,CONSOLE_COLOR_HOBBYOS_BLUE))
    c->cleanup_clears++;

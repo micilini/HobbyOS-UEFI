@@ -71,47 +71,6 @@ static void tco_clear_status(uint16_t tco_base)
     outw((uint16_t)(tco_base + 0x06), sts2);
 }
 
-#pragma pack(push, 1)
-typedef struct
-{
-    AcpiSdtHeader header;
-    uint32_t firmware_ctrl;
-    uint32_t dsdt;
-    uint8_t reserved0;
-
-    uint8_t preferred_pm_profile;
-    uint16_t sci_int;
-    uint32_t smi_cmd;
-    uint8_t acpi_enable;
-    uint8_t acpi_disable;
-    uint8_t s4bios_req;
-    uint8_t pstate_cnt;
-
-    uint32_t pm1a_evt_blk;
-    uint32_t pm1b_evt_blk;
-    uint32_t pm1a_cnt_blk;
-    uint32_t pm1b_cnt_blk;
-    uint32_t pm2_cnt_blk;
-    uint32_t pm_tmr_blk;
-
-} AcpiFadtMin;
-#pragma pack(pop)
-
-static uint16_t derive_pmbase_from_fadt(void)
-{
-    AcpiFadtMin *fadt = (AcpiFadtMin *)acpi_find_table(ACPI_SIG_FADT);
-    if (!fadt || fadt->header.length < sizeof(*fadt))
-        return 0;
-
-    uint16_t base = (uint16_t)(fadt->pm1a_evt_blk & 0xFF80u);
-    if (base == 0)
-    {
-
-        base = (uint16_t)(fadt->pm1a_cnt_blk & 0xFF80u);
-    }
-    return base;
-}
-
 bool intel_tco_disable(void)
 {
     uint8_t bus = 0, dev = 31, func = 0;
@@ -157,18 +116,6 @@ bool intel_tco_disable(void)
         if (acpi_base)
         {
             pmbase = acpi_base;
-        }
-    }
-
-    if (pmbase == 0x0000u || pmbase == 0xFF80u)
-    {
-        uint16_t derived = derive_pmbase_from_fadt();
-        if (derived)
-        {
-            console_write_debug("[WATCHDOG] Intel TCO: PMBASE derived from FADT(legacy)=0x");
-            console_print_hex_debug((uint64_t)derived);
-            console_write_debug("\n");
-            pmbase = derived;
         }
     }
 

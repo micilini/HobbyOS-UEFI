@@ -1,6 +1,7 @@
 #include "registry.h"
 
 #include "cmd_help.h"
+#include "../../core/diagnostics.h"
 #include "cmd_clear.h"
 #include "cmd_version.h"
 #include "cmd_mem.h"
@@ -183,8 +184,11 @@ static const ShellCommand g_commands[] = {
      .handler = cmd_version},
     {.name = "mem",
      .aliases = g_mem_aliases,
-     .desc = "memory statistics (PMM/Heap)",
-     .usage = "mem",
+     .desc = "memory statistics and physical regions at boot",
+     .usage = "mem [regions [page]]",
+     .details = "mem shows PMM and heap statistics.\n"
+                "mem regions lists all UEFI descriptors in address order from page 1.\n"
+                "End addresses are exclusive. Flags describe the firmware map at boot.",
      .handler = cmd_mem},
 #ifdef HOBBYOS_SELFTEST
     {.name = "panic",
@@ -200,12 +204,12 @@ static const ShellCommand g_commands[] = {
 #endif
     {.name = "shutdown",
      .aliases = g_shutdown_aliases,
-     .desc = "Turn off the machine (ACPI if possible; fallback halt)",
+     .desc = "power off using the validated ACPI S5 state",
      .usage = "shutdown",
      .handler = cmd_shutdown},
     {.name = "restart",
      .aliases = g_restart_aliases,
-     .desc = "restart the machine (ACPI/CF9/8042; fallback triple fault)",
+     .desc = "restart using a verified firmware or keyboard controller reset",
      .usage = "restart",
      .handler = cmd_restart},
     {.name = "cpu",
@@ -218,10 +222,17 @@ static const ShellCommand g_commands[] = {
      .desc = "List devices PCI (safe scan)",
      .usage = "pci",
      .handler = cmd_pci},
+    {.name = "diag",
+     .aliases = NULL,
+     .desc = "Read current system health and previous firmware error status",
+     .usage = "diag",
+     .details = "Read-only summary of memory, CPUs, PCI and USB drivers.\nPS/2 counts as observed after the first key. Global free memory excludes CPU caches.",
+     .handler = cmd_diag},
     {.name = "acpi",
      .aliases = g_aliases_acpi,
-     .desc = "List detected tables ACPI",
-     .usage = "acpi",
+     .desc = "List ACPI tables or inspect power capabilities",
+     .usage = "acpi [power]",
+     .details = "acpi power shows firmware and register support without changing power state.",
      .handler = cmd_acpi},
 #ifdef HOBBYOS_SELFTEST
     {.name = "irq",
@@ -239,7 +250,7 @@ static const ShellCommand g_commands[] = {
     {.name = "usbdiag",
      .aliases = g_aliases_usbdiag,
      .desc = "USB/xHCI latency diagnostics",
-     .usage = "usbdiag",
+     .usage = "usbdiag [cycle|refuse|faults|quarantine|remove]",
      .handler = cmd_usbdiag},
 #endif
 #ifdef HOBBYOS_SELFTEST
@@ -265,7 +276,7 @@ static const ShellCommand g_commands[] = {
      .aliases = g_aliases_taskman,
      .desc = "Paginated live task monitor",
      .usage = "taskman [refresh_ms]",
-     .details = "Live paginated view of kernel tasks.\nRefresh range: 50..2000 ms.\nESC is the only exit key.\nArrows select; PageUp/PageDown/Home/End navigate.\nUSER=Root and AFF=Any are V1 presentation constants.",
+     .details = "Live paginated view of kernel tasks.\nRefresh range: 50..2000 ms.\nESC is the only exit key.\nUp/Down select. PageUp/PageDown/Home/End navigate.\nLeft/Right page through allowed CPUs when <> appears.\nKIND shows the task role. CPU is current, LCPU last completed.\nMEM~ is fixed task storage. STALE means the previous sample.",
      .handler = cmd_taskman},
 #ifdef HOBBYOS_SELFTEST
     {.name = "taskdiag",
@@ -276,7 +287,7 @@ static const ShellCommand g_commands[] = {
      .handler = cmd_taskdiag},
     {.name = "tasktest",
      .aliases = g_aliases_tasktest,
-     .desc = "Run bounded TASKMAN V1 kernel selftests",
+     .desc = "Run bounded TASKMAN kernel selftests",
      .usage = "tasktest [list|summary|readiness-status|transport-status|suite|all]",
      .details = "Runs fast, bounded selftests registered by subsystem.\nreadiness-status reports the TEST_READY gate; framed exec is rejected before that gate.\nStress, fault injection and soak remain host-harness stages.\nResults use machine-readable PASS, FAIL, SKIP and SUMMARY records.",
      .handler = cmd_tasktest},

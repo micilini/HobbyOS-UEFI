@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Real H2 CLI and replay controls on Linux PTYs and the QEMU Unix transport."""
+"""Real H2 CLI and replay controls on host PTYs and the QEMU local socket transport."""
 from pathlib import Path
 import json
 import os

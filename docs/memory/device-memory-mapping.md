@@ -80,11 +80,21 @@ One controller-owned EP0 lane serializes admission before any ring mutation.
 It binds the current slot lifecycle, endpoint 1 and the actual setup/data/status
 TRB device addresses. A successful status event is first observed, then retired
 only after the existing event consumer advances ERDP and executes its fence.
-Only that terminal boundary releases the lane and temporary DMA storage.
+Only that successful boundary releases both the lane and temporary DMA storage.
 Unmatched, duplicate and stale events cannot complete another request. A short
-data-stage event is not status-stage retirement. Errors or timeouts with
-uncertain hardware retirement quarantine the lane and storage; clearing a flag
-cannot make the ring identity safe to reuse. No scheduler task pointer is held.
+data-stage event cannot retire a status stage or supply a complete hub status.
+Uncertain hardware retirement quarantines the lane and storage. No scheduler
+task pointer is held.
+
+A matched transaction error (CC 4) on a four-byte hub port GET_STATUS can
+release the shared lane after event consumption while keeping the failed
+slot's EP0 blocked. The page stays pinned until controller stop and software
+drain. A correlated Disable Slot and event fence allow the next slot lifetime
+to submit on its own ring bank. They do not free the retained page. Each slot
+has room for one such page per controller activation. A second retention,
+a conflicting retirement or an unresolved timeout fails closed globally.
+Polling skips blocked endpoints. A missing status sample cannot establish
+disconnection of a child, its siblings or other hubs.
 
 Translator selection uses actual xHCI speed IDs and retained upstream ancestry.
 A full-speed parent without a high-speed ancestor supplies no TT. Low/full-speed

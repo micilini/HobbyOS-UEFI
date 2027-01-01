@@ -130,16 +130,16 @@ static void descriptors(void)
     CHECK(xhci_dma_capability_limit(0)==UINT32_MAX && xhci_dma_capability_limit(1)==UINT64_MAX);
     CHECK(xhci_dma_capability_limit(0xfffffffe)==UINT32_MAX);
     CHECK(xhci_dma_initialize(0));CHECK(!xhci_dma_initialize(1));
-    uint8_t stack[8]={0};CHECK(!xhci_transfer_begin(stack,sizeof(stack),&copy,&address));
-    void *transfer=xhci_transfer_allocate(64);CHECK(transfer);
-    CHECK(xhci_transfer_begin(transfer,64,&copy,&address));
+    uint8_t stack[8]={0};CHECK(!xhci_transfer_begin(0, stack,sizeof(stack),&copy,&address));
+    void *transfer=xhci_transfer_allocate(0, 64);CHECK(transfer);
+    CHECK(xhci_transfer_begin(0, transfer,64,&copy,&address));
     CHECK(address==copy.device_address && address<=UINT32_MAX);
-    CHECK(!xhci_transfer_begin(transfer,64,&copy,&address));
-    xhci_transfer_finish(&copy,true);CHECK(xhci_transfer_release(transfer));
-    transfer=xhci_transfer_allocate(64);CHECK(transfer);
-    CHECK(xhci_transfer_begin(transfer,64,&copy,&address));
-    xhci_transfer_finish(&copy,false);
-    CHECK(!xhci_transfer_release(transfer));CHECK(!xhci_transfer_allocate(64));
+    CHECK(!xhci_transfer_begin(0, transfer,64,&copy,&address));
+    xhci_transfer_finish(0, &copy,true);CHECK(xhci_transfer_release(0, transfer));
+    transfer=xhci_transfer_allocate(0, 64);CHECK(transfer);
+    CHECK(xhci_transfer_begin(0, transfer,64,&copy,&address));
+    xhci_transfer_finish(0, &copy,false);
+    CHECK(!xhci_transfer_release(0, transfer));CHECK(!xhci_transfer_allocate(0, 64));
     CHECK(dma_buffer_release(copy.handle)==MAPPING_QUARANTINED);
     done();
 }

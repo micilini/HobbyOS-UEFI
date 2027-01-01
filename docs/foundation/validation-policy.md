@@ -2,7 +2,7 @@
 
 The current device-mapping work is accepted under
 [the explicit maintainer decision](../memory/device-mapping-acceptance.md), with
-its unresolved qualified timing comparison disclosed. Continue Debian/Linux
+its unresolved qualified timing comparison disclosed. Continue reference guest
 comparisons in QEMU where their boundaries and authority are valid. When that
 authority cannot be obtained, document the specific limitation and treat the
 comparison as optional and nonblocking. This does not relax functional,
@@ -604,7 +604,7 @@ two KVM SMP4 and three KVM SMP8 boots, 1,000 modal cycles under concurrent stres
 exact lifecycle deltas, and the outer memory-resource checkpoint after stress
 cleanup. It invokes `verify-libc-format-evidence.py` and its existing ownership
 and checkpoint validators. This is the contract documented in
-`docs/test-reports/TMV1-CL-13-FIX14-modal-ownership-vs-global-heap.md` and preserves
+`docs/taskman-v1/TMV1-CL-13-FIX14-modal-ownership-vs-global-heap.md` and preserves
 the later resource-identity checks. The older focused wrapper's internal global
 heap equality is a superseded ownership oracle: concurrent timer allocations
 cannot be attributed to the modal worker. Its old classification mode remains

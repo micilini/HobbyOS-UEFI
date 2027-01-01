@@ -151,7 +151,7 @@ static timer_node_t *timer_node_alloc(bool *injected)
     if (injected)
         *injected = true;
     else
-        node = kmalloc(sizeof(*node));
+        node = kmalloc_shared(sizeof(*node));
     if (!node) {
         stat_inc(&g_timer_alloc_failures);
         return NULL;

@@ -1,7 +1,7 @@
 # Entry-residual diagnosis under the isolated host
 
 Recorded 2026-10-15 after the owner renewed continuation and asked whether
-Debian/Linux under QEMU also experiences latency variation. UID 0, clean
+the reference guest under QEMU also experiences latency variation. UID 0, clean
 `feat/smp-concurrency`, commit `323fd86975cd4af9d3856182a2ea0ba6011769ad` and
 tree `e57d15d0dbf681aa5812544e9f9939eca2e4d898` were verified before work.
 All previous populations remain closed. This report does not grant acceptance.
@@ -16,7 +16,7 @@ from the subsequent register-save interval and separately intersects the
 original host trace. It does not assume one instruction is responsible.
 
 The same host boot `dfd41302-6f8b-4f1f-9f72-845fb563ead8` remains active:
-Ubuntu 7.0.0-28-generic, full-tick/isolation CPUs 4-11, housekeeping CPUs 0-3,
+kernel 7.0.0-28-generic, full-tick/isolation CPUs 4-11, housekeeping CPUs 0-3,
 and IRQ/workqueue masks 00f. Eight QMP-identified owned vCPU threads use eight
 distinct cores; owned support threads use housekeeping. All twelve host CPUs
 remain online. There was no further host restart, tuning, quota, priority,
@@ -98,30 +98,26 @@ rate, constant tracing cost, temporal gain or the required consecutive
 qualified comparison. No clocks, scheduler policy, observer precision or
 acceptance criteria were changed to obtain a different outcome.
 
-## What the Debian/Linux evidence actually says
+## What the reference guest measurements show
 
-The existing three Debian 6.12.111 final boots were replayed from their raw
-records and reproduced their original result exactly. No new Linux VM ran.
-For the correctly sized 16-KiB BAR, all nine retained complete-cycle observations
-range from 15,381 to 169,209 ns; acquisition ranges from 577 to 2,110 ns. These
-are instrumented operation durations. They are not the HobbyOS observer
-envelope, an IRQ-off bound, an identified clock defect or a speed ranking.
+Replaying the raw records from three guest boots of kernel 6.12.111 reproduced
+the original results exactly. The replay used no new VM. For the correctly
+sized 16-KiB BAR, the nine complete cycles took 15,381 to 169,209 ns.
+Acquisition took 577 to 2,110 ns. These timings cover instrumented operations.
+They cannot establish a maximum IRQ-off interval, a clock defect or a ranking.
 
-All 27 old samples remain supplied, including the oversized 1-MiB BAR warnings
-and the causally unrelated request. Those warned observations are not used for
-the illustrative valid-BAR range. Debian lacked CONFIG_IRQSOFF_TRACER and did
-not execute HobbyOS's pre/post observer gate. The old kernel/module/initramfs
-remain local; this delivery replays raw predicates, not another Linux boot.
+The archive includes all 27 samples, including warnings for the oversized
+1-MiB BAR and an unrelated request. Only valid BAR observations contribute to
+the range above. The reference guest lacked `CONFIG_IRQSOFF_TRACER` and did
+not run the HobbyOS observer checks before or after the workload. The kernel,
+module and initial RAM filesystem remain local.
 
-Linux documents guest preemption despite disabled virtual interrupts in its
-[KVM timekeeping documentation](https://docs.kernel.org/virt/kvm/x86/timekeeping.html).
-Its [OSNOISE documentation](https://docs.kernel.org/trace/osnoise-tracer.html)
-explicitly identifies a VM example where host interference appears as hardware
-noise. [Timerlat](https://docs.kernel.org/trace/timerlat-tracer.html) separates
-interrupt-delivery delay from scheduling delay. These primary references,
-consulted on 2026-10-15, establish that Linux is also exposed to latency variation.
-They do not prove that Debian would fail the same HobbyOS observer criterion,
-nor attribute a particular new HobbyOS interval to the host.
+The documentation reviewed on 2026-10-15 describes three effects. KVM can
+preempt a guest with virtual interrupts masked. OSNOISE can report host
+interference as hardware noise inside a VM. Timerlat separates interrupt
+delivery from scheduling delay. The measurements show latency variation in
+the reference guest. They leave open how it would perform under the HobbyOS
+observer checks and what caused any individual delay in HobbyOS.
 
 ## Replay, preservation and disposition
 

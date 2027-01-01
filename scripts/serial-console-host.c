@@ -163,10 +163,11 @@ const ShellCommand *shell_registry_find(const char *name)
     static const ShellCommand allowed[] = {
         {.name="mem",.handler=handler}, {.name="help",.handler=handler},
         {.name="cpu",.handler=handler}, {.name="ps",.handler=handler},
-        {.name="irq",.handler=handler}, {.name="taskdiag",.handler=handler}
+        {.name="irq",.handler=handler}, {.name="taskdiag",.handler=handler},
+        {.name="diag",.handler=handler}, {.name="pci",.handler=handler}
     };
     if (!strcmp(name,"memory")) return &allowed[0];
-    for (unsigned i=0;i<6;++i) if (!strcmp(name,allowed[i].name)) return &allowed[i];
+    for (unsigned i=0;i<sizeof(allowed)/sizeof(allowed[0]);++i) if (!strcmp(name,allowed[i].name)) return &allowed[i];
     return NULL;
 }
 
@@ -249,6 +250,7 @@ static void tx_tests(void)
     expect(query,NULL);
     assert(link.offline && link.failure==SERIAL_TX_TIMEOUT && written==9 &&
            model_ns-start==2000000000ULL && g_serial_dead[selected_index] && irq);
+    assert(!strcmp(serial_console_rx_status(),"off"));
     busy_port=0;
     assert(serial_console_transmit("x",1)==SERIAL_TX_QUARANTINE);
     assert(!link.pending && g_shell_active && !shell_serial_busy() && selected_base==0x2f8);
@@ -276,6 +278,7 @@ static void boot_test(unsigned scenario)
     link.base=selected_base;
     ready=scenario!=2;
     serial_console_boot_init();
+    assert(!strcmp(serial_console_rx_status(),"pending"));
     pthread_t peer;
     if (scenario==0) {
         assert(!pthread_create(&peer,NULL,boot_reader,NULL));
@@ -293,6 +296,7 @@ static void boot_test(unsigned scenario)
     if (scenario==0) assert(!pthread_join(peer,NULL));
     else boot_reader(NULL);
     assert(!released && waiting && !lab_tx.overflow && !link.lost && !calls);
+    assert(!strcmp(serial_console_rx_status(), ready ? "lab" : "off"));
     if (ready) {
         assert(!link.offline && model_ns>0 && strstr(transcript,"hobby> "));
     } else {
@@ -340,6 +344,8 @@ int main(int argc,char **argv)
         }
         return 0;
     }
+    expect("diag\n","diag"); expect("pci\r","pci");
+    expect("diag extra\n",NULL); expect("pci write\n",NULL);
     expect("me",NULL); expect("m\r","mem"); expect("\n",NULL);
     expect("ps\n","ps"); expect("cpu\r\n","cpu");
     assert(strstr(transcript,"status=7") && !strstr(transcript,"foreign"));

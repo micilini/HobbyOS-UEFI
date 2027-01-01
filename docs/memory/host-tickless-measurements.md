@@ -1,6 +1,6 @@
 # Isolated host observer experiment
 
-Recorded 2026-10-15 after the owner restarted Ubuntu into the prepared one-time
+Recorded 2026-10-15 after the owner restarted the host into the prepared one-time
 entry. The host boot ID is `dfd41302-6f8b-4f1f-9f72-845fb563ead8`; UID 0 and
 `feat/smp-concurrency` at `ef230aaeed325afe18a156e1fe06c26a9eded252` were
 verified before edits. Its tree was `3228ea178e9862709cfa2ee5665b54f7c533d47d`.
@@ -11,7 +11,7 @@ runtime `ee56ce1be0413dacae5b76ddb71d92763c073c08`, its tree
 
 ## Actual environment and scope
 
-Ubuntu 7.0.0-28-generic booted with `nohz_full=4-11`,
+Host kernel `7.0.0-28-generic` booted with `nohz_full=4-11`,
 `isolcpus=domain,managed_irq,4-11` and `irqaffinity=0-3`. The live full-tick and
 isolation masks are 4-11; workqueue and default IRQ masks are 00f. All twelve
 host CPUs remain online. The eight selected CPUs are distinct cores without

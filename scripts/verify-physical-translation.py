@@ -8,6 +8,7 @@ import re
 import struct
 import sys
 import memory_evidence as E
+import boot_protocol
 import direct_map_evidence as RAM
 
 ROOT=Path(__file__).resolve().parent.parent
@@ -206,7 +207,7 @@ def readback(directory, result, observations):
     stdout=(directory/'page-readback.stdout.log').read_text()
     marker='PHYSICAL_STATE_GDB '+json.dumps(proof,sort_keys=True,separators=(',',':'))
     E.require(stdout.splitlines().count(marker)==1,'physical raw debugger proof missing/contradicted')
-    E.require(proof['schema']==1 and proof['candidate_id']==result['candidate_id'] and proof['vm_id']==result['vm_id'],
+    E.require(proof['schema'] in (1,2,3) and proof['candidate_id']==result['candidate_id'] and proof['vm_id']==result['vm_id'],
               'physical debugger candidate/VM mismatch')
     meta=json.loads((directory/'table-snapshot.json').read_text());data=(directory/'table-frames.bin').read_bytes()
     E.require(E.sha(directory/'table-frames.bin')==meta['frames_sha256'],'physical table bytes changed')
@@ -239,7 +240,11 @@ def readback(directory, result, observations):
     retained={n:bytes.fromhex(v) for n,v in proof['retained'].items()};symbols=proof['symbols']
     E.require(set(retained)==set(symbols)=={'g_view','g_map','g_framebuffer','g_font','g_font_header','g_logo'},
               'physical nested retained coverage')
-    handoff=struct.unpack_from('<5Q',raw['handoff']);view=struct.unpack_from('<5Q',retained['g_view'])
+    handoff,view=boot_protocol.decode_pair(raw['handoff'],retained['g_view'],proof['schema'])
+    versions=re.findall(r'\[PHYSICAL\]\[HANDOFF\] READY version=(\d+) reservations=checked',
+                        (directory/'qemu-serial.log').read_text())
+    expected=[] if proof['schema']==1 else [str(proof['schema']-1)]
+    E.require(versions==expected,'physical readback schema differs from boot protocol')
     E.require(handoff==(objects[1],objects[8],objects[12],objects[15],objects[4]),'physical original nested origins differ')
     E.require(view[0]==symbols['g_framebuffer'] and view[4]==symbols['g_map'] and
               (walk(view[3])==objects[15] if RAM.enabled() else view[3]==objects[15]) and

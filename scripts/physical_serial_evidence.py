@@ -11,6 +11,9 @@ import irq_latency_evidence as V
 import tlb_proof_evidence as P
 
 ROLE='PHYSICAL_SERIAL_DIAGNOSTIC'
+REFERENCE_POLICY='reference-comparative-v1'
+LEGACY_REFERENCE_POLICY='linux-comparative-v1'
+REFERENCE_POLICIES=(REFERENCE_POLICY,LEGACY_REFERENCE_POLICY)
 
 def auxiliary_frames(data,build_id):
     clean=[];retained=bytearray();count=0;before_end=None
@@ -99,6 +102,9 @@ def capacity_clock(lines, topology):
     return dict(result,native=native)
 
 def transport(data,build_id,version=1,*,control_requests=None):
+    return _transport(data,build_id,version,control_requests=control_requests)[:3]
+
+def _transport(data,build_id,version,*,control_requests):
     V.require(version in (1,2,3,4,5,6),"physical expected schema")
     V.require(re.fullmatch('[0-9a-f]{16}',build_id) and int(build_id,16),'physical serial expected build')
     V.require(isinstance(data,bytes) and len(data)<=256*1024*1024,'physical serial log cap')
@@ -142,6 +148,7 @@ def transport(data,build_id,version=1,*,control_requests=None):
         p['policy']==s['policy']=='deferred' and p['invocations']==s['invocations']=='1','physical serial capture identity')
     cpus=int(b['cpus']);V.require(1<=cpus<=32 and int(p['cpus'])==cpus,'physical serial topology')
     summary=None
+    policy='historical-strict-50000ns'
     if version>=4:
         V.require(re.fullmatch(r'0x[0-9a-f]+',e['uart_failed_ports']) and
             int(e['uart_failed_ports'],16)<2**32,'physical UART failure mask')
@@ -156,8 +163,9 @@ def transport(data,build_id,version=1,*,control_requests=None):
             not any(summary[k] for k in ('missing','invalid','unqualified')))
         below=qualified and not summary['over_budget']
         if version in (5,6):
+            policy=b.get('policy')
             V.require(b.get('budget_role')=='REFERENCE_ONLY' and
-                b.get('policy')==e.get('policy')=='linux-comparative-v1', 'physical reference policy identity')
+                policy in REFERENCE_POLICIES and policy==e.get('policy'), 'physical reference policy identity')
             V.require(e.get('reference')==('UNAVAILABLE' if not qualified else 'EXCEEDED' if summary['over_budget'] else 'BELOW'),
                 'physical reference disposition')
             expected='UNAVAILABLE' if not summary['summary_available'] else 'QUALIFIED' if qualified else 'UNQUALIFIED'
@@ -226,7 +234,7 @@ def transport(data,build_id,version=1,*,control_requests=None):
         service=int(s['service']),finish_status=int(e['finish']),losses=0,auxiliary=auxiliary,
         **({'max_cpus':max_cpus} if max_cpus!=32 else {}),
         **({'control':control} if control is not None else {}),
-        **({'summary':summary,'uart_failed_ports':int(e['uart_failed_ports'],16)} if version>=4 else {})),raw,lines
+        **({'summary':summary,'uart_failed_ports':int(e['uart_failed_ports'],16)} if version>=4 else {})),raw,lines,policy
 
 def verify_summary(proof,raw,measured):
     if proof['version']<4:return
@@ -267,9 +275,14 @@ def mask_returns(elf):
               'software mask return sites')
     return sites
 
+def verify_reference_policy(binary,policy):
+    # An archived ELF and its capture must name the same policy.
+    markers=[p for p in REFERENCE_POLICIES if (' policy='+p+' reference=').encode('ascii') in binary]
+    V.require(markers==[policy], 'physical reference policy differs from candidate')
+
 def analyze(data,build_id,version=1,*,kernel_elf=None,kernel_sha256=None,control_requests=None):
     V.require(version!=6 or (kernel_elf is not None and kernel_sha256), 'controlled proof ELF required')
-    proof,payload,lines=transport(data,build_id,version,control_requests=control_requests)
+    proof,payload,lines,policy=_transport(data,build_id,version,control_requests=control_requests)
     serial='\n'.join(lines)+'\n';raw=V.records(serial);cpus=proof['cpus']
     V.require(len(raw['BEGIN'])==1 and raw['BEGIN'][0]['proof_output']=='3' and
               int(raw['BEGIN'][0]['cpus'])==cpus,'physical serial current observer role')
@@ -282,6 +295,8 @@ def analyze(data,build_id,version=1,*,kernel_elf=None,kernel_sha256=None,control
         witness_format=(f"witness_cells={V.number(header,'witness_cells')} "
                         f"schema={V.number(header,'schema')} primitive={header['primitive']}").encode()
         binary = kernel_elf.read_bytes()
+        if version in (5,6):
+            verify_reference_policy(binary,policy)
         if version==6:
             V.require(b'H2_PROOF_CONTROL_V1' in binary and
                       int(proof['control']['source_id'],16).to_bytes(8,'little') in binary,
@@ -392,7 +407,7 @@ def analyze(data,build_id,version=1,*,kernel_elf=None,kernel_sha256=None,control
                not measured['invalid_cpu_states'] and not measured['invalid_boundaries'])
     return dict(schema='physical-serial-diagnostic-v'+str(version),role=ROLE,proof=proof,measurement=measured,
         observed_all_paths_qualified_below_budget=all_below,over_budget_cells=len(failures),
-        performance_policy='linux-comparative-v1' if version in (5,6) else 'historical-strict-50000ns',
+        performance_policy=policy,
         comparative_acceptance='NOT_ESTABLISHED',
         workload=workload,service=service,fixture=fixture,stack_lifetimes=lifecycle,
         request_cycles=C.verify(raw,topology,root),stack_reports=R.verify(serial),warning_reports=Q.verify(serial),

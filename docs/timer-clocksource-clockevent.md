@@ -6,9 +6,8 @@ bootstrap and reference clock. Each ready CPU uses its 1000 us local LAPIC
 tick for accounting, preemption and its own software timers. The BSP owns
 global maintenance and deferred polling.
 
-This design follows the clocksource/clockevent separation used by mature x86
-kernels as a principle. It is not a line-by-line port of Linux HPET or APIC
-code.
+The clocksource measures elapsed time. Each local clockevent delivers
+interrupts on the CPU that owns it.
 
 ## Runtime ownership
 

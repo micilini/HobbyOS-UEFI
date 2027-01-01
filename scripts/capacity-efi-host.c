@@ -32,6 +32,13 @@ static EFI_STATUS EFIAPI read_map(UINTN *size, EFI_MEMORY_DESCRIPTOR *data, UINT
     *size=required;
     if (capacity_seen<required) return EFI_BUFFER_TOO_SMALL;
     assert(data && (uintptr_t)data<UINT64_C(0x100000000));
+    if (descriptor_bytes>=sizeof(EFI_MEMORY_DESCRIPTOR)) {
+        for (UINTN i=0;i<required/descriptor_bytes;++i) {
+            EfiMemoryDescriptor *d=(void *)((UINT8 *)data+i*descriptor_bytes);
+            *d=(EfiMemoryDescriptor){.Type=EfiLoaderData,.PhysicalStart=(i+1)*EFI_PAGE_SIZE,
+                                     .NumberOfPages=1};
+        }
+    }
     return EFI_SUCCESS;
 }
 static EFI_BOOT_SERVICES services={.AllocatePages=allocate,.FreePages=release,.GetMemoryMap=read_map};

@@ -2,7 +2,7 @@
 
 The owner revised the performance objective on 2026-10-10. For new declared
 reference diagnostics, 50 us is an optimization reference rather than a
-universal advancement gate. See [the current policy and Linux comparison](linux-latency-comparison.md).
+universal advancement gate. See [the policy and reference measurements](reference-latency-comparison.md).
 The contract below remains the exact historical strict role; old evidence and
 its verdicts are unchanged. Observer qualification, correctness and complete
 coverage have not been relaxed. Comparative acceptance is not established.
@@ -338,9 +338,9 @@ attributed to the CPU observed under a short IRQ save, allowing legitimate
 migration during the enabled wait.
 
 Host capture retains process and native-thread affinity, every cgroup ancestor,
-controller availability, quotas and effective cpusets. The verifier follows the
-parent's `cgroup.subtree_control` when checking controller interface availability,
-as specified by the [Linux cgroup v2 documentation](https://www.kernel.org/doc/html/v6.8/admin-guide/cgroup-v2.html).
+controller availability, quotas and effective cpusets. Under cgroup v2,
+the verifier checks the parent’s `cgroup.subtree_control` to determine which
+controller interfaces the child can use.
 QMP `query-cpus-fast` binds actual vCPU indices to native thread IDs; thread names
 are not an identity oracle. These host checks do not qualify a failed observer
 calibration or erase an elapsed scheduling delay.

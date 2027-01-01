@@ -2,6 +2,7 @@
 #define XHCI_H
 
 
+#include "../../../core/interrupt_vectors.h"
 #include <stdint.h>
 #include <stddef.h>
 #include <stdbool.h>
@@ -10,9 +11,14 @@
 
 typedef struct
 {
-    uint8_t CapLength;
-    uint8_t Reserved;
-    uint16_t HciVersion;
+    union {
+        uint32_t CapLengthVersion;
+        struct {
+            uint8_t CapLength;
+            uint8_t Reserved;
+            uint16_t HciVersion;
+        };
+    };
     uint32_t HcsParams1;
     uint32_t HcsParams2;
     uint32_t HcsParams3;
@@ -42,6 +48,7 @@ typedef struct
 #define USBCMD_HC_RESET (1 << 1)
 #define USBCMD_INTE (1 << 2)
 #define USBSTS_HC_HALTED (1 << 0)
+#define USBSTS_NOT_READY (1u << 11)
 #define USBSTS_EINT (1 << 3)
 
 typedef struct
@@ -283,6 +290,11 @@ typedef struct
     uint8_t cand_interval[XHCI_KBD_EP_CANDIDATES];
 } usb_device_info_t;
 
+/* Only a confirmed disable permits a later activation of the same slot. */
+enum {
+    XHCI_SLOT_ACTIVE, XHCI_SLOT_DISABLING, XHCI_SLOT_DISABLED, XHCI_SLOT_RETAINED
+};
+
 typedef struct
 {
     uint64_t pci_base_address;
@@ -298,6 +310,10 @@ typedef struct
 
     uint8_t max_slots;
     uint8_t max_ports;
+    /* Indexed by one-based hardware Port ID. Immutable from hotplug
+     * admission through the last callback of this activation. */
+    bool protocols_declared;
+    uint8_t root_protocol[UINT8_MAX + 1u];
 
     uint64_t *dcbaa;
 
@@ -344,11 +360,14 @@ typedef struct
 
     uint32_t slot_kbd_pending[64];
 
+    /* Published by the slot enumerator when its setup claim ends. */
+    usb_device_descriptor_t slot_descriptor[64];
+
 } xhci_controller_t;
 
-extern xhci_controller_t xhci_driver;
-int xhci_configure_device(int port_id, int speed_id);
-int xhci_configure_owned_root(int port_id, int speed_id, uint64_t generation);
+extern xhci_controller_t xhci_driver[XHCI_CONTROLLER_LIMIT];
+int xhci_configure_device(unsigned hc, int port_id, int speed_id);
+int xhci_configure_owned_root(unsigned hc, int port_id, int speed_id, uint64_t generation);
 extern volatile uint32_t xhci_debug_flags;
 
 #define XHCI_DBG_WATCH (1u << 0)
@@ -357,16 +376,46 @@ extern volatile uint32_t xhci_debug_flags;
 void xhci_set_debug_flags(uint32_t flags);
 uint32_t xhci_get_debug_flags(void);
 
-void xhci_init(uint64_t base_address, uint64_t pci_function);
+bool xhci_enumeration_allowed(unsigned hc);
+bool xhci_control_blocked(unsigned hc, uint8_t slot_id);
+bool xhci_init(unsigned hc, uint64_t base_address, uint64_t pci_function, uint32_t owner, uint64_t generation);
+bool xhci_release_services(void);
+bool xhci_stop(void);
+bool xhci_power_stop(void);
+bool xhci_power_restore(void);
+bool xhci_recover(void);
+bool xhci_remove(void);
+typedef struct {
+    uint32_t owner, error;
+    uint64_t generation, failure_generation, failure_ns;
+    const char *state, *failure, *step;
+    bool available;
+} xhci_diagnostic_t;
+/* A successful empty row denotes an unoccupied index. False means busy. */
+bool xhci_diagnostic_snapshot(unsigned hc, xhci_diagnostic_t *out);
+typedef enum {
+    XHCI_REPORT_SERIAL,
+    XHCI_REPORT_CONTROLLERS,
+    XHCI_REPORT_DEVICES
+} xhci_report_mode_t;
+void xhci_report_state(xhci_report_mode_t mode);
+#ifdef HOBBYOS_SELFTEST
+bool xhci_test_recovery(bool refuse_start);
+bool xhci_test_faults(void);
+bool xhci_test_quarantine(void);
+bool xhci_test_removal(void);
+bool xhci_test_isolate(void);
+#endif
 bool xhci_interrupt_state_ready(void);
-void xhci_handle_interrupt(void);
-void xhci_process_events(void);
+bool xhci_interrupt_state_ready_on(unsigned hc);
+void xhci_handle_interrupt_on(unsigned hc);
+void xhci_process_events(unsigned hc);
 void xhci_poll_events(void);
-void xhci_poll_keyboard_test(uint8_t slot_id);
-void xhci_kbd_recover_poll(void);
-int xhci_set_interface(uint8_t slot_id, uint8_t interface_num, uint8_t alt_setting);
-int xhci_get_endpoint_status(uint8_t slot_id, uint8_t ep_addr, uint16_t *out_status);
-int xhci_set_idle(uint8_t slot_id, uint8_t interface_num, uint8_t duration, uint8_t report_id);
+void xhci_poll_keyboard_test(unsigned hc, uint8_t slot_id);
+void xhci_kbd_recover_poll(unsigned hc);
+int xhci_set_interface(unsigned hc, uint8_t slot_id, uint8_t interface_num, uint8_t alt_setting);
+int xhci_get_endpoint_status(unsigned hc, uint8_t slot_id, uint8_t ep_addr, uint16_t *out_status);
+int xhci_set_idle(unsigned hc, uint8_t slot_id, uint8_t interface_num, uint8_t duration, uint8_t report_id);
 void xhci_diag_latency(void);
 void xhci_kbd_repeat_poll(void);
 
@@ -375,12 +424,16 @@ void xhci_kbd_repeat_poll(void);
 struct usb_device_context;
 typedef struct usb_device_context usb_device_context_t;
 
-int xhci_configure_device_with_context(int port_id, int speed_id, usb_device_context_t *ctx);
-int xhci_get_descriptor_device(uint8_t slot_id, usb_device_descriptor_t *out_desc, uint16_t len);
-void *xhci_get_config_descriptor(uint8_t slot_id, uint16_t *out_len);
+int xhci_configure_device_with_context(unsigned hc, int port_id, int speed_id, usb_device_context_t *ctx);
+/* Called by the slot's enumerator before publishing any downstream port. */
+bool xhci_configure_hub(unsigned hc, uint8_t slot_id, uint8_t ports, uint8_t tt_think_time);
+int xhci_get_descriptor_device(unsigned hc, uint8_t slot_id, usb_device_descriptor_t *out_desc, uint16_t len);
+void *xhci_get_config_descriptor(unsigned hc, uint8_t slot_id, uint16_t *out_len);
 
-bool xhci_disable_slot(uint8_t slot_id);
+bool xhci_disable_slot(unsigned hc, uint8_t slot_id);
+uint64_t xhci_keyboard_disconnect(unsigned hc, uint8_t slot);
+bool xhci_disable_slot_generation(unsigned hc, uint8_t slot, uint64_t generation);
 
-void xhci_hotplug_enumerate_port(uint8_t port_0based);
+void xhci_hotplug_enumerate_port(unsigned hc, uint8_t port_0based);
 
 #endif

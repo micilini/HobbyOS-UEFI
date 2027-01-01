@@ -5,10 +5,10 @@ forward: APPROVED_WITH_TIMING_LIMITATION, approved progress **2/13**. See the
 [decision and comparison policy](device-mapping-acceptance.md). This supersedes
 older advancement blockers below without changing their measurement results.
 
-The qualified temporal comparison remains incomplete. Missing authority for a
-Debian/Linux comparison in QEMU is now a documented optional comparison, not
-an indefinite development blocker. Correctness, integrity, production and
-regression checks remain mandatory. No speed parity with Linux is established.
+The QEMU timing comparison remains incomplete. The maintainer made that
+comparison optional when the environment cannot provide qualified timing.
+Correctness, integrity, production and regression checks remain mandatory.
+The results do not establish equal latency between the two kernels.
 The runtime, production policy and quarantine are unchanged; subsequent roadmap
 implementation is not part of this documentation/handoff. The final package
 retains functional replay and selected diagnostics; its availability ledger
@@ -40,8 +40,8 @@ The existing checkpoint candidate was exercised in four predeclared
 Q35/KVM/SMP8/2-GiB boots under the same isolated host. One passed the observer
 as a diagnostic; three retained POST_OBSERVER_REJECTION. There are 16,384
 attempts, 16,262 eligible probes, 122 invalid probes and 24,345,155 lossless
-host events. No new build, guest source change, additional tuning or Linux VM
-was required. See [the complete report](observer-entry-residual.md).
+host events. This required no additional build, tuning, guest source changes
+or reference VM. See [the complete report](observer-entry-residual.md).
 
 Checkpoints localize three excessive probes primarily before the first entry
 checkpoint and one in the subsequent register-save/fence interval. Two traced
@@ -51,7 +51,7 @@ repair the observations. Neither a single instruction nor a defective clock
 is established. All original eligibility, allowance and qualification results
 remain unchanged.
 
-The retained Debian raw records also contain variable instrumented operation
+The reference guest records also show variation in instrumented operation
 durations, but no equivalent HobbyOS observer gate. Their exact replay creates
 zero new boots and cannot supply the missing qualified comparison. Product
 status remains BLOCKED_TIMING_AUTHORITY / INCOMPLETE_QUALIFIED_SERIES, approved
@@ -85,7 +85,7 @@ capture is still reserved to the maintainer. No subsequent roadmap work or push.
 ## 2026-10-15 — Temporary host configuration prepared
 
 The owner authorized a bounded host environment experiment. The existing
-Ubuntu kernel supports adaptive ticks but the current boot has no selected
+host kernel supports adaptive ticks but the current boot has no selected
 CPUs. A separate optional boot entry now prepares eight host cores and four
 housekeeping CPUs while keeping Q35/KVM/SMP8/2 GiB and the guest frozen.
 It is installed and syntax-checked, but neither armed nor booted. No new VM,
@@ -121,7 +121,7 @@ CPU/APIC 1, role 1, index 306/probe 3, TID 699776 on host CPU 10. Its original
 33,988-cycle envelope exceeds the unchanged 5,024-cycle allowance. Checkpoints
 partition it as 728 entry residual, 218 register save, 208 tail publication and
 32,834 return residual cycles. The conservative exit-to-entry interval covers
-27,634 cycles entirely in the return residual. Exact installed Linux source
+27,634 cycles entirely in the return residual. The installed host kernel source
 identifies vector 0xec as its local timer; the frozen guest ELF places the saved
 RIP after INT 0xff, before the final outer timestamp. There is no task switch
 within the admitted local residency. The 6,354-cycle complement remains unknown;
@@ -161,7 +161,7 @@ removed. One initial maximum has a demonstrated KVM outside-guest interval:
 CPU/APIC 5, probe 1/index 372, TID 688176, host CPU 10. Its 22,788-cycle envelope
 contains an 18,914-cycle exit-to-entry interval in the leading segment, about
 83% of the envelope; 3,874 cycles remain unassigned. The exit reason is
-EXTERNAL_INTERRUPT, information 0x800000ec. Exact Ubuntu Linux 7.0.0-28 source
+EXTERNAL_INTERRUPT, information 0x800000ec. The host kernel 7.0.0-28 source
 identifies vector 0xec as LOCAL_TIMER_VECTOR. Guest RIP 0xffffffff820b3dfc is the
 LFENCE immediately after the outer RDTSC in the frozen ELF. No scheduler switch
 occurs in the admitted local interval. This is evidence of a host timer-triggered
@@ -183,8 +183,9 @@ runtime defect or justified kernel patch was identified.
 A small read-only MSR_SMI_COUNT helper now validates complete host-CPU/lifetime
 brackets. Current host-only reads are unchanged; a real negative rejects their
 use for the historical VM, which they do not bracket. They do not establish
-whether SMI occurred during the rejected probe. Exact Linux hwlat source was
-also inspected: private-instance support does not avoid its shared threshold,
+whether SMI occurred during the rejected probe. The review of the host `hwlat`
+tracer showed that even private instances share a threshold and can affect
+worker affinity and interrupt masking. The tracer remained disabled.
 worker-affinity and host interrupt-masking effects. It was not activated.
 
 The work directory is `backups/observer-residual-work-20261015T180825Z/`.
@@ -300,7 +301,7 @@ for another campaign by this record.
 The work directory is
 `backups/observer-host-bridge-work-20261015T145708Z/`. It preserves native
 transactions, every raw stream, losses, original and repaired harness inputs,
-exact installed-version Linux/QEMU source references, read-only TSC brackets,
+source references for the installed host kernel and QEMU, read-only TSC brackets,
 and the finite stop decision. Slot three also preserves a missing auxiliary
 pre-capture: its helper returned status 2 for an omitted CPU-count argument;
 the shell continued to the collector. This gap was not silently filled or used
@@ -371,7 +372,7 @@ Harness repairs preserve that failure provenance, constrain relocated report
 inputs, compare canonical build-role assignments, replay frozen plans without a
 live KVM device, and authenticate the adopted ordinary boot's clock and directory
 inventory. A foundation diagnostic negative originally failed before guest boot
-because its UNIX socket path was too long. Its successful main suite, full soak
+because its local socket path was too long. Its successful main suite, full soak
 and production controls were reused unchanged; only the missing negative boot
 was collected with a shorter private scratch path. All complete native predicates
 and causal transport-recovery negatives passed. Storage admission failures also
@@ -397,8 +398,9 @@ complete cycle, actual request durations, observer costs and continuous IF=0
 maxima are reported separately, with their real boundaries and qualification.
 No latency speedup percentage or complete-window acceptance is claimed.
 
-At the owner's request, Linux 6.12.111 trace clocks, IRQ-off tracing and OSNOISE
-were inspected. The new independent `scripts/irq-latency-observer-trace.py`
+At the owner’s request, the review covered trace clocks, IRQ-off tracing and
+OSNOISE in version 6.12.111. The original HobbyOS tool
+`scripts/irq-latency-observer-trace.py`
 decodes the existing per-CPU probe endpoints and interference witnesses into
 complete JSON and CSV traces. It retains all 49,152 attempts: 48,935 eligible
 and 217 invalid, with exact reasons. All 192 CPU/calibration rows still have
@@ -407,9 +409,9 @@ Their maximal excess has a larger leading component in six cases and a larger
 trailing component in eight. That localization does not identify unrecorded
 host, VM, NMI, SMI or cache causes. Seven positive controls and fourteen causal
 negatives protect the decoder and its unchanged native oracle. Raw-input replay
-covers every output. No guest is recollected, clocksource replaced, Linux runtime
-code copied or observer threshold weakened. The diagnosis and source references
-are under `planning/observer-investigation/` in the work directory.
+covers every output. The analysis used the existing recordings with the same
+clocksource and observer thresholds. The work directory contains the diagnosis
+and source references under `planning/observer-investigation/`.
 
 An aggregate offline replay later stopped at a native retention fixture because
 UID1000 `lsof` could not inspect a tracefs mount. Its original failure is retained.
@@ -434,9 +436,10 @@ replays the completed twelve boots and creates zero additional guests.
 
 The clean create/release request counts remain 0/1, versus 2/3 in the predecessor
 and 3/4 in Kernel-Version. The 66.7% and 75% reductions concern cycle request
-counts only. Debian 6.12.111's retained 0/1 counts remain a mechanism reference,
-not a latency target or a new Debian boot. The source still contains PTE scans
-under mapping locks; static inspection is not per-loop elapsed attribution.
+counts only. The reference guest running version 6.12.111 recorded 0/1. These
+counts come from earlier boots. They compare mechanisms. A latency target
+would require matching timings. PTE scans still run under mapping locks. Determining the
+time each loop takes requires measurements.
 
 The structured obligation inventory, exact received instructions, all finite
 timing outcomes, retained failures and standalone replay recipes are under
@@ -458,20 +461,18 @@ The following implementation and earlier validation narrative is retained as his
 
 ## Authorized fresh-mapping successor (2026-10-14)
 
-The owner explicitly requested a Debian-source-guided implementation approaching
-the measured operation counts. This extends the preceding cache-only scope.
+The owner requested a new implementation targeting the operation counts
+measured in the reference guest. This extends the preceding cache-only scope.
 The predecessor is local commit `07227e6d0b39778b9a0cbcf3d9e1e20c5db1965b`;
 its source, canonical images, original deliveries and comparison evidence remain
 available. No earlier receipt supplies execution credit to this successor.
 
-The exact Debian package studied is `linux-source-6.12_6.12.111-1`, already
-verified against signed Debian package metadata. The retained source is under
-`backups/linux-device-mapping-comparison-20261014T155256Z/debian-source/`.
-`arch/x86/mm/ioremap.c`, `arch/x86/mm/pat/memtype.c`, `mm/vmalloc.c` and
-`arch/x86/mm/tlb.c` show the separation between installing fresh virtual
-mappings and invalidating retired translations. The Debian measurement includes
-its explicit lazy-alias drain. HobbyOS retains immediate synchronous retirement;
-no Linux implementation was copied.
+The source review used version `6.12.111-1`, verified against signed package
+metadata. The session dated `20261014T155256Z` examined the difference
+between installing fresh mappings and invalidating retired translations in
+`ioremap.c`, `memtype.c`, `vmalloc.c` and `tlb.c`. The reference measurement
+includes an explicit drain of deferred aliases. HobbyOS implements immediate
+synchronous retirement independently.
 
 After the existing all-CPU bootstrap seal, the verified root has no low identity
 mapping. Owned-window parent tables remain allocated and unchanged. The bitmap
@@ -493,7 +494,7 @@ Zero observation generations denote absent requests; no ACK is fabricated.
 
 Measured clean ECAM/BAR synchronization requests:
 
-| Operation | Kernel-Version | Previous 07227e6 | Current | Debian 6.12.111 |
+| Operation | Kernel-Version | Previous 07227e6 | Current | Reference guest 6.12.111 |
 | --- | ---: | ---: | ---: | ---: |
 | Create | 3 | 2 | 0 | 0 |
 | Create and release, including deferred drain | 4 | 3 | 1 | 1 |
@@ -544,8 +545,8 @@ successor does not borrow their execution credit.
 
 Timing remains `INCOMPLETE_QUALIFIED_SERIES`. The ordinary timing observer,
 thresholds, LAPIC period, CPU topology and shared acquisition benchmark are
-unchanged. Debian uses 2-MiB ECAM leaves while HobbyOS uses 4-KiB leaves; the BAR
-resource sizes and warning overhead also differ. Count equality does not establish
+unchanged. The reference guest uses 2 MiB ECAM pages and HobbyOS uses 4 KiB
+pages. BAR sizes and warning overhead also differ. Equal counts cannot establish
 latency parity. Physical validation remains `PENDING_PHYSICAL_CAPTURE`, approved
 roadmap progress remains 1/13, and maintainer acceptance remains separate.
 
@@ -613,17 +614,12 @@ Primary references consulted for this dependency:
   (No Snoop permission and traffic attributes), and §5.2.8/Table 7-12
   (PCIe Device Control). The downloaded [Intel specification](https://www.intel.com/content/dam/www/public/us/en/documents/technical-specifications/extensible-host-controler-interface-usb-xhci.pdf)
   has SHA-256 `9257ca24f34bff08e6020623f707c788ca0f0df657aa713309ff489a68b1731e`.
-- Linux upstream revision **88afbb21d4b36fee6acaa167641f9f0fc122f01b**:
-  [xhci-ring.c](https://raw.githubusercontent.com/torvalds/linux/88afbb21d4b36fee6acaa167641f9f0fc122f01b/drivers/usb/host/xhci-ring.c),
-  [xhci-mem.c](https://raw.githubusercontent.com/torvalds/linux/88afbb21d4b36fee6acaa167641f9f0fc122f01b/drivers/usb/host/xhci-mem.c),
-  [x86 barrier definitions](https://raw.githubusercontent.com/torvalds/linux/88afbb21d4b36fee6acaa167641f9f0fc122f01b/arch/x86/include/asm/barrier.h),
-  and [USB DMA documentation](https://raw.githubusercontent.com/torvalds/linux/88afbb21d4b36fee6acaa167641f9f0fc122f01b/Documentation/driver-api/usb/dma.rst).
-  These establish the conceptual separation of coherent allocation and ordering
-  around ownership publication/consumption. No Linux implementation was copied.
-- The [Linux DMA guide](https://docs.kernel.org/core-api/dma-api-howto.html),
-  accessed 2026-10-14 UTC, distinguishes CPU/device addresses, coherent storage
-  and the barriers still needed for descriptors. It is a separate live document,
-  not described as belonging to the fixed source revision above.
+- The review of revision `88afbb21d4b36fee6acaa167641f9f0fc122f01b`
+  covered xHCI rings, memory management, x86 barriers and USB DMA. Coherent
+  allocation still requires ordered publication and consumption of ownership.
+- A separate DMA guide consulted on 2026-10-14 UTC distinguishes CPU and
+  device addresses and explains the barriers required for coherent descriptors.
+  This document was independent of the fixed revision above.
 
 The resumed storage operation also exposed literal mode 0664 in closed evidence.
 The retention decoder now preserves that mode as well as its existing 0644/0755
@@ -761,13 +757,11 @@ The editions below are distinct; they are not a uniform latest-edition reading.
   serialization and from speculative cache fills. The requested content endpoint
   was unavailable; this edition was obtained from the official manual URL.
   [Intel volume 2B](https://www.intel.com/content/dam/www/public/us/en/documents/manuals/64-ia-32-architectures-software-developer-vol-2b-manual.pdf).
-- Linux upstream `arch/x86/mm/pat/set_memory.c`, fixed revision
-  **88afbb21d4b36fee6acaa167641f9f0fc122f01b**, and the official PAT documentation:
-  present-VA flushing, barriers, shootdowns, global fallbacks and physical alias
-  discipline provide conceptual comparisons. No Linux code was copied and no
-  universal Linux crossover threshold is inferred.
-  [Fixed source](https://kernel.googlesource.com/pub/scm/linux/kernel/git/torvalds/linux/+/88afbb21d4b36fee6acaa167641f9f0fc122f01b/arch/x86/mm/pat/set_memory.c),
-  [PAT documentation](https://docs.kernel.org/arch/x86/pat.html).
+- A review of memory type changes in revision
+  `88afbb21d4b36fee6acaa167641f9f0fc122f01b` and PAT documentation covered
+  flushing present virtual addresses, barriers, TLB shootdowns, global
+  fallbacks and conflicting aliases. The review establishes no universal
+  threshold for switching between local and global operations.
 
 ## Fixtures and measurement authority
 

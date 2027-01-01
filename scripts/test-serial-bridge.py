@@ -160,7 +160,7 @@ def main():
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=False)
     script = args.script.resolve()
-    # Unix sockets require a short path even when evidence lives in backups/.
+    # local sockets require a short path even when evidence lives in backups/.
     with tempfile.TemporaryDirectory(prefix='hobbyos-bridge-') as short:
         link = Path(short)/'out'
         link.symlink_to(args.output.resolve(), target_is_directory=True)

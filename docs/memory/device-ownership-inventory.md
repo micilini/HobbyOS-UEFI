@@ -49,7 +49,7 @@ subtraction or a cast from a CPU pointer.
 | LED/output report | Owned temporary transfer storage | Completion retires data; error/timeout retains uncertain storage |
 | Device/configuration descriptors | Owned transfer buffers | Parse/copy only after completed transfer; CPU-only configuration copy remains heap memory |
 | Hub descriptors | Owned transfer storage, unchanged 9/12-byte wire requests | Bounded descriptor copy and completed-buffer release; no stack DMA |
-| Hub port status | Owned four-byte transfer | Parse completed bytes into ordinary output, then release |
+| Hub port status | Owned four-byte transfer | Parse only complete status. A consumed, matched CC 4 blocks the slot and retains the failed page until controller stop and drain |
 | Setup packet | Immediate-data TRB copy | Local CPU structure is not DMA storage; zero-data stages allocate nothing |
 
 The private transfer path rejects an unowned stack or heap buffer before any
@@ -59,6 +59,10 @@ checks the hardware event's TRB address and the retained slot lifecycle. A
 successful terminal event must also be consumed before release. Uncertain
 completion leaves both lane identity and data retained, and subsequent transfer
 allocation fails closed instead of accumulating hidden replacements.
+For the bounded hub status exception, the DMA session checks all buffer
+fields under its own lock before pinning the page. EP0 rechecks the slot
+lifetime and request generation before admitting another device. See the
+[EP0 ownership rules](device-memory-mapping.md).
 
 The root record owns only the root-attached slot. Hub children retain parent,
 downstream port, route, speed, translator ancestry and both root/slot generations.

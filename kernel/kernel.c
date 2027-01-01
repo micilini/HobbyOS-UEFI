@@ -10,7 +10,8 @@
 #include "src/core/dpc.h"
 #include "src/drivers/keyboard.h"
 #include "src/drivers/timer.h"
-#include "src/drivers/pci.h"
+#include "src/core/clock.h"
+#include "src/drivers/usb/xhci/xhci.h"
 #include "src/core/timers.h"
 #include "src/drivers/serial.h"
 #include "src/memory/boot_address.h"
@@ -20,6 +21,7 @@
 #include "src/core/interrupts.h"
 #include "src/core/scheduler.h"
 #include "src/core/runtime_ready.h"
+#include "src/core/diagnostics.h"
 #include "src/core/irq_bootstrap.h"
 #include "src/core/selftest.h"
 #include "src/core/panic.h"
@@ -36,6 +38,58 @@ __attribute__((aligned(16), used)) static unsigned char g_kernel_stack[KERNEL_ST
 static void debug_serial(const char *str)
 {
     serial_write_all(str);
+}
+
+static task_handle_t usb_service_owner;
+static uint32_t usb_service_published, usb_service_complete;
+
+static void activate_usb_service(void *unused)
+{
+    (void)unused;
+    /* The task can run before its creator finishes publishing its handle
+     * and creation record. Yield until both are visible on this CPU. */
+    uint64_t deadline = clock_monotonic_ns() + UINT64_C(5000000000);
+    while (!__atomic_load_n(&usb_service_published, __ATOMIC_ACQUIRE)) {
+        if (clock_monotonic_ns() >= deadline)
+            kpanic("USB service publication deadline");
+        timer_sleep(1);
+    }
+    task_handle_t owner;
+    if (!scheduler_current_task_handle(&owner) || owner.id != usb_service_owner.id ||
+        owner.lifecycle_generation != usb_service_owner.lifecycle_generation)
+        kpanic("USB service owner mismatch");
+    char line[128];
+    int length = ksnprintf(line, sizeof(line),
+        "[BOOT][USB_SERVICE_OWNER] id=%llu generation=%llu\n",
+        (unsigned long long)owner.id, (unsigned long long)owner.lifecycle_generation);
+    if (length < 0 || (size_t)length >= sizeof(line))
+        kpanic("USB service owner format");
+    serial_write_all(line);
+    if (!irq_bootstrap_services_are_ready())
+        (void)xhci_stop();
+    else if (!xhci_release_services())
+        debug_serial("[KERNEL] USB service unavailable after boot activation.\n");
+    __atomic_store_n(&usb_service_complete, 1, __ATOMIC_RELEASE);
+}
+
+static void release_device_services(void)
+{
+    bool released = irq_bootstrap_release_services();
+    /* A retry can sleep on command ownership or retire mappings on other
+     * CPUs. Only the worker can block. The BSP waits with IRQs enabled. */
+    if (!thread_create_named_with_class_flags_handle(activate_usb_service, NULL,
+        TASK_CLASS_NORMAL, "usb-activation", TASK_FLAG_SYSTEM | TASK_FLAG_KILL_PROTECTED,
+        &usb_service_owner))
+        kpanic("USB service worker creation failed");
+    __atomic_store_n(&usb_service_published, 1, __ATOMIC_RELEASE);
+    uint64_t deadline = clock_monotonic_ns() + UINT64_C(120000000000);
+    while (!__atomic_load_n(&usb_service_complete, __ATOMIC_ACQUIRE)) {
+        if (clock_monotonic_ns() >= deadline)
+            kpanic("USB service worker deadline");
+        __asm__ volatile("hlt" ::: "memory");
+    }
+    if (!released)
+        kpanic("External interrupt service release failed");
 }
 
 static char *boot_progress_append_text(char *out, const char *text)
@@ -87,12 +141,16 @@ void kernel_main_high(BootInfo *boot_info, uint64_t entry_rsp_mod16,
     (void)entry_df;
 #endif
 
-    serial_init_from_bootinfo(NULL);
+    /* Do not program fallback UARTs before learning the actual destinations.
+     * A rejected handoff cannot supply any port, even for its own diagnostic. */
+    BootInfo *adapted = NULL;
+    bool valid = physical_boot_adapt((uintptr_t)boot_info, &adapted);
+    serial_init_from_bootinfo(valid ? adapted : NULL);
     serial_write_all("\n[KERNEL] ENTRY OK\n");
-
-    BootInfo *adapted;
-    if (!physical_boot_adapt((uintptr_t)boot_info, &adapted)) {
-        serial_write_all("[PHYSICAL][BOOT] ERROR reason=invalid_handoff\n");
+    if (!valid) {
+        serial_write_all("[PHYSICAL][BOOT] ERROR reason=");
+        serial_write_all(physical_boot_error());
+        serial_write_all("\n");
         for (;;) __asm__ volatile("cli; hlt" ::: "memory");
     }
     boot_info = adapted;
@@ -100,9 +158,11 @@ void kernel_main_high(BootInfo *boot_info, uint64_t entry_rsp_mod16,
     physical_translation_stats(&physical);
     char physical_line[384];
     int physical_length = ksnprintf(physical_line, sizeof(physical_line),
+        "[PHYSICAL][HANDOFF] READY version=%u reservations=checked\n"
         "[PHYSICAL][BOOT] READY schema=1 early_sealed=%u nested_objects=1 "
         "descriptors=%llu identity_limit=%llu ceiling=%llu handoff=0x%llx map=0x%llx map_bytes=%llu\n",
-        physical.bootstrap_sealed, (unsigned long long)physical.descriptor_count,
+        (unsigned)boot_info->header.version, physical.bootstrap_sealed,
+        (unsigned long long)physical.descriptor_count,
         (unsigned long long)physical.identity_limit,
         (unsigned long long)physical.allocation_ceiling,
         (unsigned long long)physical_boot_objects()->handoff,
@@ -128,51 +188,7 @@ void kernel_main_high(BootInfo *boot_info, uint64_t entry_rsp_mod16,
     serial_write_hex64_all((uint64_t)(uintptr_t)boot_info);
     serial_write_all("\n");
 
-    if ((uintptr_t)boot_info < 0x1000)
-    {
-        serial_write_all("[KERNEL] boot_info INVALID (<0x1000). Nao da pra ler portas do BootInfo.\n");
-    }
-    else
-    {
-
-        serial_write_all("[KERNEL] boot_info->serial.count=");
-        serial_write_hex64_all((uint64_t)boot_info->serial.count);
-        serial_write_all("\n");
-
-        uint32_t n = boot_info->serial.count;
-        if (n > 32)
-        {
-            serial_write_all("[KERNEL] WARNING: count > 32 (possivel mismatch de struct). Vou limitar em 32.\n");
-            n = 32;
-        }
-
-        for (uint32_t i = 0; i < n; i++)
-        {
-            serial_write_all("[KERNEL] port[");
-            serial_write_hex64_all((uint64_t)i);
-            serial_write_all("] io_base=0x");
-            serial_write_hex64_all((uint64_t)boot_info->serial.ports[i].io_base);
-            serial_write_all(" kind=0x");
-            serial_write_hex64_all((uint64_t)boot_info->serial.ports[i].kind);
-            serial_write_all("\n");
-        }
-
-        serial_write_all("[KERNEL] calling serial_init_from_bootinfo(boot_info)...\n");
-        serial_init_from_bootinfo(boot_info);
-        serial_write_all("[KERNEL] serial_init_from_bootinfo done.\n");
-    }
-
-    if ((uint64_t)boot_info < 0x1000)
-    {
-
-        serial_init_from_bootinfo(NULL);
-        debug_serial("[KERNEL] CRITICAL: boot_info pointer is NULL or Garbage!\n");
-        for (;;)
-            ;
-    }
-
-    serial_init_from_bootinfo(boot_info);
-    debug_serial("[KERNEL] Serial init OK (ports from BootInfo + fallback)\n");
+    serial_report_active();
 #if defined(HOBBYOS_IMAGE_SOURCE) && defined(HOBBYOS_MEASUREMENT_PLAN)
     serial_write_all("[BOOT][IMAGE] schema=2 profile=selftest source=" HOBBYOS_IMAGE_SOURCE " rx=0\n");
 #elif defined(HOBBYOS_IMAGE_SOURCE) && !defined(HOBBYOS_SELFTEST) && !HOBBYOS_DEBUG_ASSERT
@@ -205,8 +221,7 @@ void kernel_main_high(BootInfo *boot_info, uint64_t entry_rsp_mod16,
     debug_serial("[KERNEL] Starting Terminal & Shell...\n");
     init_terminal();
     shell_init();
-    if (!irq_bootstrap_release_services() || !pci_msi_enable_prepared())
-        kpanic("External interrupt service release failed");
+    release_device_services();
 
     shell_runtime_snapshot_t shell_runtime = {0};
     uint64_t shell_deadline = timer_get_uptime_ms() + 10000u;
@@ -227,6 +242,7 @@ void kernel_main_high(BootInfo *boot_info, uint64_t entry_rsp_mod16,
     bool runtime_ok = shell_runtime.initialized &&
         shell_runtime.thread_started &&
         runtime_ready_wait_and_publish(10000, 1000);
+    diagnostics_boot_publish(runtime_ok, graphics_framebuffer_is_bound() && boot_info->font);
     bool autorun_enabled = false;
 #if defined(HOBBYOS_SELFTEST) && defined(HOBBYOS_SELFTEST_AUTORUN)
     autorun_enabled = true;

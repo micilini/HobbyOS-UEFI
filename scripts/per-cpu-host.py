@@ -18,7 +18,7 @@ def run(directory):
              'kernel/src/core/idt.h','kernel/src/core/interrupts.h',
              'kernel/src/core/interrupt_context.h','kernel/src/core/scheduler.h',
              'kernel/src/core/irq_latency_boundary.h','kernel/src/smp/smp_topology.h',
-             'kernel/src/smp/cpu_local.h','scripts/tests/per_cpu_preemption_test.c',
+             'kernel/src/smp/cpu_local.h','scripts/per_cpu_preemption_test.c',
              'scripts/per-cpu-host.py']
     records=[]
     def command(name,argv,expect=0,diagnostic=None):
@@ -36,12 +36,12 @@ def run(directory):
         return proc
     base=['gcc','-std=gnu11','-O2','-g','-Wall','-Wextra','-Werror','-fno-pie','-no-pie',
           '-DHOBBYOS_IRQ_LATENCY=1','-pthread','-iquote',str(E.ROOT/'kernel/src/core')]
-    test=str(E.ROOT/'scripts/tests/per_cpu_preemption_test.c')
+    test=str(E.ROOT/'scripts/per_cpu_preemption_test.c')
     preempt=(E.ROOT/'kernel/src/core/preempt.c').read_text()
     locks=(E.ROOT/'kernel/src/core/spinlock.c').read_text()
     # Inject only a competing word owner between the actual load and CAS. The two
     # original failure branches and counter operations are compiled unchanged.
-    key='    uint32_t desired = SPINLOCK_HELD;'
+    key='    uint64_t desired = SPINLOCK_HELD;'
     E.require(locks.count(key)==1,'trylock delivery site')
     delivered=locks.replace(key,key+'\n    extern void per_cpu_host_before_try_cas(spinlock_t *);\n    per_cpu_host_before_try_cas(lock);')
     mutations=[

@@ -153,12 +153,11 @@ the approved 6/13 progress or authorize the following implementation.
 
 ## Conceptual references
 
-Consulted on 2026-10-23: Linux [reference lifetime rules](https://docs.kernel.org/core-api/kref.html)
-and [sequence publication constraints](https://docs.kernel.org/locking/seqlock.html),
-and GCC [atomic builtin semantics](https://gcc.gnu.org/onlinedocs/gcc/_005f_005fatomic-Builtins.html).
-They motivate acquiring a reference before losing lookup protection, preserving
-writer progress and using explicit atomic ownership transfers. The concrete protocol and
-tests are original HobbyOS work; no Linux implementation is copied.
+The review on 2026-10-23 covered reference lifetime, sequence publication
+and [GCC atomic builtins](https://gcc.gnu.org/onlinedocs/gcc/_005f_005fatomic-Builtins.html).
+The HobbyOS protocol acquires a reference before giving up lookup
+protection, preserves writer progress and makes ownership transfers
+explicit. The implementation and tests are original to HobbyOS.
 
 ## Current observation schema and gate
 

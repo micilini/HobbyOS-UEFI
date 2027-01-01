@@ -13,6 +13,8 @@
 #define LOCK_GRAPH_INSTANCES (1024u + STACK_TASK_SLOTS + 4u * HOBBYOS_MAX_CPUS)
 #define LOCK_GRAPH_DEPTH 32u
 #define LOCK_GRAPH_CONTEXTS (HOBBYOS_MAX_CPUS + 1u)
+/* The common-cut timestamp can need one clock lock above every runqueue. */
+#define LOCK_GRAPH_MARKER_DEPTH (HOBBYOS_MAX_CPUS + 1u)
 
 typedef enum {
     LOCK_OK, LOCK_BAD_CLASS, LOCK_CLASS_CAPACITY, LOCK_INSTANCE_CAPACITY,
@@ -110,7 +112,7 @@ typedef struct {
     uintptr_t address, origin;
     uint64_t generation, sequence;
     lock_context_t context;
-    lock_held_t held[HOBBYOS_MAX_CPUS];
+    lock_held_t held[LOCK_GRAPH_MARKER_DEPTH];
 } lock_failure_t;
 
 typedef struct {
@@ -122,7 +124,7 @@ typedef struct {
     lock_held_t held[LOCK_GRAPH_CONTEXTS][LOCK_GRAPH_DEPTH];
     /* A single common-cut marker may hold all ordered runqueues.
      * Keep all ordinary contexts at their original nesting limit. */
-    lock_held_t marker[HOBBYOS_MAX_CPUS];
+    lock_held_t marker[LOCK_GRAPH_MARKER_DEPTH - LOCK_GRAPH_DEPTH];
     uint32_t marker_owner;
     uint32_t count[LOCK_GRAPH_CONTEXTS];
     lock_task_try_window_t task_try[LOCK_GRAPH_CONTEXTS];

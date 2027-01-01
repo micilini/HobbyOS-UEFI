@@ -1,4 +1,4 @@
-"""Offline Linux kbuffer decoder for retained 4 KiB little-endian raw pages.
+"""Offline host kbuffer decoder for retained 4 KiB little-endian raw pages.
 
 libtraceevent decodes the timestamps. Structural validation runs before its C
 parser. Event layouts come from the captured format files, never guessed IDs.

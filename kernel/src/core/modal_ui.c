@@ -11,6 +11,12 @@
 #define MODAL_UI_CANARY 0x4D4F44414C554931ULL
 #define MODAL_UI_WAIT_MS 30000u
 
+enum {
+    MODAL_COMPLETION_PENDING = 0,
+    MODAL_COMPLETION_CLAIMED,
+    MODAL_COMPLETION_SIGNALED
+};
+
 typedef struct modal_ui_context {
     uint64_t canary_begin;
     semaphore_t completion;
@@ -27,7 +33,7 @@ typedef struct modal_ui_context {
     volatile uint8_t telemetry_published;
     volatile uint8_t entry_started, entry_completed;
     volatile uint8_t cleanup_started, cleanup_completed;
-    volatile uint8_t completion_claimed, completion_signaled;
+    volatile uint8_t completion_state;
     volatile uint8_t caller_cancelled, caller_blocked_observed;
     volatile uint8_t caller_before_wait_observed;
     volatile uint8_t lifecycle_recovered;
@@ -124,8 +130,9 @@ static bool complete_once(modal_ui_context_t *c,
                           modal_ui_run_status_t status,
                           int entry_result)
 {
-    uint8_t expected = 0;
-    if (!__atomic_compare_exchange_n(&c->completion_claimed, &expected, 1,
+    uint8_t expected = MODAL_COMPLETION_PENDING;
+    if (!__atomic_compare_exchange_n(&c->completion_state, &expected,
+                                     MODAL_COMPLETION_CLAIMED,
                                      false, __ATOMIC_ACQ_REL,
                                      __ATOMIC_ACQUIRE)) {
         stat_inc(&g_ui.stats.completion_duplicates);
@@ -133,8 +140,8 @@ static bool complete_once(modal_ui_context_t *c,
     }
     c->status = status;
     c->entry_result = entry_result;
-    __atomic_thread_fence(__ATOMIC_RELEASE);
-    __atomic_store_n(&c->completion_signaled, 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&c->completion_state, MODAL_COMPLETION_SIGNALED,
+                     __ATOMIC_RELEASE);
     stat_inc(&g_ui.stats.completion_signals);
     sem_signal(&c->completion);
     return true;
@@ -323,13 +330,15 @@ static void lifecycle_listener(const task_lifecycle_exit_event_t *event,
     modal_ui_context_t *c = NULL;
     irq_flags_t flags = spin_lock_irqsave(&g_ui.lock);
     if (g_ui.active_context &&
+        __atomic_load_n(&g_ui.active_context->worker_published, __ATOMIC_ACQUIRE) &&
         g_ui.active_context->worker.id == event->task_id &&
         g_ui.active_context->worker.lifecycle_generation ==
             event->lifecycle_generation)
         c = g_ui.active_context;
     spin_unlock_irqrestore(&g_ui.lock, flags);
     if (!c || !ctx_ok(c) ||
-        __atomic_load_n(&c->completion_signaled, __ATOMIC_ACQUIRE))
+        __atomic_load_n(&c->completion_state, __ATOMIC_ACQUIRE) ==
+            MODAL_COMPLETION_SIGNALED)
         return;
 #ifndef HOBBYOS_MODAL_NEGATIVE_DISABLE_OWNER_RECOVERY
     bool recovered = modal_session_recover_owner(
@@ -489,7 +498,7 @@ modal_ui_run_status_t modal_ui_run_sync(const char *name,
         stat_inc(&g_ui.stats.context_alloc_failures);
         return MODAL_UI_RUN_CONTEXT_ALLOC_FAILED;
     }
-    modal_ui_context_t *c = kmalloc(sizeof(*c));
+    modal_ui_context_t *c = kmalloc_shared(sizeof(*c));
     if (!c) {
         stat_inc(&g_ui.stats.context_alloc_failures);
         return MODAL_UI_RUN_CONTEXT_ALLOC_FAILED;
@@ -561,8 +570,8 @@ modal_ui_run_status_t modal_ui_run_sync(const char *name,
     flags = spin_lock_irqsave(&g_ui.lock);
     context_state_store(c, MODAL_UI_CONTEXT_WORKER_CREATED);
     g_ui.stats.workers_created++;
-    spin_unlock_irqrestore(&g_ui.lock, flags);
     __atomic_store_n(&c->worker_published, 1, __ATOMIC_RELEASE);
+    spin_unlock_irqrestore(&g_ui.lock, flags);
 
     if (c->test_hold_caller_before_wait) {
         __atomic_store_n(&c->caller_before_wait_observed, 1,
@@ -573,7 +582,7 @@ modal_ui_run_status_t modal_ui_run_sync(const char *name,
     }
 
     bool completion_ready_before_wait = __atomic_load_n(
-        &c->completion_signaled, __ATOMIC_ACQUIRE) != 0;
+        &c->completion_state, __ATOMIC_ACQUIRE) == MODAL_COMPLETION_SIGNALED;
     task_wait_result_t wait = sem_wait_interruptible(&c->completion);
     if (c->test_hold_caller_before_wait &&
         !c->test_allow_worker_before_wait)
@@ -684,11 +693,19 @@ bool modal_ui_runtime_snapshot(modal_ui_runtime_snapshot_t *out)
         out->state = (modal_ui_context_state_t)__atomic_load_n(
             &c->context_state, __ATOMIC_ACQUIRE);
         out->caller = c->caller;
-        out->worker = c->worker;
-        out->completion_claimed = __atomic_load_n(
-            &c->completion_claimed, __ATOMIC_ACQUIRE);
-        out->completion_signaled = __atomic_load_n(
-            &c->completion_signaled, __ATOMIC_ACQUIRE);
+        /* Creation writes the two handle words outside this lock. */
+        if (__atomic_load_n(&c->worker_published, __ATOMIC_ACQUIRE))
+            out->worker = c->worker;
+        /* The completing CPU does not hold g_ui.lock. Both public flags
+         * must describe one observation of its forward-only transition. */
+        uint8_t completion = __atomic_load_n(&c->completion_state,
+                                             __ATOMIC_ACQUIRE);
+        if (completion > MODAL_COMPLETION_SIGNALED) {
+            spin_unlock_irqrestore(&g_ui.lock, flags);
+            return false;
+        }
+        out->completion_claimed = completion != MODAL_COMPLETION_PENDING;
+        out->completion_signaled = completion == MODAL_COMPLETION_SIGNALED;
         out->cleanup_completed = __atomic_load_n(
             &c->cleanup_completed, __ATOMIC_ACQUIRE);
         out->lifecycle_recovered = __atomic_load_n(
@@ -705,9 +722,20 @@ bool modal_ui_validate(uint64_t *out_violations)
     modal_ui_runtime_snapshot_t runtime;
     modal_session_snapshot_t session;
     uint64_t violations = 0;
-    if (!modal_ui_runtime_snapshot(&runtime) ||
-        !modal_session_snapshot(&session))
-        violations++;
+    /* UI and routing use independent locks. An owner mismatch can mean
+     * the next session opened between reads. Recheck that pair once,
+     * without nesting locks or accepting a persistent mismatch. */
+    for (unsigned attempt = 0; attempt < 2; ++attempt) {
+        if (!modal_ui_runtime_snapshot(&runtime) ||
+            !modal_session_snapshot(&session)) {
+            if (out_violations)
+                *out_violations = 1;
+            return false;
+        }
+        if (session.state != MODAL_SESSION_ACTIVE ||
+            (runtime.active && handle_eq(session.owner, runtime.worker)))
+            break;
+    }
     if (runtime.active != (runtime.contexts_live != 0))
         violations++;
     if (runtime.contexts_quarantined)

@@ -2,7 +2,10 @@
 #include <stdint.h>
 #include "../../../shared/protocol.h"
 
+/* BSP only, before concurrent writers. Pass the adapted handoff or NULL on
+ * adaptation failure. Repeated calls preserve the UARTs and their owners. */
 void serial_init_from_bootinfo(const BootInfo *boot_info);
+void serial_report_active(void);
 
 #ifdef HOBBYOS_SERIAL_CONSOLE
 #include <stdbool.h>
@@ -16,10 +19,18 @@ typedef enum {
     SERIAL_TX_PANIC, SERIAL_TX_LOG_OVERFLOW, SERIAL_TX_QUARANTINE
 } serial_tx_result_t;
 serial_tx_result_t serial_console_transmit(const char *data, unsigned size);
+#if defined(HOBBYOS_SERIAL_PLATFORM_CONTROL) && !defined(HOBBYOS_SCALING_PROBE)
+/* Called by the sole churn controller, outside scheduler and UART locks. */
+bool serial_churn_begin(void);
+bool serial_churn_batch(unsigned workers, uint64_t retirement_deadline_ns);
+bool serial_churn_end(void);
+#endif
 #endif
 
 void serial_putc_all(char c);
 void serial_write_all(const char *s);
+/* Terminal owner only, interrupts disabled and all peers parked. */
+void serial_terminal_write(const char *text);
 void serial_write_hex64_all(uint64_t v);
 
 #ifdef HOBBYOS_SELFTEST

@@ -168,6 +168,13 @@ bool hpet_read_counter_sample(hpet_counter_sample_t *out)
     return hpet_counter_sample(out, NULL, NULL);
 }
 
+bool hpet_counter_low32(uint32_t *ticks)
+{
+    if (!ticks || !hpet_is_available()) return false;
+    *ticks = mmio_read32((void *)(g_hpet_base + HPET_REG_MAIN_COUNTER));
+    return true;
+}
+
 bool hpet_read_counter_tsc_bracket(hpet_counter_sample_t *out,
                                    uint64_t *before, uint64_t *after)
 {

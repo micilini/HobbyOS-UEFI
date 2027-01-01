@@ -17,10 +17,10 @@ balanceamento periódico preservam sua política e progresso remoto. A pista
 não representa todo o conjunto de memória da tarefa e não provoca migração
 isoladamente. Produção continua com serial TX-only.
 
-A consulta ao [Linux, kernel/sched/fair.c em v6.19-rc5](https://github.com/torvalds/linux/blob/v6.19-rc5/kernel/sched/fair.c)
-orientou restrições, carga e estabilidade. O arquivo e sua identidade congelada
-ficam em `linux-reference/`; o pacote leva o recibo e declara a omissão da cópia
-de referência, que não é entrada do replay.
+A [análise de escalonamento](numa-reference.md) orientou o tratamento
+de restrições, carga e estabilidade. A cópia de referência e sua
+identificação ficaram na preparação local. O pacote preserva o recibo
+e documenta a exclusão da cópia, dispensável para a reprodução.
 
 ## Evidência nativa
 
@@ -96,7 +96,7 @@ filho recusaram leitura do projeto original, inclusive via `/proc/self/root`.
 boots nem nova compilação do kernel durante o replay.
 
 A primeira tentativa isolada recusou a perda de bits de execução causada
-por `zipfile.extractall`. Os bytes e metadados Unix corretos já estavam no ZIP.
+por `zipfile.extractall`. O ZIP preservava os bytes e as permissões corretas.
 `extraction-permissions.json` registra sua restauração sem mudar conteúdo,
 e `EXTRACTION.md` orienta extrair preservando permissões. A recusa original
 permanece em `replay-isolated01/`. O empacotador foi corrigido para próximas
@@ -115,5 +115,5 @@ do ZIP aceito. O ZIP, sua identidade e os registros nativos permanecem. A
 extração parcial deve ser reconstruída antes de ser usada como entrada completa.
 
 Não houve acesso ao i9, COM, USB ou hardware físico. A C16 é a fase final:
-regressão integrada local, validação no Linux do i9 e depois bare metal via
+regressão integrada local, validação com KVM no i9 e depois bare metal via
 GRUB/serial. Nenhum ganho de desempenho físico NUMA é inferido desta fase.

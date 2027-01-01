@@ -3,6 +3,10 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+/* Downstream ports are distinct from the controller's physical root IDs. */
+#define USB_HUB_MAX_PORTS 31
+#define USB_SS_HUB_MAX_PORTS 15
+
 /* Called under the owner's short metadata lock. A disconnected generation is
  * never reused, including by a queued timer carrying an older work ticket. */
 typedef enum { USB_ROOT_DETACHED, USB_ROOT_PENDING, USB_ROOT_ENUMERATING,
@@ -18,15 +22,17 @@ bool usb_root_finish(usb_root_owner_t *owner, uint64_t generation, bool success)
 uint8_t usb_root_detach(usb_root_owner_t *owner);
 bool usb_root_matches(const usb_root_owner_t *owner, uint64_t generation);
 
-/* The lane is controller-owned and remains quarantined after an uncertain TD.
- * Hardware completion carries a TRB address, not the software generation.
- * Only a terminal status-stage success permits reuse of a completed lane. */
+/* A single owner serializes submissions. After ERDP a rejected hub status
+ * request can transfer its quarantine to the slot. The slot's transfer ring
+ * and the data page remain unavailable. A timeout still blocks the lane. */
 typedef enum { USB_EP0_IDLE, USB_EP0_PREPARING, USB_EP0_ACTIVE, USB_EP0_OBSERVED,
-               USB_EP0_COMPLETE, USB_EP0_QUARANTINED } usb_ep0_phase_t;
+               USB_EP0_COMPLETE, USB_EP0_QUARANTINED, USB_EP0_REJECTED } usb_ep0_phase_t;
 typedef struct {
     usb_ep0_phase_t phase;
+    uint32_t event_length;
     uint64_t generation, lifecycle, trb[3];
-    uint8_t slot, count, result;
+    uint8_t slot, count, result, matched_stage;
+    bool hub_status, short_data;
 } usb_ep0_owner_t;
 bool usb_ep0_claim(usb_ep0_owner_t *owner, uint8_t slot, uint64_t lifecycle);
 bool usb_ep0_publish(usb_ep0_owner_t *owner, const uint64_t *trb, uint8_t count);

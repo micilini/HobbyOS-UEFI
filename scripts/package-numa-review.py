@@ -65,7 +65,7 @@ Reprodução offline, a partir desta pasta:
 python3 -B source/scripts/numa_replay.py --output /caminho/novo/resultado
 ```
 
-Requer Python 3.12, GCC, mtools e runtime de sanitizers do Linux. O replay
+Requer Python 3.12, GCC, mtools e runtime de sanitizers locais. O replay
 confere o manifesto, ELF e payloads FAT, reinterpreta as seis capturas, confere
 as provas hospedadas e executa novamente os controles de registros, C real
 normal/UBSan/ASan com leaks e política de comandos. Não inicia VMs, não recompila
@@ -80,7 +80,7 @@ Ele restringe o filesystem; não estabelece isolamento de rede ou namespaces.
 O runtime testado é o commit 6f42772c0ca0dc5f4dcefde1e6c0d9bde9a9c92d.
 A revisão de ferramentas consta no manifesto. Alterações posteriores do leitor
 foram reaplicadas às capturas sem substituir os bytes ou os resultados nativos.
-Os fontes Linux consultados são referências locais opcionais: URLs e hashes
+Os fontes externos consultados são referências locais opcionais: URLs e hashes
 estão incluídos; esses arquivos não são dependências do replay.
 
 Os resultados de produção têm observação GDB do retorno dos comandos e não

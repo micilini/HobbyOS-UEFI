@@ -141,6 +141,9 @@ hpet_split_result_t hpet_counter64_combine(uint32_t high_before,
                                             uint32_t high_after,
                                             uint64_t *out);
 bool hpet_read_counter_sample(hpet_counter_sample_t *out);
+/* Lock-free low word for short terminal deadlines only. Use unsigned deltas
+ * and an independent poll limit. This is not a monotonic clock sample. */
+bool hpet_counter_low32(uint32_t *ticks);
 /* Requires the native reader's Intel TSC/SSE2 capability check. The endpoints
  * bracket the successful low read; both high reads still validate its epoch.
  * The 32-bit extension is deliberately unsupported by this lock-free path. */

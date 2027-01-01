@@ -3,7 +3,7 @@
 William aceitou a C14 e autorizou esta fase na branch `feat/smp-concurrency`.
 Aceite da extensão: 2/4. C15 alcançou PASS_TOTAL_EXECUTOR_C15 (3/4 do executor).
 Veja [o fechamento e seus limites](c15-executor-closure.md).
-Linux do i9, COM e bare metal ficam para C16. Não fazer push.
+KVM no i9, COM e bare metal ficam para C16. Não fazer push.
 
 ## Pista e autoridade
 
@@ -17,9 +17,8 @@ Não há consulta de ACPI, alocação ou callback durante a escolha de CPU.
 
 A pilha não representa todo o conjunto de memória acessada pela tarefa.
 Não há amostragem de faults, migração de páginas, hotplug ou peso P/E.
-A consulta ao Linux `v6.19-rc5`, `kernel/sched/fair.c`, funções
-`task_numa_compare` e `task_numa_find_cpu`, orienta o respeito às restrições,
-à carga e à estabilidade. Não se transplantam as políticas do Linux.
+A [análise das alternativas de escalonamento](numa-reference.md) orientou
+os critérios de elegibilidade, carga e estabilidade usados no HobbyOS.
 
 ## Decisões
 

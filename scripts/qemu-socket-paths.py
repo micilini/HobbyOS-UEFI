@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Check Linux pathname socket capacity before starting an owned QEMU process."""
+"""Check local socket path capacity before starting an owned QEMU process."""
 import json
 import os
 import sys
 
-MAX_PATH_BYTES = 107  # Linux sun_path has 108 bytes including the terminating NUL.
+MAX_PATH_BYTES = 107  # The host sun_path field has 108 bytes including the terminating NUL.
 ROLES = frozenset(('hmp', 'qmp', 'gdb', 'serial'))
 
 

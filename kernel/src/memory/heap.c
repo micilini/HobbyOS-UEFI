@@ -5,6 +5,7 @@
 #include "paging_private.h"
 #include "pmem.h"
 #include "physical_translation.h"
+#include "physical_layout.h"
 
 #include "../core/list.h"
 #include "../core/panic.h"
@@ -70,10 +71,16 @@ typedef struct AlignedAllocHeader
 
 typedef struct HeapBlock
 {
-    size_t size;
+    /* All heap regions are in the direct RAM window. The independent
+     * charge field changes on a cache hit, while capacity stays immutable. */
+    uint64_t size : 48;
+    uint16_t charge;
     uint32_t magic;
     uint8_t state;
-    uint8_t _pad[3];
+    uint8_t alignment_log2;
+    /* Cache directory ordinal for registered blocks, otherwise the
+     * unsplittable tail in excess of normal alignment rounding. */
+    uint16_t extent_info;
     struct list_head link;
 } HeapBlock;
 
@@ -91,6 +98,8 @@ typedef struct HeapPreparedRegion
     size_t pages;
 } HeapPreparedRegion;
 
+_Static_assert(RAM_DIRECT_BYTES < (UINT64_C(1) << 48), "heap capacity field");
+_Static_assert(offsetof(HeapBlock, charge) == 6, "independent cache charge");
 _Static_assert(sizeof(HeapBlock) == 32u,
                "heap block layout must remain consumer-compatible");
 
@@ -106,6 +115,8 @@ static uint64_t g_heap_used_bytes = 0;
 static HeapRegion g_heap_regions[HEAP_MAX_REGIONS];
 static uint32_t g_heap_region_count;
 static HeapHardeningStats g_heap_hardening;
+
+#include "heap_usage.h"
 
 static inline int is_pow2_u64(uint64_t v)
 {
@@ -126,11 +137,11 @@ static inline void block_initialize(HeapBlock *block, size_t size,
                                     uint8_t state)
 {
     block->size = size;
+    block->charge = 0;
     block->magic = HEAP_BLOCK_MAGIC;
     block->state = state;
-    block->_pad[0] = 0;
-    block->_pad[1] = 0;
-    block->_pad[2] = 0;
+    block->alignment_log2 = 0;
+    block->extent_info = 0;
 }
 
 static void heap_reject(uint64_t *counter)
@@ -418,7 +429,7 @@ static bool heap_prepare_region(uint64_t grow_bytes, HeapPreparedRegion *region)
     *region = (HeapPreparedRegion){0};
     uint64_t bytes_needed = 0;
     if (!grow_bytes || !align_up_u64_checked(grow_bytes, PAGE_SIZE, &bytes_needed) ||
-        bytes_needed < sizeof(HeapBlock) || bytes_needed > SIZE_MAX)
+        bytes_needed < sizeof(HeapBlock) || bytes_needed > RAM_DIRECT_BYTES)
         return false;
     uint64_t pages_needed = bytes_needed / PAGE_SIZE;
     if (pages_needed == 0 || pages_needed > SIZE_MAX)
@@ -474,7 +485,7 @@ static bool heap_publish_prepared_locked(HeapPreparedRegion *region)
     }
 
     ++g_heap_changes;
-    g_heap_total_bytes += region->bytes;
+    __atomic_fetch_add(&g_heap_total_bytes, region->bytes, __ATOMIC_RELEASE);
     region->physical = NULL;
     return true;
 }
@@ -516,6 +527,10 @@ void init_heap(void)
 static const size_t object_sizes[] = {32, 112, 272, 688};
 #define OBJECT_CLASSES (sizeof(object_sizes) / sizeof(object_sizes[0]))
 static CacheDomain g_object_domain;
+#define OBJECTS_PER_CPU (OBJECT_CLASSES * CACHE_WIDTH)
+_Static_assert(HOBBYOS_MAX_CPUS * OBJECTS_PER_CPU <= UINT16_MAX + 1u,
+               "cache registration must identify every CPU and entry");
+
 static CacheLane g_object_lanes[HOBBYOS_MAX_CPUS][OBJECT_CLASSES];
 
 static unsigned object_class(size_t size)
@@ -529,8 +544,8 @@ static bool object_matches(const HeapBlock *b, unsigned slot, unsigned cls,
                            unsigned i, const CacheEntry *entry)
 {
     return b->magic == HEAP_BLOCK_MAGIC && b->state == HEAP_BLOCK_REGISTERED &&
-           b->_pad[0] == slot && b->_pad[1] == cls * CACHE_WIDTH + i &&
-           !b->_pad[2] && b->size == entry->capacity &&
+           b->extent_info == slot * OBJECTS_PER_CPU + cls * CACHE_WIDTH + i &&
+           !b->alignment_log2 && b->size == entry->capacity &&
            b->size == object_sizes[cls];
 }
 
@@ -546,7 +561,7 @@ static void heap_release_block(HeapBlock *b)
     ++g_heap_changes;
     g_heap_used_bytes -= b->size;
     b->state = HEAP_BLOCK_FREE;
-    b->_pad[0] = b->_pad[1] = b->_pad[2] = 0;
+    b->extent_info = b->alignment_log2 = 0;
     heap_coalesce(b);
 }
 
@@ -612,7 +627,7 @@ void heap_cache_events(AllocatorEvents *out)
     cache_events(&g_object_domain, out);
 }
 
-static void *object_take(unsigned slot, unsigned cls)
+static void *object_take(unsigned slot, unsigned cls, size_t requested, uint16_t token)
 {
     CacheLane *lane = &g_object_lanes[slot][cls];
     for (unsigned i = 0; i < CACHE_WIDTH; ++i) {
@@ -623,6 +638,7 @@ static void *object_take(unsigned slot, unsigned cls)
         if (!entry_claim(entry, key, address | CACHE_RETURNING)) continue;
         if (!object_matches(object_block(key), slot, cls, i, entry))
             kpanic("heap cache allocation mismatch");
+        heap_charge(object_block(key), requested, requested, token, slot);
         entry_publish(entry, address | CACHE_LIVE);
         return (void *)address;
     }
@@ -649,8 +665,7 @@ static void object_refill(HeapBlock *first, unsigned slot, unsigned cls)
             CACHE_EVENT(g_object_domain, slot, refilled);
         }
         b->state = HEAP_BLOCK_REGISTERED;
-        b->_pad[0] = (uint8_t)slot;
-        b->_pad[1] = (uint8_t)(cls * CACHE_WIDTH + i);
+        b->extent_info = (uint16_t)(slot * OBJECTS_PER_CPU + cls * CACHE_WIDTH + i);
         cache_register(entry, (uintptr_t)payload_from_block(b), b->size, !n);
         ++n;
     }
@@ -680,6 +695,7 @@ static bool object_release(uintptr_t ptr)
                     entry_publish(entry, key);
                     break;
                 }
+                heap_uncharge(b, slot);
                 lock_validator_retire_range(ptr, b->size);
                 entry_publish(entry, ptr | CACHE_RETIRED);
                 released = true;
@@ -697,8 +713,9 @@ static bool object_release(uintptr_t ptr)
 
 static CacheEntry *object_lookup_locked(HeapBlock *b)
 {
-    unsigned slot = b->_pad[0], cls = b->_pad[1] / CACHE_WIDTH;
-    unsigned i = b->_pad[1] % CACHE_WIDTH;
+    unsigned slot = b->extent_info / OBJECTS_PER_CPU;
+    unsigned cls = (b->extent_info % OBJECTS_PER_CPU) / CACHE_WIDTH;
+    unsigned i = b->extent_info % CACHE_WIDTH;
     if (slot >= HOBBYOS_MAX_CPUS || cls >= OBJECT_CLASSES) return NULL;
     CacheEntry *entry = &g_object_lanes[slot][cls].entries[i];
     if ((entry_load(entry) & ~(uintptr_t)CACHE_TAG) != (uintptr_t)payload_from_block(b) ||
@@ -706,7 +723,7 @@ static CacheEntry *object_lookup_locked(HeapBlock *b)
     return entry;
 }
 
-static void *heap_allocate(size_t size, size_t alignment)
+static void *heap_allocate(size_t size, size_t alignment, size_t requested, bool shared)
 {
     IRQ_LATENCY_SCOPE(IRQ_PATH_HEAP);
     if (size == 0)
@@ -715,6 +732,7 @@ static void *heap_allocate(size_t size, size_t alignment)
     if (!g_heap_lock_ready)
         init_heap();
 
+    size_t raw = size;
     if (!align_up_size_checked(size, (size_t)HEAP_ALIGN, &size))
     {
         heap_reject(&g_heap_hardening.allocation_overflow);
@@ -724,12 +742,19 @@ static void *heap_allocate(size_t size, size_t alignment)
     unsigned cls = alignment ? OBJECT_CLASSES : object_class(size);
     irq_flags_t saved = cache_save();
     unsigned slot = cache_slot();
+    uint16_t token = 0;
+#if !__STDC_HOSTED__ || defined(HEAP_OWNER_HOST)
+    if (!shared && slot < HOBBYOS_MAX_CPUS)
+        token = scheduler_heap_owner_pinned(slot);
+#else
+    (void)shared;
+#endif
     void *hit = NULL;
     CACHE_EVENT(g_object_domain, slot, allocations);
     if (cls < OBJECT_CLASSES) {
         CACHE_EVENT(g_object_domain, slot, eligible);
         if (slot < HOBBYOS_MAX_CPUS && cache_enter(&g_object_domain, slot)) {
-            hit = object_take(slot, cls);
+            hit = object_take(slot, cls, requested, token);
             if (hit) CACHE_EVENT(g_object_domain, slot, hits);
             cache_leave(&g_object_domain, slot);
         }
@@ -801,7 +826,7 @@ static void *heap_allocate(size_t size, size_t alignment)
 
     ++g_heap_changes;
     b->state = HEAP_BLOCK_ALLOCATED;
-    b->_pad[2] = alignment ? (uint8_t)__builtin_ctzll(alignment) : 0;
+    b->alignment_log2 = alignment ? (uint8_t)__builtin_ctzll(alignment) : 0;
     g_heap_used_bytes += (uint64_t)b->size;
 
     void *ret = payload_from_block(b);
@@ -825,6 +850,7 @@ static void *heap_allocate(size_t size, size_t alignment)
     } else {
         object_refill(b, cache_slot(), cls);
     }
+    heap_charge(b, requested, raw, token, cache_slot());
     HEAP_MARK(IRQ_HEAP_METADATA, 1, previous_size!=b->size ? sizeof(HeapBlock) : 0);
 
     HEAP_END();
@@ -836,8 +862,15 @@ static void *heap_allocate(size_t size, size_t alignment)
 
 void *kmalloc(size_t size)
 {
-    return heap_allocate(size, 0);
+    return heap_allocate(size, 0, size, false);
 }
+
+#if !__STDC_HOSTED__ || defined(HEAP_OWNER_HOST)
+void *kmalloc_shared(size_t size)
+{
+    return heap_allocate(size, 0, size, true);
+}
+#endif
 
 void *kmalloc_aligned(size_t size, size_t alignment)
 {
@@ -859,7 +892,7 @@ void *kmalloc_aligned(size_t size, size_t alignment)
     }
     size_t raw_size = size + alignment + sizeof(AlignedAllocHeader);
 
-    return heap_allocate(raw_size, alignment);
+    return heap_allocate(raw_size, alignment, size, false);
 }
 
 static bool heap_free_checked(void *ptr)
@@ -916,13 +949,13 @@ static bool heap_free_checked(void *ptr)
             goto reject;
         }
     }
-    bool valid_pointer = address == payload && !b->_pad[2];
+    bool valid_pointer = address == payload && !b->alignment_log2;
     AlignedAllocHeader aligned_header;
     uintptr_t header_address = 0;
     if (!valid_pointer)
     {
         uintptr_t payload_end = payload + b->size;
-        if (!b->_pad[2] || b->_pad[2] >= 64 ||
+        if (!b->alignment_log2 || b->alignment_log2 >= 64 ||
             address < payload + sizeof(AlignedAllocHeader))
         {
             reject_counter = &g_heap_hardening.free_interior;
@@ -946,7 +979,7 @@ static bool heap_free_checked(void *ptr)
                         aligned_header.user_ptr == ptr &&
                         is_pow2_u64((uint64_t)aligned_header.alignment) &&
                         aligned_header.alignment >= HEAP_ALIGN &&
-                        aligned_header.alignment == (UINT64_C(1) << b->_pad[2]) &&
+                        aligned_header.alignment == (UINT64_C(1) << b->alignment_log2) &&
                         address - payload - sizeof(AlignedAllocHeader) < aligned_header.alignment &&
                         address % aligned_header.alignment == 0;
         if (!valid_pointer)
@@ -957,9 +990,11 @@ static bool heap_free_checked(void *ptr)
         memset((void *)header_address, 0, sizeof(AlignedAllocHeader));
     }
 
+    heap_uncharge(b, cache_slot());
     lock_validator_retire_range(payload,b->size);
     if (entry) {
-        if (b->_pad[0] != cache_slot()) CACHE_EVENT(g_object_domain, b->_pad[0], remote);
+        unsigned source = b->extent_info / OBJECTS_PER_CPU;
+        if (source != cache_slot()) CACHE_EVENT(g_object_domain, source, remote);
         entry_publish(entry, 0);
     }
     HEAP_MARK(IRQ_HEAP_POINTER, 1, header_address ? sizeof(AlignedAllocHeader) : 0);

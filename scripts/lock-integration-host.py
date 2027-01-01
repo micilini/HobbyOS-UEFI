@@ -12,12 +12,12 @@ def run(directory):
     directory=Path(directory).resolve();directory.mkdir(parents=True,exist_ok=False)
     resource.setrlimit(resource.RLIMIT_CORE,(0,0))
     paths=['kernel/src/core/'+p for p in ('spinlock.c','preempt.c','lock_graph.c','lock_validator.c')]
-    paths+=['scripts/tests/per_cpu_preemption_test.c','scripts/tests/lock_validator_boundary.c']
+    paths+=['scripts/per_cpu_preemption_test.c','scripts/lock_validator_boundary.c']
     sources={p:E.sha(E.ROOT/p) for p in paths}
     sources.update({p.relative_to(E.ROOT).as_posix():E.sha(p) for p in
                     (E.ROOT/'kernel/src/core').glob('*.h')})
     locks=(E.ROOT/paths[0]).read_text()
-    site='    uint32_t desired = SPINLOCK_HELD;'
+    site='    uint64_t desired = SPINLOCK_HELD;'
     E.require(locks.count(site)==1,'LOCK_INTEGRATION_CAS_SITE')
     # Delivery of one competing owner is the only change to the real C lock.
     injected=directory/'spinlock-delivery.c'

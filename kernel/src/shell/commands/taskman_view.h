@@ -6,6 +6,9 @@
 
 #include "cmd_taskman.h"
 
+bool taskman_memory_lines(const taskman_model_t *model, uint32_t selected,
+                          uint32_t width, char lines[][CONSOLE_MAX_COLS_STORAGE + 1]);
+
 #define TASKMAN_VIEW_SEMANTIC_BOUNDARIES 12u
 #define TASKMAN_VIEW_INTERNAL_GAPS 7u
 #define TASKMAN_VIEW_GROUP_SEPARATORS 5u

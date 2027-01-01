@@ -1,6 +1,9 @@
 #include "../smp/cpu_local.h"
 #include "scheduler.h"
 #include "scheduler_accounting.h"
+#ifdef HOBBYOS_INPUT_TIMING
+#include "input_intervals.h"
+#endif
 #include "task_registry.h"
 #include "rcu_internal.h"
 #include "task_state.h"
@@ -252,6 +255,28 @@ static scheduler_runqueue_t *scheduler_task_queue(const task_t *task)
     return &g_scheduler_cpus[task->runqueue_slot].runqueue;
 }
 
+uint16_t scheduler_heap_owner_pinned(uint32_t slot)
+{
+    /* The allocator pins this CPU before reading its cache slot. Only copy
+     * the immutable identity of an executing thread. An interrupt borrows
+     * that thread's CPU and must not charge its allocations to the thread. */
+    if (slot >= HOBBYOS_MAX_CPUS || irq_is_enabled() ||
+        !cpu_local_runtime_ready() || !scheduler_is_started())
+        return 0;
+    cpu_local_t *local = cpu_local_self_raw();
+    scheduler_cpu_state_t *cpu = &g_scheduler_cpus[slot];
+    interrupt_cpu_snapshot_t context;
+    if (local->slot != slot || local->scheduler != cpu || local->exception_depth ||
+        !__atomic_load_n(&cpu->initialized, __ATOMIC_ACQUIRE) || cpu->handoff.active ||
+        !interrupt_context_snapshot(slot, &context) || context.depth || context.preempt_epilogue)
+        return 0;
+    const task_t *task = cpu->current;
+    if (!task || (task->flags & TASK_FLAG_IDLE) || !task->id || !task->lifecycle_generation ||
+        !task->stack_owner.generation || task->stack_owner.slot - STACK_CPU_SLOTS >= STACK_TASK_SLOTS)
+        return 0;
+    return heap_owner_token(task->id, task->lifecycle_generation);
+}
+
 #if HOBBYOS_LOCK_VALIDATOR
 static uint8_t g_lock_identity_ready[HOBBYOS_MAX_CPUS];
 void scheduler_lock_validator_identity(uint32_t slot, uint64_t *task, uint64_t *lifecycle)
@@ -337,6 +362,23 @@ static volatile scheduler_boot_state_t g_scheduler_boot_state = SCHEDULER_BOOT_U
 
 static uint64_t g_next_zombie_generation = 1;
 static task_reaper_stats_t g_reaper_stats;
+static uint64_t g_pending_release_bytes;
+
+/* The coordination lock serializes changes after boot. A successful claim
+ * transfers one zombie to free_inflight, leaving the sum unchanged until
+ * the retirement callback returns both the stack and the task object. */
+static void scheduler_publish_pending_release(void)
+{
+    uint64_t tasks = g_reaper_stats.current_zombies + g_reaper_stats.free_inflight;
+    __atomic_store_n(&g_pending_release_bytes, tasks * (sizeof(task_t) + STACK_SIZE),
+                     __ATOMIC_RELEASE);
+}
+
+uint64_t scheduler_pending_release_bytes(void)
+{
+    return __atomic_load_n(&g_pending_release_bytes, __ATOMIC_ACQUIRE);
+}
+
 static uint64_t g_waits_prepared, g_waits_committed, g_waits_aborted;
 static uint64_t g_waits_preblock_cancelled, g_waits_prepare_errors;
 static scheduler_test_preblock_negative_t g_preblock_negative;
@@ -469,7 +511,7 @@ static void sched_make_idle_name(char *dst, uint32_t dst_size, cpu_slot_t slot)
 
 static task_t *create_idle_task(cpu_slot_t slot)
 {
-    task_t *idle = (task_t *)kmalloc(sizeof(task_t));
+    task_t *idle = (task_t *)kmalloc_shared(sizeof(task_t));
     if (!idle)
         return NULL;
 
@@ -1481,6 +1523,7 @@ int scheduler_global_init(void)
     if (!task_registry_init()) return SCHED_BOOT_ERR_ALREADY_INITIALIZED;
     g_next_zombie_generation = 1;
     memset(&g_reaper_stats,0,sizeof(g_reaper_stats));
+    scheduler_publish_pending_release();
     task_lifecycle_init();
     g_waits_prepared = g_waits_committed = g_waits_aborted = 0;
     g_waits_preblock_cancelled = g_waits_prepare_errors = 0;
@@ -1736,7 +1779,7 @@ bool thread_create_ex_handle(void (*entry_point)(void *),void *arg,const task_cr
         return false;
 #endif
 
-    task_t *t = (task_t *)kmalloc(sizeof(task_t));
+    task_t *t = (task_t *)kmalloc_shared(sizeof(task_t));
     if (!t)
         return false;
     memset(t, 0, sizeof(task_t));
@@ -1824,6 +1867,7 @@ bool thread_create_ex_handle(void (*entry_point)(void *),void *arg,const task_cr
         kfree(t);
         return false;
     }
+    heap_owner_begin(t->id, t->lifecycle_generation);
     scheduler_state_require(task_state_init(t));
     task_state_guard_t creation_state;
     scheduler_state_require(task_state_enter(t,scheduler_task_identity(t),false,&creation_state));
@@ -1843,7 +1887,18 @@ bool thread_create_ex_handle(void (*entry_point)(void *),void *arg,const task_cr
     scheduler_coordination_lock();
     if (options->test_reap_hold || g_test_hold_next_reap) {
         uint32_t slot=0; while(slot<TEST_REAP_HOLD_MAX&&g_test_reap_hold_ids[slot]!=TASK_ID_INVALID)slot++;
-        if(slot==TEST_REAP_HOLD_MAX){g_test_hold_next_reap=0;scheduler_coordination_unlock();scheduler_runqueue_require(scheduler_runqueue_leave(&creation_queue));scheduler_state_require(task_state_leave(&creation_state));scheduler_state_require(task_state_destroy(t));irq_restore(lock_flags);kernel_stack_discard(t->stack_owner);kfree(t);return false;}
+        if (slot == TEST_REAP_HOLD_MAX) {
+            g_test_hold_next_reap = 0;
+            scheduler_coordination_unlock();
+            scheduler_runqueue_require(scheduler_runqueue_leave(&creation_queue));
+            scheduler_state_require(task_state_leave(&creation_state));
+            scheduler_state_require(task_state_destroy(t));
+            irq_restore(lock_flags);
+            heap_owner_end(t->id, t->lifecycle_generation);
+            kernel_stack_discard(t->stack_owner);
+            kfree(t);
+            return false;
+        }
         g_test_reap_hold_ids[slot]=t->id; g_test_hold_next_reap=0;
     }
     if (options->name && options->name[0])
@@ -1856,6 +1911,10 @@ bool thread_create_ex_handle(void (*entry_point)(void *),void *arg,const task_cr
     bool published=bound && task_affinity_allows(&t->affinity,destination) &&
         task_registry_publish(&guard,t)==TASK_REGISTRY_OK;
     bool queued=published && enqueue_task_locked(t);
+#ifdef HOBBYOS_BACKGROUND_PROBE
+    if (queued && options->test_ready_ns)
+        __atomic_store_n(options->test_ready_ns, clock_monotonic_ns(), __ATOMIC_RELEASE);
+#endif
     if (published && !queued) scheduler_registry_require(task_registry_unpublish(&guard,t));
     if (queued && !kernel_stack_publish(t->stack_owner))
         kpanic("Task stack ownership publication failed");
@@ -1872,6 +1931,7 @@ bool thread_create_ex_handle(void (*entry_point)(void *),void *arg,const task_cr
         scheduler_state_require(task_state_leave(&creation_state));
         scheduler_state_require(task_state_destroy(t));
         irq_restore(lock_flags);
+        heap_owner_end(t->id, t->lifecycle_generation);
         kernel_stack_discard(t->stack_owner);
         kfree(t);
         return false;
@@ -1887,15 +1947,17 @@ bool thread_create_ex_handle(void (*entry_point)(void *),void *arg,const task_cr
     irq_restore(lock_flags);
 
     if (!__atomic_load_n(&g_test_quiet_lifecycle,__ATOMIC_ACQUIRE)) {
-    serial_write_all("[TASK][CREATE] id=");
-    sched_serial_dec(handle.id);
-    serial_write_all(" name=");
-    serial_write_all(log_name);
-    serial_write_all(" flags=0x");
-    serial_write_hex64_all(log_flags);
-    serial_write_all(log_class == TASK_CLASS_INTERACTIVE ?
-                     " class=INTERACTIVE source=kthread\n" :
-                     " class=NORMAL source=kthread\n"); }
+        /* The task can already have exited. Format from our private copy
+         * after releasing scheduler locks. A single UART submission keeps
+         * a simultaneous retirement from splitting the creation record. */
+        char line[160];
+        int n=ksnprintf(line,sizeof(line),
+            "[TASK][CREATE] id=%llu name=%s flags=0x%016llX class=%s source=kthread\n",
+            (unsigned long long)handle.id,log_name,(unsigned long long)log_flags,
+            log_class==TASK_CLASS_INTERACTIVE ? "INTERACTIVE" : "NORMAL");
+        serial_write_all(n>0 && (size_t)n<sizeof(line) ? line :
+                         "[TASK][CREATE] status=format-error\n");
+    }
     return true;
 }
 
@@ -3067,9 +3129,12 @@ void thread_exit_with_reason(task_exit_reason_t reason)
         &g_scheduler_cpus[slot].accounting,
         (task_handle_t){current->id,current->lifecycle_generation},
         &current->runtime_ns_total,clock_monotonic_ns()));
+    current->last_run_end_ns=g_scheduler_cpus[slot].accounting.interval.end_ns;
+    current->last_run_slot=slot;
     current->lifecycle_notify_completed=1;current->lifecycle_notify_count++;current->state=TASK_ZOMBIE;
     if (g_reaper_stats.current_zombies==UINT64_MAX) kpanic("REAPER: zombie population overflow");
     ++g_reaper_stats.current_zombies;
+    scheduler_publish_pending_release();
     if (g_reaper_stats.current_zombies>g_reaper_stats.max_zombie_backlog)
         g_reaper_stats.max_zombie_backlog=g_reaper_stats.current_zombies;
     extern uint64_t timer_get_uptime_ms(void);current->zombie_since_ms=timer_get_uptime_ms();current->zombie_entered_ns=clock_monotonic_ns();
@@ -3565,6 +3630,12 @@ void scheduler_finish_switch(void *cpu_state, uint64_t expected_sequence)
         (task_handle_t){next->id,next->lifecycle_generation},
         __atomic_load_n(&next->runtime_ns_total,__ATOMIC_SEQ_CST),
         clock_monotonic_ns()));
+    /* The outgoing interval ends exactly where the incoming one starts.
+     * A zombie already stopped accounting during exit. */
+    if (prev->state!=TASK_ZOMBIE) {
+        prev->last_run_end_ns=cpu->accounting.interval.start_ns;
+        prev->last_run_slot=slot;
+    }
 #if HOBBYOS_LOCK_VALIDATOR
     lock_validator_runqueue_handoff_finish(&handoff->lock_transfer,expected_sequence,false);
 #endif
@@ -3790,6 +3861,9 @@ void scheduler_idle_wait(void)
 #if defined(HOBBYOS_IRQ_LATENCY) && HOBBYOS_IRQ_LATENCY
         irq_latency_idle_publish();
 #endif
+#ifdef HOBBYOS_INPUT_TIMING
+        input_intervals_restore(512u);
+#endif
         __asm__ volatile("sti; hlt" ::: "memory");
 #endif
     } else {
@@ -3798,6 +3872,9 @@ void scheduler_idle_wait(void)
 #else
 #if defined(HOBBYOS_IRQ_LATENCY) && HOBBYOS_IRQ_LATENCY
         irq_latency_idle_publish();
+#endif
+#ifdef HOBBYOS_INPUT_TIMING
+        input_intervals_restore(512u);
 #endif
         __asm__ volatile("sti; nop" ::: "memory");
 #endif
@@ -4462,6 +4539,28 @@ static void scheduler_fill_snapshot_impl(task_t *task, task_snapshot_t *out, boo
     out->is_current=task_is_current_locked(task,&out->current_cpu);
     if (!out->is_current) out->current_cpu=UINT32_MAX;
     out->last_cpu_slot=task->last_cpu_slot;
+    out->last_run_end_ns=task->last_run_end_ns;
+    out->last_run_slot=task->last_run_end_ns ? task->last_run_slot : TASK_CPU_SLOT_NONE;
+    if (out->is_idle) {
+        out->affinity_restricted=1;
+        out->allowed_count=1;
+        out->first_allowed_cpu=(uint16_t)task->last_cpu_slot;
+    } else if (!task->affinity.restricted) {
+        out->allowed_count=(uint16_t)g_cpu_count;
+    } else {
+        out->affinity_restricted=1;
+        for (unsigned w=0; w<CPU_TOPOLOGY_MASK_WORDS; ++w) {
+            uint64_t bits=task->affinity.allowed.words[w];
+            if (!bits) continue;
+            if (!out->allowed_count)
+                out->first_allowed_cpu=(uint16_t)(64u*w+(unsigned)__builtin_ctzll(bits));
+            /* Fixed-cost population count without a compiler runtime or POPCNT. */
+            bits-=(bits>>1)&UINT64_C(0x5555555555555555);
+            bits=(bits&UINT64_C(0x3333333333333333))+((bits>>2)&UINT64_C(0x3333333333333333));
+            bits=(bits+(bits>>4))&UINT64_C(0x0f0f0f0f0f0f0f0f);
+            out->allowed_count+=(uint16_t)((bits*UINT64_C(0x0101010101010101))>>56);
+        }
+    }
     out->runqueue_slot=task->runqueue_slot;out->runqueue_generation=task->runqueue_generation;
 }
 
@@ -4612,6 +4711,24 @@ bool scheduler_snapshot_task_by_id(task_id_t id, task_snapshot_t *out)
     task_snapshot_t copy;
     scheduler_snapshot_reference(&reference,&copy);
     *out=copy;
+    return true;
+}
+
+bool scheduler_snapshot_affinity(task_handle_t handle, task_affinity_t *out)
+{
+    if (!out || !handle.id || !handle.lifecycle_generation) return false;
+    task_registry_reference_t ref;
+    if (task_registry_get(handle,&ref)!=TASK_REGISTRY_OK) return false;
+    /* The lifetime pin protects storage. Use the task read transaction
+     * for the idle slot, which is also written at handoff. */
+    scheduler_task_transaction_t transaction=scheduler_task_read(ref.task);
+    task_affinity_t value=ref.task->affinity;
+    if (ref.task->flags&TASK_FLAG_IDLE) {
+        value=(task_affinity_t){.restricted=true};
+        task_mask_add(&value.allowed,ref.task->last_cpu_slot);
+    }
+    scheduler_task_leave_reference(&transaction,&ref);
+    *out=value;
     return true;
 }
 
@@ -4802,25 +4919,31 @@ const char *scheduler_task_state_to_string(task_state_t state)
     }
 }
 
-task_snapshot_result_t scheduler_snapshot_tasks(task_snapshot_t *out_entries,
-                                                uint32_t capacity, uint32_t offset)
+size_t scheduler_snapshot_workspace_bytes(uint32_t capacity)
+{
+    if (capacity>TASK_OBSERVATION_CAPACITY) capacity=TASK_OBSERVATION_CAPACITY;
+    return (size_t)capacity*(sizeof(task_registry_reference_t)+sizeof(task_observation_row_t));
+}
+
+task_snapshot_result_t scheduler_snapshot_buffered(task_snapshot_t *out_entries,
+    uint32_t capacity, uint32_t offset, void *workspace, size_t bytes)
 {
     task_snapshot_result_t result={.offset=offset,.schema=TASK_SNAPSHOT_SCHEMA};
     if (preempt_count() || (capacity && !out_entries)) {
-        result.status=TASK_OBSERVE_INVALID;return result;
+        result.status=TASK_OBSERVE_INVALID;
+        return result;
     }
     if (capacity>TASK_OBSERVATION_CAPACITY) capacity=TASK_OBSERVATION_CAPACITY;
-    task_registry_reference_t *references=NULL;
-    task_observation_row_t *rows=NULL;
-    if (capacity) {
-        references=kmalloc((size_t)capacity*sizeof(*references));
-        rows=kmalloc((size_t)capacity*sizeof(*rows));
-        if (!references || !rows) {
-            if(references)kfree(references);
-            if(rows)kfree(rows);
-            result.status=TASK_OBSERVE_CAPACITY;return result;
-        }
+    _Static_assert(sizeof(task_registry_reference_t)%_Alignof(task_observation_row_t)==0,
+                   "snapshot row alignment");
+    if (capacity && (!workspace || bytes<scheduler_snapshot_workspace_bytes(capacity) ||
+        (uintptr_t)workspace%_Alignof(task_registry_reference_t) ||
+        (uintptr_t)workspace%_Alignof(task_observation_row_t))) {
+        result.status=TASK_OBSERVE_CAPACITY;
+        return result;
     }
+    task_registry_reference_t *references=workspace;
+    task_observation_row_t *rows=capacity ? (void *)(references+capacity) : NULL;
     scheduler_observation_context_t capture={0};
     const task_observation_source_t source={scheduler_cut_copy,scheduler_cut_validate,
                                            scheduler_cut_time,&capture};
@@ -4832,8 +4955,6 @@ task_snapshot_result_t scheduler_snapshot_tasks(task_snapshot_t *out_entries,
     task_observation_result_t observed=task_observation_collect_at_cut(&source,&boundary,references,rows,
         capacity,out_entries,capacity,offset);
     preempt_enable();
-    if(rows)kfree(rows);
-    if(references)kfree(references);
     result.status=observed.status;result.attempts=observed.attempts;
     result.first_status=observed.first_status;result.first_stage=observed.first_stage;
     result.first_task=observed.first_task;
@@ -4843,6 +4964,19 @@ task_snapshot_result_t scheduler_snapshot_tasks(task_snapshot_t *out_entries,
         result.sample_time_ns=observed.sample_ns;
         result.truncated=(uint64_t)offset+result.written<result.total;
     }
+    return result;
+}
+
+task_snapshot_result_t scheduler_snapshot_tasks(task_snapshot_t *out_entries,
+                                                uint32_t capacity, uint32_t offset)
+{
+    if (!capacity || !out_entries || preempt_count())
+        return scheduler_snapshot_buffered(out_entries,capacity,offset,NULL,0);
+    size_t bytes=scheduler_snapshot_workspace_bytes(capacity);
+    void *workspace=kmalloc(bytes);
+    task_snapshot_result_t result=scheduler_snapshot_buffered(out_entries,capacity,offset,
+                                                               workspace,bytes);
+    if (workspace) kfree(workspace);
     return result;
 }
 
@@ -5495,6 +5629,7 @@ static void scheduler_finish_retirement(rcu_head_t *head)
     if (!__atomic_load_n(&g_test_quiet_lifecycle,__ATOMIC_ACQUIRE))
         scheduler_log_retirement(t);
     owner->exclusive=NULL;
+    heap_owner_end(t->id, t->lifecycle_generation);
     if (t->stack_base) kernel_stack_retire(t->stack_owner,t->id,t->lifecycle_generation);
     kfree(t);
     f=scheduler_coordination_irqsave();
@@ -5503,6 +5638,7 @@ static void scheduler_finish_retirement(rcu_head_t *head)
     --g_reaper_stats.free_running;
     --g_reaper_stats.free_inflight;
     ++g_reaper_stats.reaped;
+    scheduler_publish_pending_release();
     scheduler_coordination_irqrestore(f);
 }
 
@@ -5717,6 +5853,23 @@ void scheduler_concurrency_measure_resume(void)
         task->lifecycle_generation, task->wait_generation, task->wake_count,
         slot, 0);
     irq_restore(flags);
+}
+#endif
+
+#ifdef HOBBYOS_SCALING_PROBE
+bool scheduler_notice_counters(cpu_slot_t slot, scheduler_notice_counters_t *out)
+{
+    if (!out || slot >= g_cpu_count || !scheduler_cpu_is_ready(slot)) return false;
+    reschedule_ipi_t *n = &g_scheduler_cpus[slot].notification;
+    /* Leave the destination-private decision state untouched. The delivery
+     * interrupt can reach the CPU before the sender commits its count. */
+#define NOTICE(field) __atomic_load_n(&n->field, __ATOMIC_RELAXED)
+    *out = (scheduler_notice_counters_t){
+        NOTICE(published), NOTICE(local_requests), NOTICE(coalesced),
+        NOTICE(submitted), NOTICE(received), NOTICE(redundant),
+        NOTICE(pre_timeout), NOTICE(send_failed), NOTICE(indeterminate)};
+#undef NOTICE
+    return true;
 }
 #endif
 

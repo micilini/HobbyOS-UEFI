@@ -91,6 +91,8 @@ bool cpu_request_context_allowed(void);
 /* Device adoption begins after every CPU's IRQ handoff, before external
  * device services are released. Only mapping maintenance uses this admission. */
 bool cpu_request_mapping_enable(void);
+/* Snapshot for terminal rendezvous. Does not exclude later admission. */
+bool cpu_request_quiescent(void);
 bool cpu_request_mapping_context_allowed(void);
 cpu_request_result_t cpu_request_mapping_run(cpu_request_operation_t operation,
                                              const tlb_interval_t *interval);

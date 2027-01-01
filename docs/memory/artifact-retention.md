@@ -73,7 +73,7 @@ have finished.
 The existing conservative capacity model remains enabled. Scratch can be placed
 under the session on the durable filesystem; `configure_scratch` propagates the
 same explicit path through `TMPDIR`, `HOBBYOS_REVIEW_SCRATCH` and nested replay.
-Native collectors also create Unix sockets there. The resolved path plus their
+Native collectors also create local sockets there. The resolved path plus their
 runtime prefix and socket filename must fit the host socket limit. A recorded,
 private short scratch directory on the same filesystem is used when a session
 path is too long; it provides no additional disk capacity. Socket creation is

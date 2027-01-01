@@ -18,7 +18,21 @@
 #define STACK_REGION_END (STACK_REGION_BASE + STACK_REGION_BYTES)
 #define STACK_BSP_OWNER STACK_REGION_SLOTS
 #define STACK_OWNER_COUNT (STACK_REGION_SLOTS + 1u)
-#define STACK_PREPARED_TASKS 8u
+/* Six core workers, device discovery and USB activation can all need
+ * guarded stacks before the BSP can block for a mapping. The laboratory
+ * console and the architecture observer each add a worker. A retired
+ * stack never goes back into this pool of premapped, unused stacks. */
+#ifdef HOBBYOS_SERIAL_CONSOLE
+#define STACK_UART_READERS 1u
+#else
+#define STACK_UART_READERS 0u
+#endif
+#ifdef HOBBYOS_ARCH_TEST
+#define STACK_ARCH_OBSERVERS 1u
+#else
+#define STACK_ARCH_OBSERVERS 0u
+#endif
+#define STACK_PREPARED_TASKS (8u + STACK_UART_READERS + STACK_ARCH_OBSERVERS)
 #define STACK_NAME_BYTES 32u
 
 typedef enum {

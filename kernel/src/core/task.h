@@ -192,6 +192,10 @@ typedef struct
     uint8_t test_numa_disable;
     uint32_t test_numa_initial_slot;
 #endif
+    /* Last completed interval, protected by the outgoing task's state lock.
+     * last_cpu_slot remains the placement hint for the latest dispatch. */
+    uint64_t last_run_end_ns;
+    uint32_t last_run_slot;
 } task_t;
 
 typedef struct

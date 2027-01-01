@@ -314,6 +314,7 @@ static void observation_irq_boundary(void)
     }
     observation_delivery=false;
 }
+#ifndef HOBBYOS_MARKER_CLOCK_HOST
 uint64_t clock_monotonic_ns(void)
 {
     if (fixture_irq_entry || fixture_irq_refusal) {
@@ -370,6 +371,7 @@ uint64_t clocksource_epoch(void) { return 1; }
 bool clocksource_read_local(cpu_slot_t slot,clocksource_sample_t *out)
 { (void)slot;(void)out;CHECK(false,"timing_disabled");return false; }
 bool hpet_read_clock_sample(hpet_clock_sample_t *out) { (void)out;return false; }
+#endif
 irq_latency_lock_token_t irq_latency_lock_wait(uintptr_t lock)
 { CHECK(!accounting_only,"accounting_path_has_no_instrumented_lock");CHECK(!host_if && lock,"lock_wait_masks_local_irq");return (irq_latency_lock_token_t){.active=true}; }
 void irq_latency_lock_acquired(uintptr_t lock,irq_latency_lock_token_t token)

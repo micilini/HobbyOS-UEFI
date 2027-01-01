@@ -2,8 +2,8 @@
 
 Em 29/12/2026, a [C16-A](c16-a-software.md) passou. A preparação adicional
 da C16-B chegou a `PASS_LOCAL_PREPARATION_CHECKS_ONLY`. O próximo passo
-é iniciar as verificações no Linux do i9 quando William confirmar que chegou
-ao sistema. A COM fica desconectada por enquanto. O aceite segue em 3/4.
+é iniciar as verificações no i9 após William confirmar que o hospedeiro
+está pronto. A COM fica desconectada por enquanto. O aceite segue em 3/4.
 
 A pasta desta preparação é `backups/c12-i9-12900k/c16-b-001-20261229/`.
 A pasta da C16-A permanece em `backups/c12-i9-12900k/c16-001-20261229/`.
@@ -126,8 +126,8 @@ python3 -B scripts/verify-measurement-plan.py "$b/menu-probe05/measurement/boot.
 
 ## 4. Próxima verificação no i9
 
-1. Após a confirmação de Linux por William, começar por
-   `python3 -B "$b/linux-preparation01/preflight.py" --check-linux`.
+1. Quando William confirmar que o hospedeiro está pronto, executar
+   `preflight.py` do pacote privado no modo de conferência do hospedeiro.
    Até aqui houve apenas conferência local do alias, da chave pública conhecida
    e do plano. A coleta inicial dispensa o pendrive. Conferir placa, firmware,
    CPUs, RAM, KVM e espaço. Registrar eventuais tabelas ACPI indisponíveis.

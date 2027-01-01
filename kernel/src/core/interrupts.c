@@ -9,6 +9,9 @@
 #include <stdint.h>
 
 #include "idt.h"
+#ifdef HOBBYOS_INPUT_TIMING
+#include "input_intervals.h"
+#endif
 #include "irq_stats.h"
 #include "interrupt_context.h"
 #include "interrupts.h"
@@ -31,6 +34,7 @@
 #include "../core/scheduler.h"
 #include "../core/clock.h"
 #include "../timer/hpet.h"
+#include "../power/power_smp.h"
 #include "../cpu/cpu.h"
 #ifdef HOBBYOS_SELFTEST
 #include "../cpu/cpu_control_snapshot.h"
@@ -112,7 +116,7 @@ static const char *g_exc_names[32] = {
         kpanic_exception_ex(g_exc_names[(vec)], (uint8_t)(vec), (void *)frame, error_code, 1, 0, 0); \
     } while (0)
 
-extern void xhci_handle_interrupt(void);
+extern void xhci_handle_interrupt_on(unsigned hc);
 
 __attribute__((interrupt)) void exc_divide_by_zero(InterruptFrame *frame)
 { lock_validator_exception_enter(0); cpu_local_exception_enter();
@@ -240,10 +244,10 @@ uint64_t irq_lapic_timer_handler_inner(void)
     return now_ns;
 }
 
-static void irq_xhci_handler_inner(void)
+static void irq_xhci_handler_inner(uint8_t vector)
 {
-    irq_stats_record(INT_VECTOR_XHCI);
-    xhci_handle_interrupt();
+    irq_stats_record(vector);
+    xhci_handle_interrupt_on(vector - INT_VECTOR_XHCI);
     lapic_eoi();
 }
 
@@ -259,6 +263,9 @@ static void irq_runtime_rendezvous_wake_handler_inner(void)
 void irq_external_dispatch(uint64_t vector_value, uint64_t entry_df, uint64_t interrupted_flags)
 {
     uint8_t vector = (uint8_t)vector_value;
+#ifdef HOBBYOS_INPUT_TIMING
+    input_intervals_mask(interrupted_flags, vector);
+#endif
 #if HOBBYOS_DEBUG_ASSERT
     build_profile_record_irq_entry(vector, entry_df);
 #else
@@ -280,17 +287,22 @@ void irq_external_dispatch(uint64_t vector_value, uint64_t entry_df, uint64_t in
         uint64_t now_ns = irq_lapic_timer_handler_inner();
         lock_validator_irq_exit();
         bool preempt_epilogue = interrupt_context_exit_to_preempt(vector);
-        if (preempt_epilogue)
+        if (preempt_epilogue) {
+            power_smp_tick(interrupted_flags);
             scheduler_preempt_from_irq(now_ns);
+        }
+#ifdef HOBBYOS_INPUT_TIMING
+        input_intervals_restore(interrupted_flags);
+#endif
         return;
     }
     else if (vector == INT_VECTOR_RUNTIME_RENDEZVOUS_WAKE)
     {
         irq_runtime_rendezvous_wake_handler_inner();
     }
-    else if (vector == INT_VECTOR_XHCI)
+    else if (vector >= INT_VECTOR_XHCI && vector <= INT_VECTOR_XHCI_LAST)
     {
-        irq_xhci_handler_inner();
+        irq_xhci_handler_inner(vector);
     }
     else if (vector == INT_VECTOR_RESCHEDULE)
     {
@@ -337,6 +349,9 @@ void irq_external_dispatch(uint64_t vector_value, uint64_t entry_df, uint64_t in
     } else {
         interrupt_context_exit(vector);
     }
+#ifdef HOBBYOS_INPUT_TIMING
+    input_intervals_restore(interrupted_flags);
+#endif
 }
 
 __attribute__((interrupt)) void exc_isr0(InterruptFrame *frame) { lock_validator_exception_enter(0); cpu_local_exception_enter(); EXC_PANIC_NOERR(0); }

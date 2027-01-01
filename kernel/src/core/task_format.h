@@ -14,7 +14,7 @@ typedef enum
 } task_format_style_t;
 
 #define TASK_FORMAT_PID_CAP       21u
-#define TASK_FORMAT_USER_CAP       6u
+#define TASK_FORMAT_KIND_CAP       6u
 #define TASK_FORMAT_CPU_CAP       12u
 #define TASK_FORMAT_STATE_CAP     16u
 #define TASK_FORMAT_CLASS_CAP     16u
@@ -28,7 +28,7 @@ typedef enum
 typedef struct
 {
     char pid[TASK_FORMAT_PID_CAP];
-    char user[TASK_FORMAT_USER_CAP];
+    char kind[TASK_FORMAT_KIND_CAP];
 
     char cpu[TASK_FORMAT_CPU_CAP];
     char last_cpu[TASK_FORMAT_CPU_CAP];
@@ -53,7 +53,7 @@ typedef struct
 typedef enum
 {
     TASK_FORMAT_COL_PID = 0,
-    TASK_FORMAT_COL_USER,
+    TASK_FORMAT_COL_KIND,
     TASK_FORMAT_COL_CPU,
     TASK_FORMAT_COL_LCPU,
     TASK_FORMAT_COL_AFF,
@@ -80,6 +80,7 @@ typedef struct
 const task_format_column_spec_t *task_format_column_spec(
     task_format_column_id_t id);
 
+const char *task_format_wait_reason(const task_snapshot_t *task);
 const char *task_format_state(task_state_t state, task_format_style_t style);
 const char *task_format_class(int task_class, task_format_style_t style);
 const char *task_format_kill_status(const task_snapshot_t *task);

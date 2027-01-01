@@ -4,7 +4,7 @@ Estado: **PASS_TOTAL_EXECUTOR_C13**, com campanha QEMU, produção e reproduçã
 do pacote concluídas. Ver [fechamento e evidências](c13-executor-closure.md).
 C13 não altera a política do
 PMM nem a colocação de tarefas. Ver [integração](numa-integration.md) e
-[referências Linux consultadas](numa-linux-reference.md).
+[referências de NUMA](numa-reference.md).
 
 ## Construção e publicação
 

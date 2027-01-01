@@ -47,6 +47,10 @@ thread_wrapper:
 #if defined(HOBBYOS_IRQ_LATENCY) && HOBBYOS_IRQ_LATENCY
     call irq_latency_enable
 #else
+#ifdef HOBBYOS_INPUT_TIMING
+    mov edi, 512
+    call input_intervals_restore
+#endif
     sti
 #endif
     mov rdi, r13

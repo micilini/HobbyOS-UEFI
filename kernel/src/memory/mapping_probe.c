@@ -55,13 +55,13 @@ static bool trace(const char *format,...)
 static bool usb_inventory(void)
 {
     usb_hotplug_readiness_snapshot_t ready;
-    if(!usb_hotplug_readiness_snapshot(&ready) || ready.failed || ready.active_enumerations)return false;
+    if(!usb_hotplug_controller_readiness(0, &ready) || ready.failed || ready.active_enumerations)return false;
     bool ok=trace("[MAPPING][USB] capabilities=0x%x maximum=0x%llx polls=%llu active=%u failed=%u\n",
-        xhci_driver.dma_capabilities,(unsigned long long)xhci_driver.dma_maximum,
+        xhci_driver[0].dma_capabilities,(unsigned long long)xhci_driver[0].dma_maximum,
         (unsigned long long)ready.poll_completions,ready.active_enumerations,ready.failed);
-    for(unsigned port=1;ok && port<=xhci_driver.max_ports;++port) {
+    for(unsigned port=1;ok && port<=xhci_driver[0].max_ports;++port) {
         usb_root_owner_t owner;
-        if(!usb_hotplug_owner_snapshot(port,&owner))return false;
+        if(!usb_hotplug_owner_snapshot(0, port,&owner))return false;
         if(owner.phase==USB_ROOT_DETACHED)continue;
         ok=trace("[MAPPING][ROOT] port=%u slot=%u generation=%llu phase=%u\n",port,owner.slot,
             (unsigned long long)owner.generation,owner.phase);
@@ -69,7 +69,7 @@ static bool usb_inventory(void)
     }
     for(unsigned index=0;ok && index<USB_HUB_MAX_HUBS;++index) {
         usb_hub_info_t hub;
-        if(!usb_hub_snapshot(index,&hub))continue;
+        if(!usb_hub_snapshot(0, index,&hub))continue;
         ok=trace("[MAPPING][HUB] index=%u slot=%u root=%u generation=%llu lifecycle=%llu speed=%u route=0x%x ports=%u tt_slot=%u tt_port=%u\n",
             index,hub.slot_id,hub.root_port,(unsigned long long)hub.root_generation,
             (unsigned long long)hub.slot_generation,hub.speed,hub.route_string,hub.num_ports,
@@ -77,9 +77,9 @@ static bool usb_inventory(void)
         for(unsigned port=1;ok && port<=hub.num_ports;++port)if(hub.child_slot[port]) {
             unsigned slot=hub.child_slot[port];
             ok=trace("[MAPPING][CHILD] parent=%u port=%u slot=%u speed=%u route=0x%x lifecycle=%llu tt_slot=%u tt_port=%u retiring=%u\n",
-                hub.slot_id,port,slot,xhci_driver.slot_speed[slot],usb_hub_calc_route_string(hub.route_string,port),
-                (unsigned long long)xhci_driver.slot_lifecycle[slot],xhci_driver.slot_tt_hub[slot],
-                xhci_driver.slot_tt_port[slot],xhci_driver.slot_retiring[slot]);
+                hub.slot_id,port,slot,xhci_driver[0].slot_speed[slot],usb_hub_calc_route_string(0, hub.route_string,port),
+                (unsigned long long)xhci_driver[0].slot_lifecycle[slot],xhci_driver[0].slot_tt_hub[slot],
+                xhci_driver[0].slot_tt_port[slot],xhci_driver[0].slot_retiring[slot]);
         }
     }
     return ok;

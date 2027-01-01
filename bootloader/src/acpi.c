@@ -1,39 +1,25 @@
 #include "acpi.h"
 #include "utils.h"
 
-static EFI_GUID Acpi1_Guid = ACPI_TABLE_GUID;
-static EFI_GUID Acpi2_Guid = ACPI_20_TABLE_GUID;
+static const EFI_GUID acpi_legacy = ACPI_TABLE_GUID;
+static const EFI_GUID acpi_extended = ACPI_20_TABLE_GUID;
 
-void *find_acpi_rsdp()
+/* Only select an address here. The early serial reader uses the EFI map to
+ * bound table reads, and the value is retained for the kernel handoff. */
+void *find_acpi_rsdp(void)
 {
-    EFI_CONFIGURATION_TABLE *configTable = SystemTable->ConfigurationTable;
-    void *rsdp = NULL;
+    if (!SystemTable || !SystemTable->ConfigurationTable)
+        return NULL;
 
-    Print(L"[*] ACPI: Searching for RSDP...\n");
-
-    for (UINTN i = 0; i < SystemTable->NumberOfTableEntries; i++)
-    {
-
-        if (memcmp(&configTable[i].VendorGuid, &Acpi2_Guid, sizeof(EFI_GUID)) == 0)
-        {
-            Print(L"[*] ACPI: Found ACPI 2.0 Table!\n");
-            return configTable[i].VendorTable;
-        }
-
-        if (memcmp(&configTable[i].VendorGuid, &Acpi1_Guid, sizeof(EFI_GUID)) == 0)
-        {
-            rsdp = configTable[i].VendorTable;
-        }
+    void *legacy = NULL;
+    for (UINTN i = 0; i < SystemTable->NumberOfTableEntries; ++i) {
+        const EFI_CONFIGURATION_TABLE *entry = &SystemTable->ConfigurationTable[i];
+        if (!entry->VendorTable)
+            continue;
+        if (!memcmp(&entry->VendorGuid, &acpi_extended, sizeof(EFI_GUID)))
+            return entry->VendorTable;
+        if (!legacy && !memcmp(&entry->VendorGuid, &acpi_legacy, sizeof(EFI_GUID)))
+            legacy = entry->VendorTable;
     }
-
-    if (rsdp != NULL)
-    {
-        Print(L"[*] ACPI: Found ACPI 1.0 Table (Fallback).\n");
-    }
-    else
-    {
-        Print(L"[-] ACPI: Critical - RSDP Not found.\n");
-    }
-
-    return rsdp;
+    return legacy;
 }

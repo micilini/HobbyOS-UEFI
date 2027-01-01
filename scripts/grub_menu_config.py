@@ -70,7 +70,7 @@ def serial_config(value):
 def embedded_config(identity):
     assert re.fullmatch('[0-9a-f]{64}', identity)
     menu = identity[:16]
-    # Ubuntu/Debian call the firmware-origin variable fw_path. Upstream uses
+    # Some GRUB builds call the firmware-origin variable fw_path. Upstream uses
     # cmdpath. Neither is the standalone image's (memdisk) prefix/root.
     return f'''function hobbyos_menu_start {{
   set hobbyos_firmware_path=$fw_path

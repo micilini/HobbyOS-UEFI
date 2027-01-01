@@ -3,10 +3,10 @@
 #include <stddef.h>
 #include <stdbool.h>
 #include "../core/spinlock.h"
+#include "../libc/string.h"
 #ifdef HOBBYOS_SELFTEST
 #include "../core/scheduler.h"
 #include "../core/clock.h"
-#include "../libc/string.h"
 #include "../smp/cpu_limits.h"
 #endif
 #ifdef HOBBYOS_SERIAL_CONSOLE
@@ -30,6 +30,26 @@
 static uint16_t g_serial_ports[HOBBYOS_MAX_SERIAL_PORTS];
 static uint32_t g_serial_count = 0;
 static int g_serial_inited = 0;
+
+/* Keep the discovery order, including refusals, separate from TX indices.
+ * The latter are also bit positions in the laboratory delivery protocol. */
+typedef enum {
+    UART_PENDING, UART_ACTIVE, UART_ABSENT, UART_TIMEOUT, UART_LINE,
+    UART_PROBE, UART_INVALID, UART_LIMIT
+} uart_status_t;
+
+typedef struct {
+    uint16_t base;
+    uint8_t sources;
+    bool inherited;
+    uart_status_t status;
+} serial_candidate_t;
+
+/* At most the complete handoff, two configured ports and four legacy ports. */
+static serial_candidate_t g_serial_candidates[HOBBYOS_MAX_SERIAL_PORTS + 6u];
+static uint32_t g_serial_candidate_count;
+static const char *g_serial_handoff;
+static bool g_serial_reported;
 
 extern volatile int g_panic_in_progress;
 
@@ -79,7 +99,6 @@ static void diagnostic_tx_queue(unsigned char byte)
 #endif
 
 #if defined(HOBBYOS_MEASUREMENT_PLAN) || defined(HOBBYOS_SERIAL_WORKLOAD_CONTROL)
-#include "../libc/string.h"
 /* One digest over the intended byte stream, including driver-generated CRs.
  * All writers and both boundaries are serialized by g_serial_lock. */
 static struct { uint32_t crc; uint64_t bytes; bool active; } capture;
@@ -97,7 +116,6 @@ static void measurement_byte(uint8_t byte)
 #if !defined(HOBBYOS_SELFTEST) || !HOBBYOS_IRQ_LATENCY
 #error Serial proof transport requires the measured SELFTEST build
 #endif
-#include "../libc/string.h"
 #define SERIAL_PROOF_PENDING_BYTES 65536u
 #define SERIAL_PROOF_DRAIN_BYTES 1048576u
 static unsigned char g_serial_proof_pending[SERIAL_PROOF_PENDING_BYTES];
@@ -167,6 +185,7 @@ enum
 };
 
 #define UART_LSR_THRE (1u << 5)
+#define UART_LSR_TEMT (1u << 6)
 
 #ifdef HOBBYOS_SERIAL_WORKLOAD_CONTROL
 static uint16_t workload_base;
@@ -195,6 +214,48 @@ static bool panic_uart_take_poll(void)
 static uint16_t selected_base;
 static uint32_t selected_index;
 static uint8_t pending_errors;
+#if defined(HOBBYOS_SERIAL_PLATFORM_CONTROL) && !defined(HOBBYOS_SCALING_PROBE)
+#define SERIAL_CHURN_CONTROL
+/* One fixed batch of 16 workers. Producers copy complete stack records under
+ * the serial lock. The controller alone exports these and starts the next
+ * batch only after export. No caller buffer survives a producer's return. */
+#define CHURN_WORKERS 16u
+typedef struct {
+    unsigned length;
+    char wire[SERIAL_RECORD_LIMIT];
+} churn_record_t;
+static struct {
+    bool active, failed, broadcasting;
+    unsigned waiting, count, allocated, retired, bytes;
+    uint32_t crc;
+    churn_record_t records[2 * CHURN_WORKERS];
+} churn;
+
+static bool churn_stack_record(const char *text)
+{
+    bool allocation = !strncmp(text, "\n[STACK_GUARD][ALLOC] ", 22);
+    if (!allocation && strncmp(text, "\n[STACK_GUARD][RETIRE] ", 23)) return false;
+    if (churn.count == 2 * CHURN_WORKERS) {
+        churn.failed = true;
+        return false;
+    }
+    churn_record_t *record = &churn.records[churn.count];
+    unsigned length = 0;
+    while (*text) {
+        if (length + (*text == '\n' ? 2 : 1) > sizeof(record->wire)) {
+            churn.failed = true;
+            return false;
+        }
+        if (*text == '\n') record->wire[length++] = '\r';
+        record->wire[length++] = *text++;
+    }
+    record->length = length;
+    ++churn.count;
+    if (allocation) ++churn.allocated;
+    else ++churn.retired;
+    return true;
+}
+#endif
 /* Only the selected UART needs a backlog. A task retains the record across
  * lock releases. Normal log producers never sleep or retain a caller buffer. */
 static struct {
@@ -253,30 +314,35 @@ static int uart_wait_thre(uint16_t base, int emergency)
     return 0;
 }
 
-static int uart_probe(uint16_t base)
+static uart_status_t uart_probe(uint16_t base, bool inherited)
 {
+    /* The loader may still have a byte on the wire. Continue on the existing
+     * line without touching the divisor, FIFO, interrupt or modem controls.
+     * Fallback setup must first let both the FIFO and shift register drain. */
+    uint8_t ready = inherited ? UART_LSR_THRE : UART_LSR_THRE | UART_LSR_TEMT;
+    for (uint32_t poll = 0; poll < UART_NORMAL_POLL_LIMIT; ++poll) {
+        uint8_t status = uart_read_lsr(base, 0);
+        if (status == 0xff) return UART_ABSENT;
+        if ((status & ready) != ready) continue;
+        if (inherited)
+            return inb_u8(base + UART_LCR) == 0x03 ? UART_ACTIVE : UART_LINE;
 
-    uint8_t lsr = inb_u8(base + UART_LSR);
-    uint8_t iir = inb_u8(base + UART_IIR_FCR);
-
-    if (lsr == 0xFF && iir == 0xFF)
-        return 0;
-
-    uint8_t old = inb_u8(base + UART_LCR);
-    outb_u8(base + UART_LCR, (uint8_t)(old ^ 0x03));
-    uint8_t now = inb_u8(base + UART_LCR);
-    outb_u8(base + UART_LCR, old);
-
-    if (now == 0xFF)
-        return 0;
-    if (now == old)
-        return 0;
-
-    return 1;
+        /* A floating I/O region must not be programmed as a UART. Check two
+         * patterns in the 16550 scratch register and restore its prior value. */
+        uint8_t old = inb_u8(base + UART_SCR);
+        outb_u8(base + UART_SCR, 0x5a);
+        uint8_t first = inb_u8(base + UART_SCR);
+        outb_u8(base + UART_SCR, 0xa5);
+        uint8_t second = inb_u8(base + UART_SCR);
+        outb_u8(base + UART_SCR, old);
+        return first == 0x5a && second == 0xa5 ? UART_ACTIVE : UART_PROBE;
+    }
+    return UART_TIMEOUT;
 }
 
 static void uart_init_115200_8n1(uint16_t base)
 {
+    outb_u8(base + UART_LCR, 0x03);
     outb_u8(base + UART_IER_DLM, 0x00);
     outb_u8(base + UART_LCR, 0x80);
     outb_u8(base + UART_RBR_THR_DLL, 0x01);
@@ -289,21 +355,23 @@ static void uart_init_115200_8n1(uint16_t base)
 
 static void uart_putc_idx(uint32_t idx, uint16_t base, char c, int emergency)
 {
-#if !defined(HOBBYOS_MEASUREMENT_PLAN) && !defined(HOBBYOS_SERIAL_WORKLOAD_CONTROL)
-    if (g_serial_dead[idx])
-        return;
-#endif
     if (c == '\n')
         uart_putc_idx(idx, base, '\r', emergency);
 #if defined(HOBBYOS_MEASUREMENT_PLAN) || defined(HOBBYOS_SERIAL_WORKLOAD_CONTROL)
     /* Count once even when the first port in the fanout is dead. */
     if (!emergency && idx == 0 && capture.active)
         measurement_byte((uint8_t)c);
+#endif
+    /* The generated CR may itself have triggered quarantine. */
     if (g_serial_dead[idx])
         return;
-#endif
 
 #ifdef HOBBYOS_SERIAL_CONSOLE
+#ifdef SERIAL_CHURN_CONTROL
+    /* The controller broadcasts the deferred line and queued diagnostics
+     * to all ports in parallel. Collect ordinary bytes once, including CR. */
+    if (!emergency && churn.broadcasting && base != selected_base) return;
+#endif
     if (!emergency && base == selected_base && lab_tx.owned) {
         if (lab_tx.length == sizeof(lab_tx.logs))
             lab_tx.overflow = true;
@@ -449,105 +517,116 @@ static void uart_write_hex64_idx(uint32_t idx, uint16_t base, uint64_t v,
     }
 }
 
-static void add_port(uint16_t base)
+static void serial_candidate(uint16_t base, uint8_t sources, bool inherited, bool valid)
 {
-
-    if ((base & 0x7) != 0)
+    if (valid) {
+        for (uint32_t i = 0; i < g_serial_candidate_count; ++i) {
+            serial_candidate_t *port = &g_serial_candidates[i];
+            if (port->base == base && port->status != UART_INVALID) {
+                port->sources |= sources;
+                return;
+            }
+        }
+    }
+    if (g_serial_candidate_count == sizeof(g_serial_candidates)/sizeof(g_serial_candidates[0]))
         return;
+    g_serial_candidates[g_serial_candidate_count++] = (serial_candidate_t){
+        .base = base, .sources = sources, .inherited = inherited,
+        .status = valid ? UART_PENDING : UART_INVALID
+    };
+}
 
-    for (uint32_t i = 0; i < g_serial_count; i++)
-        if (g_serial_ports[i] == base)
-            return;
+static void serial_legacy_candidates(void)
+{
+    static const uint16_t bases[] = {0x3f8, 0x2f8, 0x3e8, 0x2e8};
+    for (unsigned i = 0; i < sizeof(bases)/sizeof(bases[0]); ++i)
+        serial_candidate(bases[i], HOBBYOS_SERIAL_SOURCE_LEGACY, false, true);
+}
 
-    if (g_serial_count >= HOBBYOS_MAX_SERIAL_PORTS)
-        return;
-
-    if (!uart_probe(base))
-        return;
-
-    g_serial_ports[g_serial_count++] = base;
+static void serial_admit_candidates(void)
+{
+    for (uint32_t i = 0; i < g_serial_candidate_count; ++i) {
+        serial_candidate_t *port = &g_serial_candidates[i];
+        if (port->status != UART_PENDING) continue;
+        if (g_serial_count == HOBBYOS_MAX_SERIAL_PORTS) {
+            port->status = UART_LIMIT;
+            continue;
+        }
+        port->status = uart_probe(port->base, port->inherited);
+        if (port->status != UART_ACTIVE) continue;
+        if (!port->inherited) {
+            uart_init_115200_8n1(port->base);
+            if (inb_u8(port->base + UART_LCR) != 0x03) {
+                port->status = UART_LINE;
+                continue;
+            }
+        }
+        g_serial_ports[g_serial_count++] = port->base;
+    }
 }
 
 void serial_init_from_bootinfo(const BootInfo *boot_info)
 {
-#ifdef HOBBYOS_SERIAL_CONSOLE
-    selected_base = 0;
-    pending_errors = 0;
-    lab_tx.owned = lab_tx.overflow = false;
-    lab_tx.length = lab_tx.head = 0;
-#endif
-    if (!g_serial_lock_inited)
-    {
+    /* This is a single BSP transition. A second call must not reset the
+     * panic budget, clear a lab owner, or program any port a second time. */
+    if (g_serial_inited) return;
+    if (!g_serial_lock_inited) {
         spinlock_init_named(&g_serial_lock, LOCK_CLASS_SERIAL);
         g_serial_lock_inited = 1;
     }
+    __atomic_store_n(&g_panic_serial_poll_budget, PANIC_UART_TOTAL_POLL_BUDGET, __ATOMIC_RELAXED);
 
-    g_serial_count = 0;
-    g_serial_inited = 0;
-#if defined(HOBBYOS_SERIAL_PROOF_DIAGNOSTIC) && HOBBYOS_SERIAL_PROOF_DIAGNOSTIC
-    __atomic_store_n(&g_serial_proof_failed_ports,0,__ATOMIC_RELEASE);
-#endif
-    __atomic_store_n(&g_panic_serial_poll_budget,
-                     PANIC_UART_TOTAL_POLL_BUDGET, __ATOMIC_RELAXED);
-#ifdef HOBBYOS_PANIC_TEST
-    __atomic_store_n(&g_panic_test_uart_unresponsive, 0,
-                     __ATOMIC_RELAXED);
-    __atomic_store_n(&g_panic_test_uart_polls, 0, __ATOMIC_RELAXED);
-#endif
-
-    for (uint32_t i = 0; i < HOBBYOS_MAX_SERIAL_PORTS; i++)
-    {
-        g_serial_dead[i] = 0;
-        g_serial_fail[i] = 0;
-    }
-
-    if ((uintptr_t)boot_info < 0x1000)
-    {
-        add_port(0x3F8);
-        add_port(0x2F8);
-        add_port(0x3E8);
-        add_port(0x2E8);
-
-#if HOBBYOS_KERNEL_SERIAL_DEV_PORTS
-        add_port(0x40C0);
-        add_port(0x40C8);
-#endif
-
-        for (uint32_t i = 0; i < g_serial_count; i++)
-            uart_init_115200_8n1(g_serial_ports[i]);
-
-        g_serial_inited = 1;
-        return;
-    }
-
-    if (boot_info && boot_info->serial.count > 0)
-    {
-        for (uint32_t i = 0; i < boot_info->serial.count; i++)
-        {
-            if (boot_info->serial.ports[i].kind != HOBBYOS_SERIAL_KIND_16550_IO)
-                continue;
-
-            add_port((uint16_t)boot_info->serial.ports[i].io_base);
+    if ((uintptr_t)boot_info < 0x1000) {
+        g_serial_handoff = "missing";
+    } else if (!hobbyos_boot_header_valid(&boot_info->header)) {
+        g_serial_handoff = "header";
+    } else if (boot_info->serial.count > HOBBYOS_MAX_SERIAL_PORTS) {
+        g_serial_handoff = "count";
+    } else {
+        g_serial_handoff = "valid";
+        for (uint32_t i = 0; i < boot_info->serial.count; ++i) {
+            const HobbyOSSerialPort *entry = &boot_info->serial.ports[i];
+            bool valid = entry->kind == HOBBYOS_SERIAL_KIND_16550_IO &&
+                         hobbyos_serial_base_valid(entry->io_base) &&
+                         !(entry->sources & ~HOBBYOS_SERIAL_SOURCE_ALL) && !entry->reserved2;
+            serial_candidate(entry->io_base, entry->sources, true, valid);
         }
     }
 
+    if (!g_serial_candidate_count) serial_legacy_candidates();
 #if HOBBYOS_KERNEL_SERIAL_DEV_PORTS
-    add_port(0x40C0);
-    add_port(0x40C8);
+    serial_candidate(0x40c0, HOBBYOS_SERIAL_SOURCE_CONFIG, false, true);
+    serial_candidate(0x40c8, HOBBYOS_SERIAL_SOURCE_CONFIG, false, true);
 #endif
-
-    if (g_serial_count == 0)
-    {
-        add_port(0x3F8);
-        add_port(0x2F8);
-        add_port(0x3E8);
-        add_port(0x2E8);
+    serial_admit_candidates();
+    if (!g_serial_count) {
+        serial_legacy_candidates();
+        serial_admit_candidates();
     }
-
-    for (uint32_t i = 0; i < g_serial_count; i++)
-        uart_init_115200_8n1(g_serial_ports[i]);
-
     g_serial_inited = 1;
+}
+
+void serial_report_active(void)
+{
+    if (!g_serial_inited || !g_serial_count || g_serial_reported) return;
+    g_serial_reported = true;
+    static const char *const status[] = {
+        [UART_ACTIVE] = "active", [UART_ABSENT] = "absent",
+        [UART_TIMEOUT] = "timeout", [UART_LINE] = "line",
+        [UART_PROBE] = "probe", [UART_INVALID] = "invalid", [UART_LIMIT] = "limit"
+    };
+    char line[128];
+    int n = ksnprintf(line, sizeof(line), "[SERIAL][KERNEL] handoff=%s candidates=%u active=%u\n",
+                      g_serial_handoff, g_serial_candidate_count, g_serial_count);
+    if (n > 0 && (size_t)n < sizeof(line)) serial_write_all(line);
+    for (uint32_t i = 0; i < g_serial_candidate_count; ++i) {
+        const serial_candidate_t *port = &g_serial_candidates[i];
+        n = ksnprintf(line, sizeof(line),
+                      "[SERIAL][KERNEL] order=%u io=0x%04x sources=0x%02x mode=%s status=%s\n",
+                      i, (unsigned)port->base, (unsigned)port->sources,
+                      port->inherited ? "efi" : "fallback", status[port->status]);
+        if (n > 0 && (size_t)n < sizeof(line)) serial_write_all(line);
+    }
 }
 
 void serial_putc_all(char c)
@@ -587,6 +666,36 @@ void serial_putc_all(char c)
         uart_putc_idx(i, g_serial_ports[i], c, 1);
 }
 
+/* Only the final CPU may call this after the SMP rendezvous. No callbacks,
+ * capture, logging lock or scheduler access is allowed at this point.
+ * Limit each UART independently so an absent device cannot block the rest. */
+void serial_terminal_write(const char *text)
+{
+    if (!text || !g_serial_inited) return;
+    for (unsigned i = 0; i < g_serial_count; ++i) {
+        uint16_t base = g_serial_ports[i];
+        unsigned budget = 1000000u;
+        unsigned pos = 0;
+        bool cr = false;
+        while (budget--) {
+            uint8_t status = inb_u8(base + UART_LSR);
+            if (status == UINT8_MAX) break;
+            if (pos == 256 || !text[pos]) {
+                if (status & UART_LSR_TEMT) break;
+                continue;
+            }
+            if (!(status & UART_LSR_THRE)) continue;
+            if (!cr && text[pos] == '\n') {
+                cr = true;
+                outb_u8(base + UART_RBR_THR_DLL, '\r');
+            } else {
+                cr = false;
+                outb_u8(base + UART_RBR_THR_DLL, (uint8_t)text[pos++]);
+            }
+        }
+    }
+}
+
 void serial_write_all(const char *s)
 {
     if (!g_serial_inited || !s)
@@ -600,6 +709,12 @@ void serial_write_all(const char *s)
         serial_console_capture(s, 0, true);
 #endif
         irq_flags_t flags = spin_lock_irqsave(&g_serial_lock);
+#ifdef SERIAL_CHURN_CONTROL
+        if (churn.active && churn_stack_record(s)) {
+            spin_unlock_irqrestore(&g_serial_lock, flags);
+            return;
+        }
+#endif
 #if defined(HOBBYOS_SERIAL_PROOF_DIAGNOSTIC) && HOBBYOS_SERIAL_PROOF_DIAGNOSTIC
         if (g_serial_proof_session) {
             serial_proof_queue_text(s);
@@ -966,6 +1081,127 @@ static bool session_live(void)
            !__atomic_load_n(&g_panic_in_progress, __ATOMIC_ACQUIRE);
 }
 
+#ifdef SERIAL_CHURN_CONTROL
+/* Advance all transmitters together. Never wait for THRE with interrupts
+ * masked. RX and panic retain their normal paths. A waiting H2 writer has
+ * priority at every complete record boundary. */
+static bool churn_export(const churn_record_t *row)
+{
+    uint64_t start = clock_monotonic_ns();
+    unsigned sent = 0, idle = 0, sleeps = 0;
+    bool owner = false;
+    for (;;) {
+        bool expired = clock_monotonic_ns() - start >= UINT64_C(2000000000) ||
+                       sleeps >= 2000;
+        irq_flags_t flags = spin_lock_irqsave(&g_serial_lock);
+        bool ok = !expired && session_live() && !lab_tx.overflow && !diagnostic_tx.active;
+        bool finished = false, progress = false;
+        if (ok && (owner || (!lab_tx.owned && !churn.waiting))) {
+            owner = lab_tx.owned = churn.broadcasting = true;
+            bool ready = true;
+            for (unsigned i = 0; i < g_serial_count; ++i) {
+                uint8_t status = uart_read_lsr(g_serial_ports[i], 0);
+                if (g_serial_dead[i] || status == 0xff) { ok = false; break; }
+                if (!(status & UART_LSR_THRE)) ready = false;
+            }
+            if (ok && ready) {
+                uint8_t byte;
+                if (sent < row->length) byte = (uint8_t)row->wire[sent++];
+                else {
+                    byte = lab_tx.logs[lab_tx.head];
+                    lab_tx.head = (lab_tx.head + 1) % sizeof(lab_tx.logs);
+                    --lab_tx.length;
+                }
+                for (unsigned i = 0; i < g_serial_count; ++i)
+                    outb_u8(g_serial_ports[i] + UART_RBR_THR_DLL, byte);
+                progress = true;
+                finished = sent == row->length && !lab_tx.length;
+            }
+        }
+        if (owner && (!ok || finished)) {
+            if (!ok && !__atomic_load_n(&g_panic_in_progress, __ATOMIC_ACQUIRE))
+                g_serial_dead[selected_index] = 1;
+            lab_tx.owned = churn.broadcasting = false;
+            lab_tx.length = 0;
+        }
+        spin_unlock_irqrestore(&g_serial_lock, flags);
+        if (!ok || finished) return ok;
+        if (progress) idle = 0;
+        /* One byte takes 87 us at 115200 8N1. Sleeping a millisecond for
+         * every byte would exceed the existing workload deadline. */
+        else if (owner && ++idle < 1024) __asm__ volatile("pause");
+        else { idle = 0; ++sleeps; timer_sleep(1); }
+    }
+}
+
+bool serial_churn_begin(void)
+{
+    if (!irq_is_enabled()) return false;
+    irq_flags_t flags = spin_lock_irqsave(&g_serial_lock);
+    bool ok = session_live() && !churn.active && !churn.failed && !diagnostic_tx.active;
+    if (ok) {
+        churn.active = true;
+        churn.count = churn.allocated = churn.retired = churn.bytes = 0;
+        churn.crc = UINT32_MAX;
+    }
+    spin_unlock_irqrestore(&g_serial_lock, flags);
+    if (ok) serial_write_all("[TASKMANTEST][CHURN_STACK_BEGIN] rounds=512\n");
+    return ok;
+}
+
+bool serial_churn_batch(unsigned workers, uint64_t retirement_deadline_ns)
+{
+    if (!workers || workers > CHURN_WORKERS || !irq_is_enabled()) return false;
+    unsigned target = workers * 2;
+    /* An unlisted task may still be in the physical retirement path.
+     * Observe the record itself, using the existing retirement deadline. */
+    for (;;) {
+        irq_flags_t flags = spin_lock_irqsave(&g_serial_lock);
+        unsigned count = churn.count;
+        bool valid = churn.active && !churn.failed && count <= target;
+        spin_unlock_irqrestore(&g_serial_lock, flags);
+        if (!valid) return false;
+        if (count == target) break;
+        if (clock_monotonic_ns() >= retirement_deadline_ns) return false;
+        scheduler_reap_zombies(0);
+        timer_sleep(1);
+    }
+    for (unsigned i = 0; i < target; ++i) {
+        const churn_record_t *row = &churn.records[i];
+        if (!churn_export(row)) return false;
+        for (unsigned j = 0; j < row->length; ++j) {
+            churn.crc ^= (uint8_t)row->wire[j];
+            for (unsigned bit = 0; bit < 8; ++bit)
+                churn.crc = (churn.crc >> 1) ^
+                    (UINT32_C(0xedb88320) & (0u - (churn.crc & 1u)));
+        }
+        churn.bytes += row->length;
+    }
+    irq_flags_t flags = spin_lock_irqsave(&g_serial_lock);
+    bool ok = churn.count == target && !churn.failed && churn.allocated == churn.retired;
+    if (ok) churn.count = 0;
+    spin_unlock_irqrestore(&g_serial_lock, flags);
+    return ok;
+}
+
+bool serial_churn_end(void)
+{
+    irq_flags_t flags = spin_lock_irqsave(&g_serial_lock);
+    bool ok = churn.active && !churn.failed && !churn.count &&
+              churn.allocated == 512 && churn.retired == 512;
+    churn.active = false;
+    if (!ok) churn.failed = true;
+    spin_unlock_irqrestore(&g_serial_lock, flags);
+    char line[160];
+    int n = ksnprintf(line, sizeof(line),
+        "[TASKMANTEST][CHURN_STACK_END] alloc=%u retire=%u bytes=%u crc=%08x errors=%u\n",
+        churn.allocated, churn.retired, churn.bytes, ~churn.crc, (unsigned)!ok);
+    if (n <= 0 || (size_t)n >= sizeof(line)) return false;
+    serial_write_all(line);
+    return ok;
+}
+#endif
+
 int serial_console_read(serial_sample_t samples[SERIAL_RX_BATCH])
 {
     irq_flags_t flags = spin_lock_irqsave(&g_serial_lock);
@@ -994,11 +1230,20 @@ serial_tx_result_t serial_console_transmit(const char *data, unsigned size)
     uint64_t start = clock_monotonic_ns();
     unsigned written = 0, sleeps = 0;
     bool owner = false;
+#ifdef SERIAL_CHURN_CONTROL
+    bool queued = false;
+#endif
     for (;;) {
         bool expired = clock_monotonic_ns() - start >= 2000000000ULL || sleeps >= 2000;
         serial_tx_result_t result = SERIAL_TX_OK;
         bool wait = false;
         irq_flags_t flags = spin_lock_irqsave(&g_serial_lock);
+#ifdef SERIAL_CHURN_CONTROL
+        if (!queued && !owner && lab_tx.owned) {
+            queued = true;
+            ++churn.waiting;
+        }
+#endif
 #ifdef HOBBYOS_SELFTEST
         if (diagnostic_tx.active) diagnostic_tx.failed = true;
 #endif
@@ -1046,6 +1291,12 @@ serial_tx_result_t serial_console_transmit(const char *data, unsigned size)
             }
         }
         bool finished = owner && written == size && !lab_tx.length;
+#ifdef SERIAL_CHURN_CONTROL
+        if (queued && (owner || result != SERIAL_TX_OK)) {
+            queued = false;
+            --churn.waiting;
+        }
+#endif
         if (owner && (result != SERIAL_TX_OK || finished)) {
             if (result != SERIAL_TX_OK && result != SERIAL_TX_PANIC)
                 g_serial_dead[selected_index] = 1;

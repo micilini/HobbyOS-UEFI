@@ -104,10 +104,10 @@ explicitly unavailable rather than a zero delta.
 
 Intel documents CPUID-induced VM exits in VMX non-root operation in
 [FlexMigration section 2.2](https://www.intel.com/content/dam/www/public/us/en/documents/application-notes/virtualization-technology-flexmigration-application-note.pdf).
-The [KVM timekeeping discussion](https://docs.kernel.org/virt/kvm/x86/timekeeping.html#virtualization-problems)
-explains why guest interrupt masking does not prevent host scheduling delays.
-These references establish perturbation risks, not an attribution of either
-captured spike. No host delay or minimum instruction cost is subtracted.
+Under KVM the host can preempt a guest even with guest interrupts masked.
+These effects can perturb measurements. The evidence cannot attribute either
+captured spike to a particular effect. The raw intervals include any host
+delay and instruction cost.
 
 ## Portable comparison
 

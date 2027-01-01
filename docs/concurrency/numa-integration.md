@@ -337,7 +337,7 @@ obrigatórios. Falhas ficam preservadas. Um caso obrigatório bloqueado mantém
 C16-A pendente. A admissão de recursos precede builds, testes e cada boot;
 VMs não se sobrepõem a compilação, produtores hospedados ou retenção.
 
-C16-B valida os candidatos exatos no Linux do i9 e em bare metal, com backup
+C16-B valida os candidatos exatos em KVM no i9 e em bare metal, com backup
 e releitura do SanDisk, GRUB controlado por serial, provas de integridade e
 três pares intercalados por carga. A dispensa do alvo universal de 50 us
 da C12 permanece registrada. Um i9 com um só nó não demonstra ganho físico

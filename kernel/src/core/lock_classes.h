@@ -44,7 +44,8 @@
  X(TASK_REGISTRY, "task-registry") \
  X(TASK_STATE, "task-state") \
  X(RUNQUEUE, "cpu-runqueue") \
- X(RCU, "rcu")
+ X(RCU, "rcu") \
+ X(KEYBOARD_STATE, "keyboard-state")
 #define LOCK_CLASS_ENUM(symbol, name) LOCK_CLASS_##symbol,
 typedef enum { LOCK_CLASS_TABLE(LOCK_CLASS_ENUM) LOCK_CLASS_COUNT } lock_class_t;
 #undef LOCK_CLASS_ENUM

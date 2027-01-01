@@ -17,6 +17,7 @@
 #include "../../core/task_metrics.h"
 #include "../../core/task_observation.h"
 #include "../../drivers/serial.h"
+#include "../../drivers/keyboard.h"
 #include "../../graphics/console.h"
 #include "../../libc/memory.h"
 #include "../../libc/string.h"
@@ -441,6 +442,36 @@ static int diag_input(void)
     field_u64("typed_ahead_drops", stats.typed_ahead_default_dropped);
     field_u64("modal_tail_drops", stats.modal_tail_dropped);
     field_u64("transition_failures", stats.transition_failures);
+    both_text("\n");
+    keyboard_diagnostics_t keys = {0};
+    input_queue_stats_t fifo = {0};
+    if (!keyboard_diagnostics_snapshot(&keys) || !keyboard_input_queue_snapshot(&fifo))
+        return 1;
+    both_text("[TASKDIAG][KEYBOARD]");
+    field_u64("usb_attach", keys.usb_attaches);
+    field_u64("usb_detach", keys.usb_detaches);
+    field_u64("usb_reports", keys.usb_reports);
+    field_u64("usb_invalid", keys.usb_invalid);
+    field_u64("usb_stale", keys.usb_stale);
+    field_u64("usb_events", keys.usb_events);
+    field_u64("usb_repeats", keys.usb_repeats);
+    field_u64("usb_drops", keys.usb_drops);
+    field_u64("ps2_bytes", keys.ps2_bytes);
+    field_u64("ps2_invalid", keys.ps2_invalid);
+    field_u64("ps2_events", keys.ps2_events);
+    field_u64("ps2_repeats", keys.ps2_repeats);
+    field_u64("ps2_drops", keys.ps2_drops);
+    both_text("\n[TASKDIAG][INPUT-LOSS]");
+    field_u64("fifo_depth", fifo.count);
+    field_u64("fifo_peak", fifo.max_depth);
+    field_u64("fifo_full", fifo.drops);
+    field_u64("fifo_stale_push", fifo.stale_pushes);
+    field_u64("fifo_stale_pop", fifo.stale_pops);
+    field_u64("route_stale", stats.stale_sources);
+    field_u64("default_stale_push", stats.default_queue.stale_pushes);
+    field_u64("default_stale_pop", stats.default_queue.stale_pops);
+    field_u64("modal_stale_push", stats.modal_queue.stale_pushes);
+    field_u64("modal_stale_pop", stats.modal_queue.stale_pops);
     both_text("\n");
     return ok ? 0 : 1;
 }

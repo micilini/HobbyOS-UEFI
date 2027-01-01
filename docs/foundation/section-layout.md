@@ -1,5 +1,8 @@
 # Layout de seções do kernel
 
+> Os caminhos sob `artifacts/` identificam registros locais da coleta original.
+> Os arquivos gerados ficam fora do repositório.
+
 ## Contrato
 
 O linker publica `_text_start`, `_text_end`, `_rodata_start`, `_rodata_end` e
@@ -16,7 +19,7 @@ RO, NX ou W^X e não altera a paginação do kernel. Flags de seção, flags de
 
 A coleta final ligou 93 objetos, na mesma ordem, em cada perfil. O inventário
 completo registra 2.582 entradas de seção entre os dois conjuntos de objetos em
-[input-sections.json](../../artifacts/build/section-layout/20260906-014348-0300/runtime/layout-final-3/input-inventory/input-sections.json).
+`artifacts/build/section-layout/20260906-014348-0300/runtime/layout-final-3/input-inventory/input-sections.json`.
 As famílias com payload de runtime são bootstrap (`.boot_text`, `.boot_data`),
 código (`.text*`), trampoline (`.smp_trampoline_blob`), dados somente leitura
 (`.rodata*`), dados mutáveis (`.data*`) e zero-fill (`.bss*` e `COMMON`).
@@ -27,7 +30,7 @@ O mapa anterior da árvore atual mostra que o catch-all `.extra` recebia
 `.comment`, `.note.GNU-stack`, `.note.gnu.property` e `.eh_frame`, além de
 entradas sintéticas ou de relocação sem payload final. A regra `*(.*)` foi
 retirada; nenhuma regra universal a substitui. Os mapas pareados estão em
-[link-map](../../artifacts/build/section-layout/20260906-014348-0300/runtime/layout-final-3/link-map/).
+`artifacts/build/section-layout/20260906-014348-0300/runtime/layout-final-3/link-map`.
 
 O ELF do baseline inicial prova que sua seção de saída `.extra` tinha 65.192
 bytes, mas não há mapa nem objetos históricos preservados para atribuir suas
@@ -75,8 +78,8 @@ são idênticos. Os offsets preservados são: entry 0, GDT 288, GDTR 320, CR3 32
 CR4 336, EFER 344, stack 352, entry pointer 360, flag x2APIC 368 e base 372.
 O fim continua apontando para o byte seguinte ao blob, antes do padding de
 página. Os resultados pareados completos estão em
-[debug-on](../../artifacts/build/section-layout/20260906-014348-0300/runtime/layout-final-3/pairs/debug-on/result.json)
-e [debug-off](../../artifacts/build/section-layout/20260906-014348-0300/runtime/layout-final-3/pairs/debug-off/result.json).
+debug-on (`artifacts/build/section-layout/20260906-014348-0300/runtime/layout-final-3/pairs/debug-on/result.json`)
+e debug-off (`artifacts/build/section-layout/20260906-014348-0300/runtime/layout-final-3/pairs/debug-off/result.json`).
 
 ## Política de órfãs e controles
 
@@ -85,7 +88,7 @@ GNU ld 2.42, invocado com `--orphan-handling=warn` somente na auditoria,
 preservou-a sob o próprio nome e emitiu o aviso. O verificador encontrou o
 payload no ELF e recusou o candidato como seção inesperada. Fonte, objeto, mapa,
 ELF e comando estão em
-[orphan-probe](../../artifacts/build/section-layout/20260906-014348-0300/runtime/layout-final-3/orphan-probe/).
+`artifacts/build/section-layout/20260906-014348-0300/runtime/layout-final-3/orphan-probe`.
 O Makefile permanece inalterado; por isso, a rejeição automática de órfãs é
 contrato do gate explícito, não de uma invocação incremental isolada de `make`.
 
@@ -94,19 +97,19 @@ fronteira ausente ou fora da seção, fim inclusivo, página compartilhada,
 alinhamento incorreto, trampoline movido/estendido/corrompido, patch fora do
 blob, órfã absorvida/descartada, `PT_LOAD` inválido, outra identidade, binário
 truncado e mapa incompatível. O recibo está em
-[fixtures/results.json](../../artifacts/build/section-layout/20260906-014348-0300/runtime/layout-final-3/fixtures/results.json).
+`artifacts/build/section-layout/20260906-014348-0300/runtime/layout-final-3/fixtures/results.json`.
 
 ## Builds e regressão
 
 | Gate | Resultado | Evidência |
 |---|---|---|
-| `make kernel-check` | PASS | [kernel-check.log](../../artifacts/build/section-layout/20260906-014348-0300/regression/kernel-check.log) |
-| `make stack-check` | PASS, máximo 1808/2048 bytes | [stack-check.log](../../artifacts/build/section-layout/20260906-014348-0300/regression/stack-check.log) |
-| `scripts/test-section-layout.sh all` | PASS; dois pares, cinco candidatos, órfã rejeitada | [section-gate.log](../../artifacts/build/section-layout/20260906-014348-0300/layout-summary/section-gate.log) |
-| `scripts/test-assert-list.sh all` | PASS; 25 execuções | [assert-gate.log](../../artifacts/build/section-layout/20260906-014348-0300/regression/assert-gate.log) |
-| `scripts/test-libc-format.sh all` | PASS; host, guest, modal/heap e WIDE/COMPACT | [format-gate.log](../../artifacts/build/section-layout/20260906-014348-0300/regression/format-gate.log) |
-| `scripts/test-panic-lock-contention.sh all` | PASS; 38 positivos e um adversarial | [panic-gate.log](../../artifacts/build/section-layout/20260906-014348-0300/regression/panic-gate.log) |
-| `scripts/test-foundation-regression.sh all` | FAIL focal no registro de TASKMAN SMP24 | [foundation-gate.log](../../artifacts/build/section-layout/20260906-014348-0300/regression/foundation-gate.log) |
+| `make kernel-check` | PASS | `artifacts/build/section-layout/20260906-014348-0300/regression/kernel-check.log` |
+| `make stack-check` | PASS, máximo 1808/2048 bytes | `artifacts/build/section-layout/20260906-014348-0300/regression/stack-check.log` |
+| `scripts/test-section-layout.sh all` | PASS; dois pares, cinco candidatos, órfã rejeitada | `artifacts/build/section-layout/20260906-014348-0300/layout-summary/section-gate.log` |
+| `scripts/test-assert-list.sh all` | PASS; 25 execuções | `artifacts/build/section-layout/20260906-014348-0300/regression/assert-gate.log` |
+| `scripts/test-libc-format.sh all` | PASS; host, guest, modal/heap e WIDE/COMPACT | `artifacts/build/section-layout/20260906-014348-0300/regression/format-gate.log` |
+| `scripts/test-panic-lock-contention.sh all` | PASS; 38 positivos e um adversarial | `artifacts/build/section-layout/20260906-014348-0300/regression/panic-gate.log` |
+| `scripts/test-foundation-regression.sh all` | FAIL focal no registro de TASKMAN SMP24 | `artifacts/build/section-layout/20260906-014348-0300/regression/foundation-gate.log` |
 
 Os seis perfis fizeram boot e o soak SMP24 completou cinco checkpoints. Cinco
 perfis passaram a verificação completa. No SMP24, `taskmantest stats` retornou
@@ -115,7 +118,7 @@ zero e emitiu todos os campos, mas o serial quebrou o registro entre
 linha incompleta com `[TASKMANTEST][STATS] count is 0, expected 1`. Essa
 atomicidade de diagnóstico pertence a fonte protegido nesta rodada. A execução
 não foi repetida sem correção; a classificação e os bytes exatos estão em
-[runtime-regression-classification.json](../../artifacts/build/section-layout/20260906-014348-0300/layout-summary/runtime-regression-classification.json).
+`artifacts/build/section-layout/20260906-014348-0300/layout-summary/runtime-regression-classification.json`.
 
 A cadência concluiu causalmente: Q35/KVM/SMP4 passou como controle autoritativo
 com 12 CPUs schedulable para quatro vCPUs; SMP24 teve FAIL bruto e permanece
@@ -123,7 +126,7 @@ não autoritativo sob 24 vCPUs nas mesmas 12 CPUs. Esse limite não é usado par
 dispensar a falha distinta de registro. Os quatro perfis de diagnóstico de
 produção passaram, e o panic simples da imagem normal teve ação externa
 observada. Os cinco candidatos classificados pelo gate de layout e seus hashes
-estão em [campaign.json](../../artifacts/build/section-layout/20260906-014348-0300/runtime/layout-final-3/campaign.json).
+estão em `artifacts/build/section-layout/20260906-014348-0300/runtime/layout-final-3/campaign.json`.
 
 Nenhum fonte de runtime, loader, paginação, bootstrap, UI ou gate anterior foi
 alterado. A validação física continua diferida para o fechamento e o baseline
@@ -136,7 +139,7 @@ o SHA-256
 `3f200f9235dee68ecc00c72d6964a287604f35441a4ac906b7034fa2fb722fd8`.
 A revalidação sobre os cinco novos candidatos aceitou dois pares, 2.582
 entradas de seção e a rejeição da órfã real. Os resultados estão em
-[section-layout](../../artifacts/build/diagnostic-records/20260906-123417--0300/regression/section-layout/).
+`artifacts/build/diagnostic-records/20260906-123417--0300/regression/section-layout`.
 
 A transação histórica 28 continua rejeitada. O serial de SHA-256
 `df334cd069aaed1e9a948a4a4aca4cab83a857f97a41e21ff72fa220f986731d`
@@ -146,7 +149,7 @@ de SHA-256
 registra retorno zero do handler. BEGIN, END e retorno preservam a causalidade
 do despacho, mas não tornam as duas linhas um registro completo. A cópia
 imutável e a rejeição pelo verificador anterior estão em
-[historical](../../artifacts/build/diagnostic-records/20260906-123417--0300/historical/).
+`artifacts/build/diagnostic-records/20260906-123417--0300/historical`.
 O emissor anterior fazia dezenas de chamadas independentes à serial; o probe
 hospedado confirma que esse protocolo permitia intercalação. Os dados antigos
 não identificam qual escritor produziu o CRLF observado.
@@ -165,7 +168,7 @@ dez negativos independentes do verificador e seis VMs KVM independentes: três
 Q35/SMP4 e três Q35/SMP24. Cada VM produziu um registro com os 52 campos dentro
 da transação framed e retorno exato zero, durante atividade concorrente de
 workers com cleanup observado. A evidência e o replay estão em
-[diagnostic-records](../../artifacts/build/diagnostic-records/20260906-123417--0300/).
+diagnostic-records (`artifacts/build/diagnostic-records/20260906-123417--0300`).
 
 A regressão corrente passou nos seis perfis. No SMP24, a nova transação de
 `taskmantest stats` ficou completa e o handler retornou zero; o perfil de
@@ -180,7 +183,7 @@ fechamento: em `q35-kvm-smp24-valid-list-none`, o marker protegido
 As 25 execuções planejadas foram preservadas, sem repetir a amostra; 24 foram
 aceitas e o verificador recusou essa execução como `RUN_STATUS_INVALID`. O
 resultado bruto e os bytes do serial estão em
-[assertions](../../artifacts/build/diagnostic-records/20260906-123417--0300/regression/assertions/).
+`artifacts/build/diagnostic-records/20260906-123417--0300/regression/assertions`.
 Essa falha impede declarar a campanha agregada e o replay integralmente verdes;
 ela não reclassifica o registro de TASKMAN nem autoriza alterar o gate ou o
 emissor de asserções nesta mudança focal.
@@ -200,7 +203,7 @@ identifica qual CPU escreveu o breadcrumb. O estado GDB e `COMPLETE` mostram
 que a operação terminou, mas não completam o campo ausente. O verificador
 preservado continua recusando a execução com `EXECUTE_SCENARIO_INVALID`. A
 cópia textual e os offsets estão em
-[historical](../../artifacts/build/assertion-records/20260906-151711--0300/historical/).
+`artifacts/build/assertion-records/20260906-151711--0300/historical`.
 
 Os quatro registros dinâmicos do mesmo selftest, `PREPARED`, `EXECUTE`,
 `CONTEXT_READY` e `COMPLETE`, agora são construídos por `ksnprintf` antes do
@@ -225,7 +228,7 @@ zeros, máximos, capacidade exata e insuficiente, canários, uma emissão e um
 controle fragmentado com escritor intercalado. O controle válido e nove
 negativos de parser passaram; o histórico original continuou rejeitado. Os
 resultados estão em
-[assertion-records](../../artifacts/build/assertion-records/20260906-152746--0300/).
+assertion-records (`artifacts/build/assertion-records/20260906-152746--0300`).
 
 A matriz nova de asserções passou nas 25 execuções planejadas, nos quatro
 perfis e dez cenários, sobre o único ELF instrumentado de SHA-256
@@ -235,7 +238,7 @@ O caso SMP24 antes problemático publicou registros íntegros e terminou com
 `429aec90d1096dca29f5e0eff7d003621165ab50c0479985164f843a2d199401`.
 O verificador de asserções permaneceu byte-idêntico, aceitou os 25 casos e
 rejeitou seus 14 controles negativos. A seleção textual da campanha está em
-[matrix-text](../../artifacts/build/assertion-records/20260906-151711--0300/matrix-text/).
+`artifacts/build/assertion-records/20260906-151711--0300/matrix-text`.
 
 O verificador de layout aceitou diretamente o novo ELF e a coleta com os cinco
 papéis, dois pares, 2.582 entradas e a órfã rejeitada. O linker permanece no
@@ -247,7 +250,7 @@ Os cinco payloads da FAT também são idênticos; somente o container recriado
 mudou. Formatação, estatísticas, layout, regressão corrente, produção, controle
 negativo de timer e panic foram reexecutados offline sobre seus candidatos
 originais e passaram. O mapa de reuso está em
-[reuse-map.json](../../artifacts/build/assertion-records/20260906-151711--0300/reuse/reuse-map.json).
+`artifacts/build/assertion-records/20260906-151711--0300/reuse/reuse-map.json`.
 
 O pacote de revisão desta correção contém fontes e evidência textual focal. Os
 ELFs, imagens e snapshots binários permanecem no ambiente local, portanto o

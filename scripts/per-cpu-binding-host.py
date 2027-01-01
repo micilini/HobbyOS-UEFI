@@ -51,18 +51,18 @@ def run(output):
         work=Path(name);compiled=work/'cpu_local.c';binary=work/'binding'
         for mode,flags in [('normal',[]),('ubsan',['-fsanitize=undefined']),('asan',['-fsanitize=address'])]:
             compiled.write_text(translated)
-            command(mode+'-compile',base+flags+['scripts/tests/cpu_local_binding_test.c',str(compiled),'-o',str(binary)])
+            command(mode+'-compile',base+flags+['scripts/cpu_local_binding_test.c',str(compiled),'-o',str(binary)])
             command(mode+'-execute',[str(binary)])
         for name,old,new,diagnostic in mutations:
             E.require(translated.count(old)==1,'binding mutation site drift: '+name)
             compiled.write_text(translated.replace(old,new))
-            command(name+'-compile',base+['scripts/tests/cpu_local_binding_test.c',str(compiled),'-o',str(binary)])
+            command(name+'-compile',base+['scripts/cpu_local_binding_test.c',str(compiled),'-o',str(binary)])
             command(name+'-execute',[str(binary)],diagnostic)
     result={'status':'PASS','executions':3,'negative_executions':len(mutations),'commands':records,
         'build_inputs':E.manifest(),
         'producer_sha256':E.sha(E.ROOT/'scripts/per-cpu-binding-host.py'),
         'source_sha256':E.sha(E.ROOT/'kernel/src/smp/cpu_local.c'),
-        'test_sha256':E.sha(E.ROOT/'scripts/tests/cpu_local_binding_test.c'),
+        'test_sha256':E.sha(E.ROOT/'scripts/cpu_local_binding_test.c'),
         'authority':'Actual binding C and GS loads; descriptor/root/MSR delivery substituted, no guest boot credit'}
     E.write(output/'result.json',result);return result
 

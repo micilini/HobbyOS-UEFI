@@ -28,6 +28,11 @@ static Bitmap g_reserved_bitmap;
 static uint64_t g_total_frames = 0;
 static uint64_t g_ram_bytes;
 static uint64_t g_free_frames = 0;
+/* Count each initially conventional frame once. Boot reservations remove
+ * frames from this population even if already allocated. Runtime clients
+ * (including DMA) change ownership, never the population. */
+static uint64_t g_managed_frames;
+static uint64_t g_dma_frames;
 static size_t g_bitmap_size = 0;
 static size_t g_bitmap_storage_size = 0;
 static void *g_bitmap_buffer = NULL;
@@ -320,6 +325,8 @@ static void pmm_reserve_range(uint64_t start_frame, uint64_t count)
     {
         if (!bitmap_get(&g_bitmap, (size_t)frame))
             g_free_frames--;
+        if (!bitmap_get(&g_reserved_bitmap, (size_t)frame))
+            g_managed_frames--;
     }
     (void)bitmap_set_range(&g_bitmap, (size_t)start_frame, (size_t)count);
     (void)bitmap_set_range(&g_reserved_bitmap, (size_t)start_frame,
@@ -412,6 +419,7 @@ void init_pmm(MemoryMap *map)
         }
     }
 
+    g_managed_frames = g_free_frames;
     uint64_t bitmap_start_frame = g_bitmap_physical / PAGE_SIZE;
     uint64_t bitmap_pages = g_bitmap_storage_size / PAGE_SIZE;
     pmm_reserve_range(bitmap_start_frame, bitmap_pages);
@@ -462,6 +470,9 @@ void init_pmm(MemoryMap *map)
 
 static PmmDmaRun *g_dma_runs;
 static CacheLane g_frame_lanes[HOBBYOS_MAX_CPUS];
+/* Exclusive high-water mark under g_pmm_lock. A local cache can change a
+ * registered key but cannot populate an untouched lane. */
+static unsigned g_frame_lane_limit;
 
 void pmm_numa_prepare_boot(const numa_plan_t *plan)
 {
@@ -602,6 +613,7 @@ static bool frame_backend(size_t pages, size_t alignment, uint64_t minimum,
         if (ok && run) {
             *run = (PmmDmaRun){g_dma_runs, *physical, pages};
             g_dma_runs = run;
+            g_dma_frames += pages;
         }
         if (!pass) {
             if (!single) CACHE_EVENT(g_frame_domain, slot, allocations);
@@ -610,6 +622,7 @@ static bool frame_backend(size_t pages, size_t alignment, uint64_t minimum,
         bool local_page = ok && (!g_numa_index.storage ||
             (local != NUMA_NODE_NONE && numa_alloc_origin(&g_numa_index,*physical) == local));
         if (ok && single && local_page && slot < HOBBYOS_MAX_CPUS && !cache_paused(&g_frame_domain)) {
+            if (slot >= g_frame_lane_limit) g_frame_lane_limit = slot + 1;
             unsigned n = 0;
             for (unsigned i = 0; i < CACHE_WIDTH && n < CACHE_BATCH; ++i) {
                 CacheEntry *entry = &g_frame_lanes[slot].entries[i];
@@ -719,6 +732,7 @@ void pmm_dma_release(PmmDmaRun *run)
     observation_change(first, run->pages, false);
     (void)bitmap_clear_range(&g_bitmap, first, run->pages);
     g_free_frames += run->pages;
+    g_dma_frames -= run->pages;
     *run = (PmmDmaRun){0};
     spin_unlock_irqrestore(&g_pmm_lock, flags);
 }
@@ -884,6 +898,52 @@ void pmm_mark_frame_used(uint64_t physical_address)
     }
 
     spin_unlock_irqrestore(&g_pmm_lock, flags);
+}
+
+bool pmm_try_global_free_bytes(uint64_t *out)
+{
+    IRQ_LATENCY_SCOPE(IRQ_PATH_PMM);
+    irq_flags_t flags;
+    if (!out || !spin_trylock_irqsave(&g_pmm_lock, &flags)) return false;
+    *out = g_free_frames * PAGE_SIZE;
+    spin_unlock_irqrestore(&g_pmm_lock, flags);
+    return true;
+}
+
+bool pmm_try_live_stats(PmmLiveStats *out)
+{
+    IRQ_LATENCY_SCOPE(IRQ_PATH_PMM);
+    irq_flags_t flags;
+    if (!out || !spin_trylock_irqsave(&g_pmm_lock, &flags)) return false;
+
+    /* The backend is stable. Pair with the two SC checks in cache_enter.
+     * Never wait for an admitted writer under the lock. Reject that sample
+     * instead. Only registered lanes can hold spare pages, eight per slot. */
+    __atomic_add_fetch(&g_frame_domain.paused, 1, __ATOMIC_SEQ_CST);
+    uint64_t cached = 0;
+    bool valid = g_frame_lane_limit <= HOBBYOS_MAX_CPUS;
+    for (unsigned slot = 0; valid && slot < g_frame_lane_limit; ++slot) {
+        if (__atomic_load_n(&g_frame_domain.owners[slot].active, __ATOMIC_SEQ_CST))
+            valid = false;
+        else
+            cached += entry_count(&g_frame_lanes[slot]);
+    }
+    cache_open(&g_frame_domain);
+    uint64_t total = g_ram_bytes, managed = g_managed_frames;
+    uint64_t global = g_free_frames, dma = g_dma_frames;
+    valid = valid && g_physical_contract.direct_map && total && !(total % PAGE_SIZE) &&
+            managed <= total / PAGE_SIZE && global <= managed &&
+            cached <= managed - global && dma <= managed - global - cached;
+    spin_unlock_irqrestore(&g_pmm_lock, flags);
+    if (!valid) return false;
+
+    uint64_t available = (global + cached) * PAGE_SIZE;
+    *out = (PmmLiveStats){
+        .total_bytes = total, .free_bytes = available, .used_bytes = total - available,
+        .reserved_bytes = total - managed * PAGE_SIZE, .cached_bytes = cached * PAGE_SIZE,
+        .dma_bytes = dma * PAGE_SIZE
+    };
+    return true;
 }
 
 uint64_t pmm_get_free_memory(void)

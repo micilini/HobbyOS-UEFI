@@ -127,7 +127,7 @@ def compiled(evidence):
                   'WAKE_NEGATIVE_FIXTURE_IN_ORDINARY_ROLE')
         rows.append(dict(role=role,candidate_id=identity,required=sorted(required),
                          laboratory=sorted(names&labs)))
-    return dict(schema=1,status='PASS',roles=rows,snapshot_schema=5,compiled_layout_schema=6)
+    return dict(schema=1,status='PASS',roles=rows,snapshot_schema=6,compiled_layout_schema=6)
 
 
 FIELDS='schema task life wait sequence source destination waker winner duplicate departure_on_cpu completion_on_cpu completion_stage resumed_slot consumed terminal observer_ready boundary_error error status'.split()

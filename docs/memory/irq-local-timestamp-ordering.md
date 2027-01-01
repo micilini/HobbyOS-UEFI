@@ -59,9 +59,7 @@ Emitted C and assembly sequences must match the declared build flag. Unchanged
 production units retain their local paired-object checks; a diagnostic build
 cannot silently change the production ordering protocol.
 
-References are conceptual and independently implemented: Intel SDM revision 089
-(https://cdrdv2-public.intel.com/868137/325462-089-sdm-vol-1-2abcd-3abcd-4.pdf),
-and Linux v6.12 `rdtsc_ordered`
-(https://raw.githubusercontent.com/torvalds/linux/v6.12/arch/x86/include/asm/msr.h).
-Linux's local-counter contract is not adopted as a replacement for HobbyOS's
-full enclosing IRQ measurement or its maximum-preservation rules.
+The ordering review used [Intel SDM revision 089](https://cdrdv2-public.intel.com/868137/325462-089-sdm-vol-1-2abcd-3abcd-4.pdf)
+and the `rdtsc_ordered` local-counter helper from version 6.12 as references.
+HobbyOS continues to measure the full IRQ interval and retains every eligible
+maximum.

@@ -821,7 +821,7 @@ PY
     cp kernel.elf BOOTX64.EFI "$candidate/"
     cp docs/baremetal/INTERRUPT_BRINGUP_OPERATOR_RUNBOOK.md "$candidate/"
     cp docs/interrupt-controller-bringup.md "$candidate/"
-    cp docs/test-reports/INTERRUPT_BRINGUP_CERTIFICATION.md "$candidate/"
+    cp docs/development/INTERRUPT_BRINGUP_CERTIFICATION.md "$candidate/"
 
     payload_tmp=$(mktemp -d /tmp/hobbyos-irq-candidate.XXXXXX)
     mcopy -i hobbyos.img ::/kernel.elf "$payload_tmp/kernel.elf"

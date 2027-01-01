@@ -71,10 +71,8 @@ local and initiating endpoints without selecting favorable samples or draining
 history in IRQ context. Production has neither this array nor these timestamps.
 The full bound, rather than an observed eight-CPU subset, is part of admission.
 
-Conceptual references inspected: [QEMU 8.2.2 HPET device model](https://raw.githubusercontent.com/qemu/qemu/v8.2.2/hw/timer/hpet.c),
-[KVM MMIO API](https://docs.kernel.org/virt/kvm/api.html),
-[KVM timekeeping](https://docs.kernel.org/virt/kvm/x86/timekeeping.html), and
-[Linux v6.12 ordered-read helpers](https://raw.githubusercontent.com/torvalds/linux/v6.12/arch/x86/include/asm/msr.h).
-They explain possible emulation and scheduling contributions; they do not assign
-an individual captured delay to a unique cause. No implementation was copied.
+The review covered the [QEMU 8.2.2 HPET device model](https://raw.githubusercontent.com/qemu/qemu/v8.2.2/hw/timer/hpet.c),
+the KVM MMIO interface, guest timekeeping and ordered reads in version 6.12.
+Emulation and scheduling can both contribute to a delay. The evidence cannot
+identify a unique cause for an individual sample.
 The existing stronger timestamp sequence and all memory-safety fences remain.

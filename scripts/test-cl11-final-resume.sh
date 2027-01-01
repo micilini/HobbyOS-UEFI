@@ -258,7 +258,7 @@ for run in 1 2 3 4 5; do
 done
 record fix14 PASS 'result=READY_FOR_FINAL_CERTIFICATION boots=5 gates=5/5 faults=0'
 
-fix11_report=docs/taskman-v1/reports/TMV1-CL-11-FIX11-final-certification.md
+fix11_report=docs/taskman-v1/TMV1-CL-11-FIX11-final-certification.md
 fix11_heavy=$artifact_dir/cl11fix11-heavy-runs-smp8.log
 require_file "$fix11_report" fix11-report
 require_file "$fix11_heavy" fix11-heavy

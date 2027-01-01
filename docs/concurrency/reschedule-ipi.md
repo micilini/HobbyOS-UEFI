@@ -160,12 +160,9 @@ ordinary-boot credit.
 
 The Intel APIC priority and IRR/ISR rules define why a pending D1h can be
 observed while the timer is also pending and why class E maintenance retains
-priority. Linux documents the ordering required across a wake/sleep pair and
-its use of runqueue ownership in reschedule requests. Here, a separate
-permanent destination sequence and the physical idle admission supply those
-guarantees. [Intel SDM, volume 3A, sections 12.8.3 and 12.8.4](https://cdrdv2-public.intel.com/835754/253668-sdm-vol-3a.pdf)
-[Linux memory barriers, v6.4](https://www.kernel.org/doc/html/v6.4/core-api/wrappers/memory-barriers.html)
-[Linux scheduler, v6.4](https://github.com/torvalds/linux/blob/v6.4/kernel/sched/core.c#L981-L1002)
+priority. HobbyOS orders wake and sleep operations using a permanent
+sequence for each destination and the physical idle admission checks.
+See the [Intel SDM, volume 3A, sections 12.8.3 and 12.8.4](https://cdrdv2-public.intel.com/835754/253668-sdm-vol-3a.pdf).
 
 Keep the accepted wake ZIP and verified companions. Share immutable candidates
 and pack completed raw data losslessly using the existing retention tools.

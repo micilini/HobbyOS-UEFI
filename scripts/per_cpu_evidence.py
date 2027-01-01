@@ -97,14 +97,15 @@ def preemption(lines,mode):
 
 def boot_binding(serial,topology,root):
     raw=serial.splitlines();lines=[]
-    # The unchanged AP trampoline emits R/P/L byte breadcrumbs without a
-    # newline. The first atomic C record follows those exact three bytes.
-    # Recognize only this documented prefix, preserving the original raw file.
+    # Older captures carried three unframed AP bytes on COM1. Only their
+    # documented record may have that prefix. The versioned serial inventory
+    # identifies boots where no CPU is allowed to bypass the serial driver.
     for line in raw:
         if line.startswith('RPL[CPU_LOCAL][BIND] '):
             row=rows([line[3:]],'BIND')[0]
             E.require(row['slot'] in topology and topology[row['slot']][1]=='AP',
                       'LOCAL_TRAMPOLINE_PREFIX_ROLE')
+            E.require('[SERIAL][KERNEL] handoff=' not in serial,'LOCAL_UNROUTED_UART')
             line=line[3:]
         lines.append(line)
     bindings=rows(lines,'BIND')

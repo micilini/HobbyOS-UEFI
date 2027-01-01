@@ -64,7 +64,17 @@ bool taskmantest_auto_session_result_valid(
     taskmantest_auto_session_result_t *out);
 bool taskmantest_auto_session_selftest_case(
     taskmantest_auto_session_selftest_id_t test);
+#ifdef HOBBYOS_SELFTEST
+void taskmantest_live_select(taskman_navigation_t *nav);
+/* Called outside the display batch. True requests a bounded failure exit. */
+bool taskmantest_live_frame(const taskman_model_t *model,
+                            const taskman_navigation_t *nav,
+                            uint64_t frames, bool rendered);
+#endif
 int cmd_taskmantest(int argc,char **argv);
+#if defined(HOBBYOS_SERIAL_PLATFORM_CONTROL) && !defined(HOBBYOS_SCALING_PROBE)
+uint32_t taskmantest_churn_progress(void);
+#endif
 
 #if defined(HOBBYOS_TASKMAN_MODAL_CHECKPOINT_HOST_TEST)
 void taskmantest_memory_checkpoint_test_reset(void);

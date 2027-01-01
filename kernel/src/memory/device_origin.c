@@ -7,7 +7,11 @@
 #include "../apic/lapic.h"
 #include "../timer/hpet.h"
 #include "../drivers/pci.h"
+#include "../drivers/pci_ecam.h"
 #include "../drivers/watchdog/acpi_wdat.h"
+#include "../power/reset_mmio.h"
+#include "../power/sleep_mmio.h"
+#include "../power/pm1_mmio.h"
 
 /* Discovery queries only read retained facts. In particular they must not call
  * acpi_find_table: a failed admission cannot acquire a new firmware mapping. */
@@ -42,20 +46,44 @@ bool mmio_origin_resolve(mmio_origin_kind_t kind, uint64_t source, mmio_origin_t
         if (!acpi_wdat_discovered_extent(source, &origin.physical, &origin.bytes)) return false;
         break;
     case MMIO_PCI_ECAM: {
-        header = acpi_retained_table(ACPI_SIG_MCFG, &physical);
-        if (!header || header->length < sizeof(McfgHeader) || source < physical + sizeof(McfgHeader)) return false;
-        uint64_t offset = source - physical;
-        if ((offset-sizeof(McfgHeader)) % sizeof(McfgDeviceConfig) || offset > header->length ||
-            sizeof(McfgDeviceConfig) > header->length-offset) return false;
-        const McfgDeviceConfig *config = (const void *)((const uint8_t *)header + offset);
-        if (config->StartBus > config->EndBus || (config->BaseAddress & ((1u << 20)-1))) return false;
-        uint64_t first_bus = (uint64_t)config->StartBus << 20;
-        if (config->BaseAddress > UINT64_MAX-first_bus) return false;
-        origin.physical = config->BaseAddress + first_bus;
-        origin.bytes = ((uint64_t)config->EndBus-config->StartBus+1) << 20; break;
+        if (!pci_ecam_extent(source, &origin.physical, &origin.bytes)) return false;
+        /* A window need not be present in the EFI map. Where described,
+         * only MMIO or reserved space can host PCI configuration registers.
+         * Never let a framebuffer exception admit a configuration view. */
+        uint64_t end;
+        if (!physical_range_valid(origin.physical, origin.bytes, &end)) return false;
+        const boot_physical_objects_t *boot = physical_boot_objects();
+        if (!boot) return false;
+        if (boot->framebuffer_bytes) {
+            uint64_t fb_end;
+            if (!physical_range_valid(boot->framebuffer, boot->framebuffer_bytes, &fb_end) ||
+                (origin.physical < fb_end && boot->framebuffer < end)) return false;
+        }
+        for (uint32_t i = 0; i < g_physical_contract.count; ++i) {
+            const physical_region_t *r = &g_physical_contract.regions[i];
+            if (r->first >= end) break;
+            if (r->end > origin.physical && r->type != EFI_RESERVED_MEMORY_TYPE &&
+                r->type != EFI_MEMORY_MAPPED_IO) return false;
+        }
+        break;
     }
     case MMIO_PCI_BAR:
         if (!pci_discovered_xhci_extent(source, &origin.physical, &origin.bytes)) return false;
+        break;
+    case MMIO_ACPI_RESET:
+        if (!power_reset_mmio_extent(source, &origin.physical, &origin.bytes)) return false;
+        break;
+    case MMIO_PM1_CONTROL_A:
+    case MMIO_PM1_CONTROL_B:
+    case MMIO_PM1_STATUS_A:
+    case MMIO_PM1_STATUS_B:
+        if (!power_pm1_extent(source, kind - MMIO_PM1_CONTROL_A, &origin.physical, &origin.bytes))
+            return false;
+        break;
+    case MMIO_ACPI_SLEEP_CONTROL:
+    case MMIO_ACPI_SLEEP_STATUS:
+        if (!power_sleep_mmio_extent(source, kind == MMIO_ACPI_SLEEP_STATUS,
+                                     &origin.physical, &origin.bytes)) return false;
         break;
     default: return false;
     }

@@ -1,5 +1,8 @@
 # Panic de emergência
 
+> Os caminhos sob `artifacts/` identificam registros locais da coleta original.
+> Os arquivos gerados ficam fora do repositório.
+
 ## Problema e invariante
 
 O caminho de panic anterior elegia um owner, mas depois podia aguardar locks do
@@ -181,7 +184,7 @@ para o checkpoint de panic.
 A primeira tentativa da base anterior também foi preservada: o matcher de
 prontidão do host não reconheceu o marker existente. Ela é classificada como
 falha de observação, e a nova coleta usa outra VM. A comparação completa está
-em [`runtime-comparison`](../../artifacts/build/panic-safety/20260905-150503-0300/runtime-comparison/).
+em `artifacts/build/panic-safety/20260905-150503-0300/runtime-comparison`.
 
 ### Diagnósticos de IRQ e referência de timer
 
@@ -231,7 +234,7 @@ anterior ao trigger, evento apenas no JSON derivado, restart sem ACTION,
 shutdown produzido pelo cleanup e identidades de artefato vazias. Os probes
 que o verificador anterior aceitava indevidamente agora falham na verificação
 completa. As fixtures ficam em
-[`oracle-fixtures`](../../artifacts/build/panic-safety/20260905-150503-0300/oracle-fixtures/).
+`artifacts/build/panic-safety/20260905-150503-0300/oracle-fixtures`.
 
 ## Binários exercitados
 
@@ -256,7 +259,7 @@ identificando o container concreto.
 verificador exigiu o conjunto completo de 39 diretórios: 38 ensaios positivos
 e um adversarial. Cada ensaio possui imagem copiada, launch, serial, debugcon,
 trace, QMP, GDB, resultado e hashes em
-[`panic-final-current-candidate`](../../artifacts/build/panic-safety/20260905-150503-0300/runtime/panic-final-current-candidate/).
+`artifacts/build/panic-safety/20260905-150503-0300/runtime/panic-final-current-candidate`.
 
 | Cenário | Perfis e repetições | Resultado terminal | Status host |
 |---|---|---|---:|
@@ -279,7 +282,7 @@ QMP bruto depois do trigger e antes de qualquer cleanup do host.
 ## Regressão corrente
 
 `scripts/test-foundation-regression.sh all` retornou 0. A evidência final está
-em [`foundation-final-after-irq-budget`](../../artifacts/build/panic-safety/20260905-150503-0300/runtime/foundation-final-after-irq-budget/).
+em `artifacts/build/panic-safety/20260905-150503-0300/runtime/foundation-final-after-irq-budget`.
 
 | Perfil | Cobertura | Resultado |
 |---|---|---|

@@ -57,7 +57,7 @@ is `[2610126701,2610839713]`; the four-CPU intersection is
 `[2610491822,2610839713]`. Actual-C tests use the retained HPET brackets and
 unchanged predicates to reproduce the rejection and validate the correction.
 This proves a frequency-selection defect in that capture. It does not identify
-the cause of the earlier image-audit panic or Linux host panic.
+the cause of the earlier image-audit panic or the host kernel panic.
 
 `TSC_SOURCE` adds `calibration=2`. The decoder independently reconstructs the
 integer range and binds this revision to the current source contract. Missing
@@ -268,12 +268,10 @@ that the current host met its progress deadline or that the host caused it.
   ordering of prior loads/stores and subsequent instructions. The actual PDF
   hash and extraction status are retained in the external planning inputs.
   https://cdrdv2-public.intel.com/874245/253667-090-sdm-vol-2b.pdf
-* Linux documentation, Timekeeping Virtualization for X86-Based Architectures:
-  guest-counter domains and host preemption limits. Conceptual reference only;
-  no Linux implementation is copied.
-  https://docs.kernel.org/virt/kvm/x86/timekeeping.html
+* The virtualization review considered guest counter domains and the
+  effects of host preemption on observed intervals.
 
-These are distinct editions. They are not a uniform assertion about every
+The SDM references use distinct editions. They are not a uniform assertion about every
 chapter of the latest SDM, nor evidence that a historical failure had a
 particular host cause.
 

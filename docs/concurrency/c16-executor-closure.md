@@ -12,7 +12,7 @@ comando com retorno zero. Houve configurações com até 129 CPUs virtuais,
 em dois perfis de quatro nós, a alocação mudou o destino remoto de 1 para 2.
 O teste do escalonador conferiu a proximidade da pilha em empates.
 
-Os [seis perfis](c16-b-preparation.md) passaram no Linux do i9 em QEMU/KVM
+Os [seis perfis](c16-b-preparation.md) passaram no i9 em QEMU/KVM
 antes da instalação. Os dez boots físicos selecionados foram laboratório,
 medição, interrupções, três pares de comparação e produção. Cada retorno
 automático ao GRUB dependia da validação da carga anterior. Os seis retornos
@@ -95,6 +95,6 @@ O relatório físico e os oito CSVs coincidiram byte a byte. O SHA-256 de
 O arquivo `REPRODUZIR.md` acompanha o ZIP. Os recibos automáticos preservam
 o estado anterior ao aceite do mantenedor.
 
-A identificação visual **0.4** foi aplicada ao carregador, ao terminal e
+A identificação visual de `241da27` foi aplicada ao carregador, ao terminal e
 ao comando `version` após a campanha. Os binários físicos e seus hashes
 permanecem vinculados à versão efetivamente testada.

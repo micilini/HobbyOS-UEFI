@@ -3,16 +3,16 @@ set -euo pipefail
 scope=${SCOPE:-${1:-all}}; missing=0
 CC=${CC:-gcc}; LD=${LD:-ld}; OBJCOPY=${OBJCOPY:-objcopy}; QEMU=${QEMU:-qemu-system-x86_64}; ARCH=${ARCH:-x86_64}
 ok(){ printf '[OK] %s\n' "$*"; }; miss(){ printf '[MISSING] %s\n' "$*"; missing=1; }; info(){ printf '[INFO] %s\n' "$*"; }; optional(){ printf '[OPTIONAL] %s\n' "$*"; }
-cmd(){ command -v "$1" >/dev/null && ok "$2: $1 ($(command -v "$1"))" || miss "$2: $1; override: $3; Debian/Ubuntu hint: $4"; }
+cmd(){ command -v "$1" >/dev/null && ok "$2: $1 ($(command -v "$1"))" || miss "$2: $1; override: $3; package hint: $4"; }
 find_efi(){
   if [[ -z ${EFIINC:-} ]]; then for p in /usr/include/efi /usr/local/include/efi; do [[ -d $p ]] && EFIINC=$p && break; done; fi
   if [[ -z ${EFILIB:-} ]]; then
     multi=$($CC -print-multiarch 2>/dev/null || true)
     for p in /usr/lib /usr/lib64 /usr/lib/$multi /usr/lib/gnuefi /usr/local/lib; do [[ -f $p/crt0-efi-${ARCH}.o ]] && EFILIB=$p && break; done
   fi
-  [[ -n ${EFIINC:-} && -f ${EFIINC}/efi.h ]] && ok "EFI headers: $EFIINC" || miss "EFI headers; override EFIINC; Debian/Ubuntu hint: gnu-efi"
-  [[ -n ${EFILIB:-} && -f ${EFILIB}/crt0-efi-${ARCH}.o ]] && ok "GNU-EFI CRT: $EFILIB" || miss "crt0-efi-${ARCH}.o; override EFILIB; Debian/Ubuntu hint: gnu-efi"
-  for f in elf_${ARCH}_efi.lds libgnuefi.a libefi.a; do [[ -n ${EFILIB:-} && -f ${EFILIB}/$f ]] && ok "$f: $EFILIB/$f" || miss "$f; override EFILIB; Debian/Ubuntu hint: gnu-efi"; done
+  [[ -n ${EFIINC:-} && -f ${EFIINC}/efi.h ]] && ok "EFI headers: $EFIINC" || miss "EFI headers; override EFIINC; package hint: gnu-efi"
+  [[ -n ${EFILIB:-} && -f ${EFILIB}/crt0-efi-${ARCH}.o ]] && ok "GNU-EFI CRT: $EFILIB" || miss "crt0-efi-${ARCH}.o; override EFILIB; package hint: gnu-efi"
+  for f in elf_${ARCH}_efi.lds libgnuefi.a libefi.a; do [[ -n ${EFILIB:-} && -f ${EFILIB}/$f ]] && ok "$f: $EFILIB/$f" || miss "$f; override EFILIB; package hint: gnu-efi"; done
   for c in mformat mmd mcopy dd; do cmd "$c" 'EFI/image' "$c" 'mtools (dd: coreutils)'; done
 }
 find_ovmf(){
@@ -22,7 +22,7 @@ find_ovmf(){
   for d in /usr/share/OVMF /usr/share/ovmf /usr/share/edk2/x64; do
     [[ -f $d/OVMF_CODE.fd && -f $d/OVMF_VARS.fd ]] && { ok "OVMF pflash: $d/OVMF_CODE.fd + $d/OVMF_VARS.fd"; return; }
   done
-  miss 'OVMF firmware; override OVMF_FD or OVMF_CODE/OVMF_VARS; Debian/Ubuntu hint: ovmf'
+  miss 'OVMF firmware; override OVMF_FD or OVMF_CODE/OVMF_VARS; package hint: ovmf'
 }
 case $scope in
  kernel|all) cmd "$CC" 'kernel build' CC build-essential; cmd "$LD" 'kernel build' LD binutils; cmd "$OBJCOPY" 'kernel build' OBJCOPY binutils; cmd make 'kernel build' MAKE make; cmd sha256sum 'kernel gate' SHA256SUM coreutils; cmd tee 'kernel gate' TEE coreutils;; esac

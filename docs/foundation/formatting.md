@@ -1,5 +1,8 @@
 # Formatação limitada por capacidade
 
+> Os caminhos sob `artifacts/` identificam registros locais da coleta original.
+> Os arquivos gerados ficam fora do repositório.
+
 ## Contrato entregue
 
 `ksnprintf` e `kvsnprintf` escrevem em uma região cuja capacidade inclui o
@@ -91,7 +94,7 @@ permanecem. O catálogo do README agora atribui `memcmp` a `memory.h`, remove o
 ## Testes focais
 
 A evidência final do formatter está em
-[`format-final-3`](../../artifacts/build/libc-format/20260905-201958-0300/runtime/format-final-3/).
+`artifacts/build/libc-format/20260905-201958-0300/runtime/format-final-3`.
 O manifesto de fontes fixa os bytes testados, independentemente do commit
 criado depois da campanha.
 
@@ -128,7 +131,7 @@ Os harnesses históricos foram invocados uma vez. O gate modal/heap retornou 1
 porque falta seu arquivo retrospectivo congelado
 `artifacts/build/cl13fix12-soak8-kvm-failed.log`; o focused visual retornou 1
 no preflight fixado em outra branch/commit. Esses retornos brutos permanecem
-em [`legacy`](../../artifacts/build/libc-format/20260905-201958-0300/legacy/)
+em `artifacts/build/libc-format/20260905-201958-0300/legacy`
 e não foram chamados de PASS.
 
 ## Regressão integrada
@@ -148,7 +151,7 @@ PASS e foi autoritativo; KVM/SMP24 concluiu na transação correta com FAIL
 bruto e classificação `NONAUTHORITATIVE_OVERSUBSCRIBED`. Os demais requisitos
 funcionais passaram, inclusive cinco checkpoints causais durante pelo menos
 300000 ms de soak. A evidência está em
-[`foundation-regression`](../../artifacts/build/libc-format/20260905-201958-0300/runtime/foundation-regression/).
+`artifacts/build/libc-format/20260905-201958-0300/runtime/foundation-regression`.
 
 ## Produção, integridade e limites
 

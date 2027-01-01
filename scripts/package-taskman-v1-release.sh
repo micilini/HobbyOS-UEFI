@@ -25,8 +25,8 @@ paths=(
   docs/taskman-v2-entry-criteria.md
   docs/releases/TASKMAN_V1_RELEASE_NOTES.md
   docs/releases/TASKMAN_V1_RELEASE_MANIFEST.md
-  docs/test-reports/TMV1-CL-13-taskman-v1-certification.md
-  docs/test-reports/TMV1-CL-13-FIX15-taskman-transaction-batching.md
+  docs/taskman-v1/TMV1-CL-13-taskman-v1-certification.md
+  docs/taskman-v1/TMV1-CL-13-FIX15-taskman-transaction-batching.md
 )
 
 for path in kernel.elf hobbyos.img "${paths[@]}"; do

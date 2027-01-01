@@ -1,4 +1,7 @@
 #include "cpu_local.h"
+#ifdef HOBBYOS_INPUT_TIMING
+#include "../core/input_intervals.h"
+#endif
 #include "../core/irq_latency.h"
 #include "cpu_request.h"
 #include "smp_boot.h"
@@ -202,6 +205,15 @@ static bool context_allowed(bool mapping)
 bool cpu_request_context_allowed(void) { return context_allowed(false); }
 bool cpu_request_mapping_context_allowed(void) { return context_allowed(true); }
 
+bool cpu_request_quiescent(void)
+{
+    /* An admitted sender can still be preparing its target set or waiting
+     * for the last IRQ. The publication alone misses the first interval. */
+    return __atomic_load_n(&g_request_initialized, __ATOMIC_ACQUIRE) &&
+           !__atomic_load_n(&g_request.owner, __ATOMIC_ACQUIRE) &&
+           !__atomic_load_n(&g_request.active, __ATOMIC_ACQUIRE);
+}
+
 bool cpu_request_mapping_enable(void)
 {
     if (!irq_is_enabled() || !g_request_initialized || g_mapping_ready ||
@@ -239,7 +251,14 @@ static bool execute_local(void *context, const cpu_request_spec_t *spec,
 #if defined(HOBBYOS_IRQ_LATENCY) && HOBBYOS_IRQ_LATENCY
     irq_latency_callback_token_t timing = irq_latency_callback_begin(spec->operation, spec->generation, spec->root);
 #endif
+#ifdef HOBBYOS_INPUT_TIMING
+    uint64_t operation_start = input_intervals_before();
+#endif
     bool success = kernel_tlb_execute_local(spec, sample);
+#ifdef HOBBYOS_INPUT_TIMING
+    input_intervals_target(operation_start, spec->operation, spec->generation,
+                           sample->slot, success);
+#endif
 #if defined(HOBBYOS_IRQ_LATENCY) && HOBBYOS_IRQ_LATENCY
     irq_latency_callback_end(timing, success);
 #endif
@@ -497,6 +516,10 @@ request_complete:
      * including any late claimed handler remains quarantined. */
 #ifdef HOBBYOS_SELFTEST
     audit_complete(&result);
+#endif
+#ifdef HOBBYOS_INPUT_TIMING
+    input_intervals_request(operation, result.generation, started, ended,
+                            result.requested, result.sent, result.status == CPU_REQUEST_OK);
 #endif
 
 #if defined(HOBBYOS_IRQ_LATENCY) && HOBBYOS_IRQ_LATENCY

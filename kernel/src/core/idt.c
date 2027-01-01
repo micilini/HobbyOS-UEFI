@@ -1,5 +1,8 @@
 #include "lock_validator.h"
 #include "idt.h"
+#ifdef HOBBYOS_INPUT_TIMING
+#include "input_intervals.h"
+#endif
 #include "preempt.h"
 #if defined(HOBBYOS_IRQ_LATENCY) && HOBBYOS_IRQ_LATENCY
 #include "irq_latency_boundary.h"
@@ -101,6 +104,9 @@ void enable_interrupts(void)
     else preempt_irq_restore_boundary(512u);
 #else
     preempt_irq_restore_before(512u);
+#ifdef HOBBYOS_INPUT_TIMING
+    input_intervals_restore(512u);
+#endif
     __asm__ volatile("sti" ::: "memory");
 #endif
 }
@@ -109,6 +115,8 @@ void disable_interrupts(void)
 {
 #if defined(HOBBYOS_IRQ_LATENCY) && HOBBYOS_IRQ_LATENCY
     irq_latency_disable();
+#elif defined(HOBBYOS_INPUT_TIMING)
+    (void)irq_save();
 #else
     __asm__ volatile("cli\n\t" ::: "memory");
 #endif
@@ -127,6 +135,9 @@ irq_flags_t irq_save(void)
         : "=r"(flags)
         :
         : "memory");
+#ifdef HOBBYOS_INPUT_TIMING
+    input_intervals_mask(flags, 0);
+#endif
     return flags;
 #endif
 }
@@ -141,6 +152,9 @@ void irq_restore(irq_flags_t flags)
     else preempt_irq_restore_boundary(flags);
 #else
     preempt_irq_restore_before(flags);
+#ifdef HOBBYOS_INPUT_TIMING
+    input_intervals_restore(flags);
+#endif
     __asm__ volatile("pushq %0; popfq" :: "r"(flags) : "memory", "cc");
 #endif
 }

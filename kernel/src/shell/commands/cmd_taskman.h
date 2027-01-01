@@ -8,6 +8,7 @@
 #include "../../core/task_format.h"
 #include "../../core/input_event.h"
 #include "../../graphics/console.h"
+#include "../../memory/pmem.h"
 
 #define TASKMAN_DEFAULT_REFRESH_MS 1000u
 #define TASKMAN_MIN_REFRESH_MS 50u
@@ -27,7 +28,7 @@ typedef struct {
 typedef task_format_column_id_t taskman_column_id_t;
 typedef task_format_column_spec_t taskman_column_spec_t;
 #define TASKMAN_COL_PID TASK_FORMAT_COL_PID
-#define TASKMAN_COL_USER TASK_FORMAT_COL_USER
+#define TASKMAN_COL_KIND TASK_FORMAT_COL_KIND
 #define TASKMAN_COL_CPU TASK_FORMAT_COL_CPU
 #define TASKMAN_COL_LCPU TASK_FORMAT_COL_LCPU
 #define TASKMAN_COL_AFF TASK_FORMAT_COL_AFF
@@ -41,10 +42,15 @@ typedef task_format_column_spec_t taskman_column_spec_t;
 #define TASKMAN_COL_NAME TASK_FORMAT_COL_NAME
 #define TASKMAN_COL_COUNT TASK_FORMAT_COL_COUNT
 typedef struct {
+    PmmLiveStats ram;
+    HeapLiveStats heap;
+    uint64_t pending_bytes, interval_ns;
+    uint8_t ram_valid, heap_valid, memory_partial;
     task_snapshot_t *tasks; task_cpu_sample_t *samples;
     uint32_t capacity,count,total; uint64_t registry_generation,sample_time_ns;
-    uint8_t truncated,allocation_failed;
+    uint8_t truncated,allocation_failed,capture_changed,capture_stale;
     uint64_t frames,reallocations,snapshot_retries,sort_passes;
+    void *workspace; size_t workspace_bytes;
 } taskman_model_t;
 typedef task_snapshot_result_t (*taskman_snapshot_source_fn)(
     task_snapshot_t *buffer,uint32_t capacity,uint32_t offset,void *ctx);
@@ -54,8 +60,11 @@ typedef struct {
 } taskman_summary_t;
 typedef struct {
     uint32_t page_index,page_count,selected_index;
+    uint8_t selection_changed;
     task_id_t selected_id; uint32_t first_visible,last_visible;
     uint64_t page_changes,selection_changes,clamps;
+    uint64_t selected_generation;
+    uint32_t affinity_page,affinity_pages;
 } taskman_navigation_t;
 typedef enum { TASKMAN_ACTION_NONE=0,TASKMAN_ACTION_EXIT,TASKMAN_ACTION_SELECTION,
     TASKMAN_ACTION_PAGE } taskman_input_action_t;

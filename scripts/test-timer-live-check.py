@@ -16,7 +16,7 @@ def run(output):
     timer=E.ROOT/'kernel/src/core/timers.c'
     handler=E.ROOT/'kernel/src/shell/commands/cmd_synctest.c'
     sources=[str(p.relative_to(E.ROOT)) for p in (timer,handler)] + [
-        'kernel/src/core/timers.h','scripts/tests/timer_live_check_test.c','scripts/test-timer-live-check.py',
+        'kernel/src/core/timers.h','scripts/timer_live_check_test.c','scripts/test-timer-live-check.py',
         'kernel/src/core/spinlock.c','kernel/src/core/preempt.c','scripts/per-cpu-host-boundary.c']
     frozen={p:E.sha(E.ROOT/p) for p in sources}
     E.write(output/'source-before.json',frozen)
@@ -55,7 +55,7 @@ def run(output):
                 '-ffunction-sections','-fdata-sections','-Wl,--gc-sections','-DHOBBYOS_SELFTEST=1',
                 '-DHOBBYOS_PREEMPT_HOST_TEST=1','-I'+str(E.ROOT/'kernel/src'),
                 '-iquote',str(timer.parent),'-iquote',str(handler.parent),*flags,
-                str(E.ROOT/'scripts/tests/timer_live_check_test.c'),str(tp),str(hp),
+                str(E.ROOT/'scripts/timer_live_check_test.c'),str(tp),str(hp),
                 str(E.ROOT/'kernel/src/core/spinlock.c'),str(E.ROOT/'kernel/src/core/preempt.c'),
                 str(E.ROOT/'scripts/per-cpu-host-boundary.c'),'-o',str(binary)]
             for kind,args in [('compile',argv),('execute',[str(binary)])]:

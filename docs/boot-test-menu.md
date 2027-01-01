@@ -13,7 +13,7 @@ builds retain the original root lookup. GRUB and EFI only read these payloads;
 selecting a role does not replace files or alter partitions or firmware state.
 
 The standalone GRUB first selects the device in its firmware-origin `fw_path`
-(Ubuntu/Debian) or `cmdpath` (upstream), then requires this menu's marker on that
+or `cmdpath` (depending on the build), then requires this menu's marker on that
 same volume. It never substitutes a volume found by searching other disks.
 The standalone `(memdisk)` prefix is not its payload filesystem. Every role
 sets `root` to the bound device again before chainloading, since the EFI device
@@ -134,7 +134,7 @@ serial terminal. Its result is functional evidence with an explicit thermal
 observation gap, not qualified comparative performance or C12 acceptance.
 
 The manual C3 attempt then failed in EFI `open_root_volume`, before loading the
-kernel or sending W1. William requested both fixes through Linux. An EFI-only
+kernel or sending W1. William requested both fixes from the host system. An EFI-only
 larger-disk control reproduced `FileSystemProtocol: Unsupported`: the old search
 selected the whole disk rather than the firmware's partition. Selecting that
 partition loaded the unchanged C3 kernel. Five complete-generator controls

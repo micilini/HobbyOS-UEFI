@@ -334,12 +334,22 @@ lock_error_t lock_graph_begin(lock_graph_t *g, uintptr_t address, uint64_t gener
          g->instances[index].order_id > HOBBYOS_MAX_CPUS))
         e = fail(g, LOCK_STALE, c, 0, expected_class, address, generation, origin);
     if (!e && g->count[c->cpu] >= LOCK_GRAPH_DEPTH) {
-        bool marker = g->count[c->cpu] < HOBBYOS_MAX_CPUS && !try_only &&
-            expected_class == LOCK_CLASS_RUNQUEUE && !c->enabled &&
+        /* The cut reads time before releasing its queues. The 32-bit HPET
+         * extension takes a blocking lock. A clock anomaly can instead try
+         * the event ring. Both go through normal dependency and owner checks.
+         * Requiring only queues below the leaf prevents further nesting. */
+        bool clock_leaf = !c->irq && c->cpu < HOBBYOS_MAX_CPUS &&
+            (try_only ? expected_class == LOCK_CLASS_CLOCK_EVENT :
+                        expected_class == LOCK_CLASS_HPET);
+        bool queue = !try_only && expected_class == LOCK_CLASS_RUNQUEUE &&
+            g->count[c->cpu] < HOBBYOS_MAX_CPUS;
+        bool marker = (queue || clock_leaf) && !c->enabled &&
+            g->count[c->cpu] < LOCK_GRAPH_MARKER_DEPTH &&
             (!g->marker_owner || g->marker_owner == c->cpu+1);
         for (uint32_t n=0; marker && n<g->count[c->cpu]; ++n) {
             const lock_held_t *h=lock_graph_held(g,c->cpu,n);
             marker=h->state==LOCK_HELD && same_context(&h->context,c) &&
+                (!clock_leaf || (!h->try_only && !h->context.enabled)) &&
                 g->instances[h->instance].class_id==LOCK_CLASS_RUNQUEUE;
         }
         if (!marker) e=fail(g,LOCK_DEPTH_CAPACITY,c,0,0,address,generation,origin);
@@ -616,11 +626,11 @@ lock_error_t lock_graph_acquired(lock_graph_t *g, lock_attempt_t attempt,
 {
     enter(g);
     lock_error_t e = g->failure.error;
-    uint32_t n = HOBBYOS_MAX_CPUS;
+    uint32_t n = LOCK_GRAPH_MARKER_DEPTH;
     if (context_valid(c) && c->cpu == attempt.cpu)
         for (uint32_t i = 0; i < g->count[c->cpu]; ++i)
             if (lock_graph_held(g,c->cpu,i)->sequence == attempt.token) { n = i; break; }
-    if (!e && n == HOBBYOS_MAX_CPUS) e = fail(g, LOCK_BAD_CONTEXT, c, 0, 0, 0, 0, 0);
+    if (!e && n == LOCK_GRAPH_MARKER_DEPTH) e = fail(g, LOCK_BAD_CONTEXT, c, 0, 0, 0, 0, 0);
     if (!e) {
         lock_held_t *h = lock_graph_held(g,c->cpu,n);
         lock_instance_t *p = &g->instances[h->instance];
@@ -663,14 +673,14 @@ lock_error_t lock_graph_release_prepare(lock_graph_t *g, uintptr_t address,
 {
     enter(g);
     lock_error_t e = g->failure.error;
-    uint32_t index = find_instance(g, address, false), n = HOBBYOS_MAX_CPUS;
+    uint32_t index = find_instance(g, address, false), n = LOCK_GRAPH_MARKER_DEPTH;
     /* An interrupted nonblocking attempt and its IRQ's successful try may
      * refer to the same instance. Select the actual releasing context before
      * checking ownership; a pending outer attempt must remain untouched. */
     if (context_valid(c)) for (uint32_t i = 0; i < g->count[c->cpu]; ++i)
         if (lock_graph_held(g,c->cpu,i)->instance == index && lock_graph_held(g,c->cpu,i)->generation == generation &&
             same_context(&lock_graph_held(g,c->cpu,i)->context, c)) { n = i; break; }
-    if (!e && (!entry || n == HOBBYOS_MAX_CPUS || !live(g, index, generation)))
+    if (!e && (!entry || n == LOCK_GRAPH_MARKER_DEPTH || !live(g, index, generation)))
         e = fail(g, LOCK_NOT_OWNED, c, 0, 0, address, generation, 0);
     if (!e && try_queue_matches(&g->task_try[c->cpu], &g->instances[index]))
         e = fail(g, LOCK_BAD_TRANSFER, c, 0, 0, address, generation, 0);

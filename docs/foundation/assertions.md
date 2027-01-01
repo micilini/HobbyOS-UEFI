@@ -1,5 +1,8 @@
 # Asserções de runtime e integridade de listas
 
+> Os caminhos sob `artifacts/` identificam registros locais da coleta original.
+> Os arquivos gerados ficam fora do repositório.
+
 ## Contrato das asserções
 
 `KBUG_ON(cond)` e `KWARN_ON(cond)` disparam quando `cond` é verdadeira. No
@@ -90,7 +93,7 @@ vida; as listas não adquirem locks nem tentam reparar concorrência.
 ## Testes focais
 
 A evidência final está em
-[`20260906-000827-0300`](../../artifacts/build/runtime-assertions/20260906-000827-0300/).
+`artifacts/build/runtime-assertions/20260906-000827-0300`.
 O candidato instrumentado tem `kernel.elf` SHA-256
 `2cafdf63823ff5871aa5bbd4dd0b2c626c635cda18e1c9eb17623958e8259bd5`
 e imagem SHA-256
@@ -122,7 +125,7 @@ uma avaliação e IF=1 antes/depois; o teste precoce confirmou IF=0 antes/depois
 três avaliações e task inválida.
 
 Uma campanha anterior, preservada em
-[`20260905-235749-0300`](../../artifacts/build/runtime-assertions/20260905-235749-0300/),
+`artifacts/build/runtime-assertions/20260905-235749-0300`,
 executou os 25 casos, mas foi rejeitada porque, em SMP24, a task migrou entre o
 snapshot inicial do host e a coleta do callsite. Esse resultado não foi
 promovido a PASS. O teste final acrescenta uma barreira somente instrumentada

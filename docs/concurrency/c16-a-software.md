@@ -123,7 +123,7 @@ reproduções focais permanecem associados às suas próprias revisões.
    fora da seleção ficaram compactadas em `evidence/historical-disks.zip`.
    Tamanho, conteúdo, modo e CRC foram reconferidos na extração. Nenhum
    binário selecionado depende dessa compactação. As três cópias de
-   referência do Linux listadas no manifesto são `LOCAL_ONLY` e não
+   referência externa listadas no manifesto são `LOCAL_ONLY` e não
    alimentam a reprodução. Os dados originais permanecem preservados.
 3. `FULL_REPLAY` em extração nova, com restauração dos modos do ZIP.
    O Landlock ABI 8 negou a leitura do arquivo de controle do projeto
@@ -136,7 +136,7 @@ reproduções focais permanecem associados às suas próprias revisões.
    A reprodução inclui recusas de registros adulterados e lê novamente os
    19 convidados e discos. Ela não recompila o kernel nem inicia nova VM.
 4. Para reproduzir, usar uma pasta nova em `backups/` com espaço admitido,
-   descompactar com os modos Unix registrados e executar a partir da raiz
+   descompactar com as permissões registradas e executar a partir da raiz
    do projeto original. Usar `BUNDLE` para o caminho absoluto da extração
    e `OUT` para uma nova pasta de saída fora dela.
 
@@ -148,7 +148,7 @@ python3 -B "$BUNDLE/source/scripts/numa-integration-isolate-replay.py" \
 
 ## Limite da decisão
 
-A próxima etapa começa no Linux do i9. Antes da execução física, identificar
+A próxima etapa começa com KVM no i9. Antes da execução física, identificar
 os binários de cada perfil e exigir sua validação em software com a mesma
 carga e o mesmo caminho de boot. Uma variação de EFI para o menu ou uma
 instrumentação de medição precisa de identidade e validação próprias.
