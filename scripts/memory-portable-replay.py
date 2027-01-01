@@ -430,7 +430,7 @@ def taskman_visual(root, campaign, transport):
     E.require(len(rows) == 5 and {r['name'] for r in rows} == set(build['payload']['files']), 'visual payload inventory')
     for row in rows:
         E.require(row['identical'] is True and {'size': row['size'], 'sha256': row['sha256']} == build['payload']['files'][row['name']], 'visual payload proof differs')
-    human = (ROOT / 'docs/test-reports/TASKMAN_VISUAL_HUMAN_CHECKLIST.md').read_text()
+    human = (ROOT / 'docs/taskman-v1/TASKMAN_VISUAL_HUMAN_CHECKLIST.md').read_text()
     E.require(result['human_review'] == 'PENDING' and 'STATUS: AWAITING_HUMAN_REVIEW' in human and '[x]' not in human.lower(), 'visual human authority changed')
     return {'native_entry': 'verify_active_evidence', 'payload_receipts': 5, 'human_review': 'PENDING'}
 

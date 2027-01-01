@@ -1,4 +1,9 @@
 #include "kernel_init.h"
+#include "../power/power.h"
+#include "../power/reset_mmio.h"
+#include "../power/sleep_mmio.h"
+#include "../power/pm1_mmio.h"
+#include "../power/legacy_reset.h"
 #include "rcu_internal.h"
 #include "../smp/cpu_topology.h"
 #include "../acpi/numa_topology.h"
@@ -23,6 +28,9 @@
 #endif
 #include "../memory/heap.h"
 #include "../acpi/acpi.h"
+#include "../acpi/board.h"
+#include "../acpi/boot_error.h"
+#include "../drivers/device_registry.h"
 #include "../acpi/madt.h"
 #include "../apic/lapic.h"
 #include "../apic/ioapic.h"
@@ -122,6 +130,20 @@ static uint64_t kinit_progress(const char *stage)
 }
 
 static uint32_t g_device_initialization_complete;
+static void report_boot_error(void)
+{
+    const boot_error_snapshot_t *prior = boot_error_snapshot();
+    char report[256];
+    int n = ksnprintf(report, sizeof(report),
+        "\n[BOOT][BERT] status=%s reason=%s tables=%u region=%u copied=%u "
+        "block=%u severity=%u entries=%u data=%u raw=%u\n",
+        boot_error_status_name(prior->status), boot_error_reason_name(prior->reason),
+        prior->tables, prior->region_bytes, prior->copied_bytes, prior->block_status,
+        prior->severity, prior->entries, prior->data_bytes, prior->raw_bytes);
+    serial_write_all(n > 0 && (size_t)n < sizeof(report) ? report :
+                     "\n[BOOT][BERT] status=unknown reason=format\n");
+}
+
 static void initialize_runtime_devices(void *unused)
 {
     (void)unused;
@@ -132,19 +154,47 @@ static void initialize_runtime_devices(void *unused)
         (unsigned long long)owner.id,(unsigned long long)owner.lifecycle_generation);
     if (length<0 || (size_t)length>=sizeof(line)) kpanic("Device initialization owner format");
     serial_write_all(line);
+    /* The BSP completed the per-CPU IRQ barrier before starting this task.
+     * External device routes are enabled later, after driver discovery. */
+    if (!device_registry_add(DEVICE_IRQ_RUNTIME_ID) ||
+        !device_registry_begin(DEVICE_IRQ_RUNTIME_ID) ||
+        !device_registry_finish(DEVICE_IRQ_RUNTIME_ID,
+                                irq_bootstrap_state() == IRQ_BOOTSTRAP_CLOCKEVENT_ACTIVE))
+        kpanic("IRQ provider registration failed");
+    acpi_board_discover();
+    boot_error_discover();
+    report_boot_error();
     console_begin_batch();
     pci_init();
     console_end_batch();
+    if (!device_registry_frozen())
+        kpanic("Device registry publication failed");
+    /* Only claim a reset page after the board and driver maps are known. */
+    power_reset_mmio_init();
+    power_sleep_mmio_init();
+    power_pm1_init();
+    acpi_board_report(false);
     runtime_ready_mark_pci_scan_complete();
     __atomic_store_n(&g_device_initialization_complete, 1, __ATOMIC_RELEASE);
 }
+
+#ifdef HOBBYOS_BACKGROUND_PROBE
+static void start_probe_service(void (*entry)(void *), const char *name, int cls, unsigned cpu)
+{
+    cpu_topology_mask_t mask = {.words = {UINT64_C(1) << cpu}};
+    task_create_options_t options = {.name = name, .task_class = cls,
+        .flags = TASK_FLAG_SYSTEM | TASK_FLAG_KILL_PROTECTED, .affinity = &mask};
+    if (!thread_create_ex(entry, NULL, &options))
+        kpanic("Background measurement CPU binding failed");
+}
+#endif
 
 void init_system_core(BootInfo *boot_info)
 {
     irq_disable();
     runtime_ready_init();
 
-    serial_init_from_bootinfo(boot_info);
+    /* The BSP already selected and initialized the UARTs at kernel entry. */
     kinit_debug("[CORE] Serial init OK (dynamic ports from BootInfo)\n");
 
     kinit_debug("[CORE] Init GDT...\n");
@@ -199,9 +249,9 @@ void init_system_core(BootInfo *boot_info)
 
     kinit_debug("[CORE] Init ACPI...\n");
     init_acpi(boot_info->rsdp);
+    power_init(boot_info);
 
     acpi_list_tables_debug();
-    acpi_enable_mode();
 
     intel_tco_disable();
     acpi_wdat_disable();
@@ -293,6 +343,7 @@ void init_system_core(BootInfo *boot_info)
         kpanic("Scheduler post-init guards failed");
     boot_activity_progress();
 
+    power_legacy_reset_init(boot_info);
     owned_mapping_close_bootstrap();
     if (!kernel_stack_close_bootstrap()) kpanic("Stack preparation is not sealed before AP startup");
     kernel_tlb_close_bootstrap();
@@ -325,7 +376,11 @@ void init_system_core(BootInfo *boot_info)
     if (!modal_ui_init())
         kpanic("Modal UI runtime initialization failed");
 
+#ifdef HOBBYOS_BACKGROUND_PROBE
+    start_probe_service(input_thread_entry, "input-thread", TASK_CLASS_INTERACTIVE, 0);
+#else
     thread_create_named_with_class_flags(input_thread_entry, NULL, TASK_CLASS_INTERACTIVE, "input-thread", TASK_FLAG_SYSTEM | TASK_FLAG_KILL_PROTECTED);
+#endif
 
 #ifdef HOBBYOS_SERIAL_CONSOLE
     serial_console_boot_init();
@@ -337,11 +392,17 @@ void init_system_core(BootInfo *boot_info)
     serial_workload_control_init();
 #endif
     extern void shell_thread_entry(void *arg);
+#ifdef HOBBYOS_BACKGROUND_PROBE
+    start_probe_service(shell_thread_entry, "shell-thread", TASK_CLASS_INTERACTIVE, 0);
+#else
     thread_create_named_with_class_flags(shell_thread_entry, NULL, TASK_CLASS_INTERACTIVE, "shell-thread", TASK_FLAG_SYSTEM | TASK_FLAG_KILL_PROTECTED);
+#endif
 
 
     extern void reaper_thread_entry(void *arg);
+#ifndef HOBBYOS_BACKGROUND_PROBE
     thread_create_named_with_class_flags(reaper_thread_entry, NULL, TASK_CLASS_NORMAL, "reaper", TASK_FLAG_SYSTEM | TASK_FLAG_KILL_PROTECTED);
+#endif
 #if defined(HOBBYOS_ARCH_TEST)
     if (!arch_selftest_start_runtime_task())
         kpanic("Architecture runtime task creation failed");
@@ -390,6 +451,10 @@ void init_system_core(BootInfo *boot_info)
     serial_write_all("[BOOTTRACE][BSP] 5 before-pci-init\n");
     if (!cpu_request_mapping_enable()) kpanic("Device mapping admission precedes CPU IRQ readiness");
     if (!kernel_stack_runtime_enable()) kpanic("Stack runtime admission precedes CPU IRQ readiness");
+#ifdef HOBBYOS_BACKGROUND_PROBE
+    /* Remote placement requires a live scheduler and released APs. */
+    start_probe_service(reaper_thread_entry, "reaper", TASK_CLASS_NORMAL, 1);
+#endif
     kinit_progress("PCI_BEGIN");
     if (!thread_create_named_with_class_flags(initialize_runtime_devices, NULL,
         TASK_CLASS_NORMAL, "device-initialization", TASK_FLAG_SYSTEM | TASK_FLAG_KILL_PROTECTED))

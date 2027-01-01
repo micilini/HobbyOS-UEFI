@@ -140,7 +140,7 @@ void concurrency_measurement_reference_record(uint64_t token, uint32_t attempt,
 {
     if (!token_valid(token)) return;
     if (!previous || !current || !attempt || attempt>PVCLOCK_SNAPSHOT_ATTEMPTS ||
-        outcome<PVCLOCK_REFERENCE_ACCEPTED || outcome>PVCLOCK_REFERENCE_RESUMED) {
+        outcome<PVCLOCK_REFERENCE_ACCEPTED || outcome>PVCLOCK_REFERENCE_REFINE) {
         __atomic_add_fetch(&g_concurrency.invalid,1,__ATOMIC_RELAXED);
         return;
     }

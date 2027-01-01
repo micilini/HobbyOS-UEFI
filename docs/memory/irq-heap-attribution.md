@@ -50,20 +50,14 @@ the original ordered-read fences. IF remains clear. Its elapsed excursion is
 not evidence that the C pending-slot scan occurred between these timestamps.
 That bounded sequence is preserved while operation-level evidence is collected.
 
-The conceptual references are Linux **v6.12**, not copied implementation:
-[IRQ flags](https://raw.githubusercontent.com/torvalds/linux/v6.12/include/linux/irqflags.h)
-and [transition tracing](https://raw.githubusercontent.com/torvalds/linux/v6.12/kernel/trace/trace_preemptirq.c)
-motivate preserving exact flags and suppressing only redundant transitions;
-[irqsoff tracing](https://raw.githubusercontent.com/torvalds/linux/v6.12/kernel/trace/trace_irqsoff.c)
-separates optional function tracing from latency accounting;
-[mempool resizing](https://raw.githubusercontent.com/torvalds/linux/v6.12/mm/mempool.c)
-illustrates private preparation followed by locked revalidation.
-[Ring-buffer ownership](https://docs.kernel.org/trace/ring-buffer-design.html)
-does not make an interruptible per-CPU writer automatically single-producer.
-[KVM timekeeping](https://docs.kernel.org/virt/kvm/x86/timekeeping.html) and
-[OS noise observation](https://docs.kernel.org/trace/osnoise-tracer.html) motivate
-keeping interference hypotheses separate from demonstrated operation cost.
-No Linux sample rejection, allocator, tracing service or host campaign is adopted.
+The review of version 6.12 highlighted three constraints. Preserve exact
+interrupt flags and suppress only redundant transitions. Keep optional
+function tracing separate from latency accounting. Prepare memory privately
+and revalidate it under the lock. A per-CPU ring can still have overlapping
+writers if an interrupt preempts a writer. Host scheduling can also affect
+guest timing. The diagnosis therefore reports possible interference separately
+from measured operation cost. HobbyOS retains its own sampling, allocation
+and tracing rules.
 
 ## Optional-detail contrast
 

@@ -1,5 +1,8 @@
 # Contratos de acesso e descoberta da arquitetura
 
+> Os caminhos sob `artifacts/` identificam registros locais da coleta original.
+> Os arquivos gerados ficam fora do repositório.
+
 ## Escopo
 
 Esta entrega define contratos para MMIO, CPUID, MSR e portas de I/O sem mudar
@@ -155,7 +158,7 @@ O gate de layout acrescenta controles binários para limite da tabela, site
 duplicado, destino fora de `.text` e opcode incorreto.
 
 Os recibos textuais da campanha final são preservados em
-[`artifacts/build/arch-contract/20260906-170840-0300/text`](../../artifacts/build/arch-contract/20260906-170840-0300/text/).
+`artifacts/build/arch-contract/20260906-170840-0300/text`.
 Os ELFs, imagens e artefatos binários completos permanecem localmente e são
 identificados por hash nos recibos, mas não integram o pacote leve de chat.
 
@@ -321,7 +324,7 @@ escopo desta correção, portanto a regressão completa permanece bloqueada em
 vez de ser enfraquecida ou alterada nesta entrega.
 
 As tentativas anteriores e esta campanha ficam em arquivos duráveis sob
-[`artifacts/build/arch-contract/20260906-194056-0300/durable`](../../artifacts/build/arch-contract/20260906-194056-0300/durable/).
+`artifacts/build/arch-contract/20260906-194056-0300/durable`.
 O pacote leve inclui os fontes e os brutos textuais focais; ELFs, imagens e
 snapshots binários continuam somente no armazenamento local. A validação
 física permanece diferida.

@@ -19,6 +19,15 @@ typedef struct {
 } physical_contract_t;
 typedef struct { uint64_t physical, bytes, epoch; } physical_borrow_t;
 
+/* A CPU alias is not a reservation. A retained firmware view must never
+ * outlive its backing pages. The PMM can reuse conventional memory. */
+static inline bool firmware_storage_type(uint32_t type)
+{
+    return type == EFI_RESERVED_MEMORY_TYPE || type == EFI_LOADER_DATA ||
+           type == EFI_BOOT_SERVICES_DATA || type == EFI_RUNTIME_SERVICES_DATA ||
+           type == EFI_ACPI_RECLAIM_MEMORY || type == EFI_ACPI_MEMORY_NVS;
+}
+
 /* Pure decisions shared by the actual boundary and hosted tests. These never
  * dereference an output address. The supplied descriptor buffer is CPU memory. */
 bool physical_contract_init(physical_contract_t *contract, const MemoryMap *map,

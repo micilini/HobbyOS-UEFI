@@ -20,8 +20,8 @@ quanta, locks, lifetime, clocks e o LAPIC de 1.000 µs. Produção continua TX-o
 Uma SRAT incompleta ou recusada produz um nó de compatibilidade e preserva a
 população completa. SLIT inválida mantém a SRAT aceita. Falhas obrigatórias
 do PMM/MADT continuam recusadas. Os detalhes, motivos numéricos e limites estão
-em [numa-discovery.md](numa-discovery.md). A consulta ao código oficial do Linux
-e as escolhas para todas as fases estão em [numa-linux-reference.md](numa-linux-reference.md).
+em [numa-discovery.md](numa-discovery.md). As referências conceituais e
+as escolhas para todas as fases estão em [numa-reference.md](numa-reference.md).
 
 ## Validação executada
 
@@ -60,12 +60,12 @@ permaneceram iguais; o único arquivo adicional foi `NvVars` do OVMF.
 
 ## Entrega reproduzível
 
-Diretório: `backups/c12-i9-12900k/c13-001-20261228/`.
+A evidência privada foi registrada em `backups/c12-i9-12900k/c13-001-20261228/`.
 
-- [ZIP final](../../backups/c12-i9-12900k/c13-001-20261228/delivery02/HobbyOS-C13-evidencias.zip): **37.353.678 bytes**.
+- ZIP final (`delivery02/HobbyOS-C13-evidencias.zip`) com **37.353.678 bytes**.
 - SHA-256: `765f33ee7a95a2b4d7c25a774f5170d41c6443052bafc4dbf3f3377cad843250`.
-- [Decisão do executor](../../backups/c12-i9-12900k/c13-001-20261228/delivery02/verification.json).
-- [Resultado offline](../../backups/c12-i9-12900k/c13-001-20261228/delivery02/offline-replay.json) e [confinamento](../../backups/c12-i9-12900k/c13-001-20261228/delivery02/confinement.json).
+- Decisão do executor (`delivery02/verification.json`).
+- Resultado offline (`delivery02/offline-replay.json`) e confinamento (`delivery02/confinement.json`).
 
 `replay-isolated02` verificou o manifesto, fontes, payloads FAT e os seis boots;
 reexecutou 23 casos C normal/UBSan/ASan/LSan, 33 casos de política de comandos
@@ -87,8 +87,8 @@ As três VMs exploratórias têm fonte/imagem de entrada preservadas, mas seus
 discos após execução não foram retidos pelo coletor inicial; não fornecem
 crédito ao fechamento final. Duplicatas grandes de staging foram removidas
 com hashes, lock, inspeção de uso e journal, mantendo os ZIPs e a extração
-final. Os fontes Linux consultados continuam locais; o pacote inclui URLs e
-hashes, e não depende deles para replay.
+final. As fontes consultadas continuam locais. O pacote inclui as URLs
+e os hashes. A reprodução funciona sem os arquivos de referência.
 
 ## Limites e continuação
 

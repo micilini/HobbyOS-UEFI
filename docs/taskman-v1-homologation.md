@@ -33,9 +33,9 @@ TASKMAN V1 APPROVED
 
 ## Evidence set
 
-The decision uses CL-01 through CL-12 reports under `docs/taskman-v1/reports`,
-the [CL-13 consolidated report](test-reports/TMV1-CL-13-taskman-v1-certification.md),
-the [FIX15 report](test-reports/TMV1-CL-13-FIX15-taskman-transaction-batching.md),
+The decision used the archived CL-01 through CL-12 reports,
+the [CL-13 consolidated report](taskman-v1/TMV1-CL-13-taskman-v1-certification.md),
+the [FIX15 report](taskman-v1/TMV1-CL-13-FIX15-taskman-transaction-batching.md),
 the 4-case matrix, 2 quantum variants, 16 negative checkpoints, SMP4/TCG and
 SMP8/KVM soak logs, final kernel/image hashes, and four-way runtime/special
 source manifests. The [test plan](taskman-v1-test-plan.md) maps evidence to

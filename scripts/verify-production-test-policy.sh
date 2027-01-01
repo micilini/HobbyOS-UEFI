@@ -238,7 +238,7 @@ for command in "${development_commands[@]}"; do
     ! grep -Eq "[[:space:]]cmd_${command}$" "$tmp_dir/production-symbols.txt" ||
         fail_policy "development-handler-present=$command"
 done
-for command in help clear version mem shutdown restart cpu pci acpi echo ps kill taskman; do
+for command in help clear version mem shutdown restart cpu pci diag acpi echo ps kill taskman; do
     command_count=$(grep -Ec "\\.name[[:space:]]*=[[:space:]]*\"${command}\"" "$registry_pp" || true)
     [[ $command_count == 1 ]] || fail_policy "production-command-count=$command_count command=$command"
 done
@@ -322,4 +322,4 @@ hash_artifacts=(kernel.elf hobbyos.img)
 sha256sum "${hash_artifacts[@]}" > "$hash_file"
 cat "$hash_file"
 
-echo '[BOOT][PRODUCTION_TEST_POLICY] PASS autorun=0 tasktest=0 development_commands=0 production_commands=13 breadcrumbs=5'
+echo '[BOOT][PRODUCTION_TEST_POLICY] PASS autorun=0 tasktest=0 development_commands=0 production_commands=14 breadcrumbs=5'

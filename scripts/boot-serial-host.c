@@ -9,6 +9,32 @@ uint8_t boot_serial_host_in(uint16_t port);
 
 #include BOOT_SERIAL_ACTUAL_SOURCE
 #include BOOT_GOP_ACTUAL_SOURCE
+#include "../bootloader/src/acpi.h"
+
+EFI_SYSTEM_TABLE *SystemTable;
+
+static void check_firmware_selection(void)
+{
+    static EFI_SYSTEM_TABLE system;
+    static unsigned char first, second;
+    EFI_CONFIGURATION_TABLE tables[] = {
+        {ACPI_TABLE_GUID, &first},
+        {ACPI_20_TABLE_GUID, NULL},
+        {ACPI_20_TABLE_GUID, &second},
+        {ACPI_TABLE_GUID, &first},
+    };
+    assert(!find_acpi_rsdp());
+    SystemTable = &system;
+    system.NumberOfTableEntries = 4;
+    assert(!find_acpi_rsdp());
+    system.ConfigurationTable = tables;
+    assert(find_acpi_rsdp() == &second);
+    system.NumberOfTableEntries = 2;
+    assert(find_acpi_rsdp() == &first);
+    system.NumberOfTableEntries = 0;
+    assert(!find_acpi_rsdp());
+    SystemTable = NULL;
+}
 
 typedef struct {
     uint16_t base;
@@ -89,6 +115,7 @@ static void reset(BootInfo *boot)
 
 int main(void)
 {
+    check_firmware_selection();
     BootInfo boot;
     reset(&boot);
     serial_broadcast_boot_banner(&boot);

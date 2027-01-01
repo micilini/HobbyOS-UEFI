@@ -252,13 +252,12 @@ available; correcting this consumer does not require a new runtime candidate.
 
 ## References and limits
 
-Consulted on 2026-10-24: Linux 6.6 [reference lifetime rules](https://www.kernel.org/doc/html/v6.6/core-api/kref.html)
-and [lock validation concepts](https://www.kernel.org/doc/html/v6.6/locking/lockdep-design.html),
-and GCC 15.1 [atomic operations](https://gcc.gnu.org/onlinedocs/gcc-15.1.0/gcc/_005f_005fatomic-Builtins.html).
-These support acquiring a reference before losing lookup protection, tracking
-one logical class across instances, and avoiding C data races. The actual
-protocol must be proved against HobbyOS producers and callers. No Linux code is
-copied. Comparative timing and physical execution remain separate authorities.
+The review on 2026-10-24 covered reference lifetime, lock validation
+and [GCC 15.1 atomic operations](https://gcc.gnu.org/onlinedocs/gcc-15.1.0/gcc/_005f_005fatomic-Builtins.html).
+The protocol requires a reference before releasing lookup protection,
+one logical class across instances and synchronization to prevent C data
+races. The proof depends on the actual HobbyOS producers and callers.
+Comparative timing and physical execution require separate evidence.
 
 ## Bounded workload recorder
 

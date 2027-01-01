@@ -17,6 +17,10 @@
 #define CLOCKSOURCE_POINTS 4u
 #define CLOCKSOURCE_POLL_LIMIT 1000000u
 #define CLOCKSOURCE_REFERENCE_NS UINT64_C(1000000000)
+/* Both endpoints consume the next comparison's uncertainty allowance.
+ * Split the nominal one-second rate margin evenly between them. */
+#define REFERENCE_ENDPOINT_BUDGET_NS \
+    (CLOCKSOURCE_REFERENCE_NS * PVCLOCK_RATE_PPM / UINT64_C(2000000))
 #define CLOCKSOURCE_ANCHOR_ERROR_NS UINT64_C(1000)
 
 typedef enum {
@@ -277,6 +281,50 @@ static bool source_resume_reference(source_cpu_t *cpu,
     return true;
 }
 
+#ifdef HOBBYOS_INPUT_TIMING
+#include "input_intervals.h"
+/* The local IRQ guard belongs to the observer. Consuming a stop notification
+ * or entering clocksource_read_local here could change clock qualification
+ * while measuring that same code. Only accept a stable version of the page. */
+bool input_intervals_clock_local(uint32_t slot, uint64_t *ns, uint32_t *version)
+{
+    if (slot >= g_cpu_count || slot >= HOBBYOS_MAX_CPUS ||
+        clocksource_current() != CLOCKSOURCE_KVM || clocksource_epoch() != 2)
+        return false;
+    const source_cpu_t *cpu = &g_source_cpu[slot];
+    if (__atomic_load_n(&cpu->status, __ATOMIC_ACQUIRE) != SOURCE_QUALIFIED)
+        return false;
+    const pvclock_page_t *src = &g_source_pages[slot].page;
+    for (unsigned i = 0; i < PVCLOCK_SNAPSHOT_ATTEMPTS; ++i) {
+        uint32_t v = __atomic_load_n(&src->version, __ATOMIC_ACQUIRE);
+        if (!v || (v & 1u)) continue;
+        pvclock_page_t p = {.version = v};
+        p.tsc_anchor = __atomic_load_n(&src->tsc_anchor, __ATOMIC_RELAXED);
+        p.ns_anchor = __atomic_load_n(&src->ns_anchor, __ATOMIC_RELAXED);
+        p.multiplier = __atomic_load_n(&src->multiplier, __ATOMIC_RELAXED);
+        p.shift = __atomic_load_n(&src->shift, __ATOMIC_RELAXED);
+        p.flags = __atomic_load_n(&src->flags, __ATOMIC_RELAXED);
+        uint64_t tsc = irq_latency_read_tsc();
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&src->version, __ATOMIC_ACQUIRE) != v) continue;
+        uint64_t raw, predicted, value;
+        if (p.multiplier != cpu->anchor.multiplier || p.shift != cpu->anchor.shift ||
+            pvclock_interpolate(&p, tsc, &raw) != PVCLOCK_OK ||
+            pvclock_interpolate(&cpu->anchor, tsc, &predicted) != PVCLOCK_OK ||
+            !pvclock_apply_offset(raw, g_source_offset, &value) ||
+            clocksource_current() != CLOCKSOURCE_KVM) return false;
+        uint64_t delta = tsc - cpu->anchor.tsc_anchor;
+        delta = p.shift >= 0 ? delta << p.shift : delta >> -p.shift;
+        uint64_t error = predicted > raw ? predicted - raw : raw - predicted;
+        if (error > CLOCKSOURCE_ANCHOR_ERROR_NS + (delta >> 32) + 1) return false;
+        *ns = value;
+        *version = v;
+        return true;
+    }
+    return false;
+}
+#endif
+
 bool clocksource_read_local(cpu_slot_t slot, clocksource_sample_t *out)
 {
     if(clocksource_current()==CLOCKSOURCE_TSC)
@@ -339,7 +387,17 @@ bool clocksource_read_local(cpu_slot_t slot, clocksource_sample_t *out)
             if(valid && r->after.multiplier==raw.multiplier && r->after.shift==raw.shift) {
                 if(resumed) {
                     if(source_resume_reference(cpu,r,&raw)) outcome=PVCLOCK_REFERENCE_RESUMED;
-                } else outcome=pvclock_reference_classify(&cpu->previous_reference,r);
+                } else {
+                    outcome=pvclock_reference_classify(&cpu->previous_reference,r);
+                    /* A valid wide interval can make even a precise next
+                     * observation inconclusive. Use only remaining attempts,
+                     * always against the same predecessor. Never retry a
+                     * disagreement or relax the final rate decision. */
+                    if(outcome==PVCLOCK_REFERENCE_ACCEPTED &&
+                       attempt+1u<PVCLOCK_SNAPSHOT_ATTEMPTS &&
+                       r->after.ns-r->before.ns>REFERENCE_ENDPOINT_BUDGET_NS)
+                        outcome=PVCLOCK_REFERENCE_REFINE;
+                }
             }
 #if defined(HOBBYOS_CONCURRENCY_MEASURE) && HOBBYOS_CONCURRENCY_MEASURE
             concurrency_measurement_reference_record(reference_token,attempt+1u,
@@ -349,6 +407,7 @@ bool clocksource_read_local(cpu_slot_t slot, clocksource_sample_t *out)
                 cpu->last_reference_ns=r->after.ns;cpu->previous_reference=*r;
                 break;
             }
+            if(outcome==PVCLOCK_REFERENCE_REFINE) continue;
             if(outcome!=PVCLOCK_REFERENCE_UNCERTAIN || attempt+1u==PVCLOCK_SNAPSHOT_ATTEMPTS) {
                 failure=SOURCE_REASON_REFERENCE;
                 break;

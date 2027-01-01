@@ -223,6 +223,23 @@ static void quarantine_new_stack(stack_handle_t h,uint64_t generation)
     __atomic_add_fetch(&g_stack_quarantined,1,__ATOMIC_RELAXED);
 }
 
+#ifdef HOBBYOS_SCALING_PROBE
+/* The original line carries only the low 32 mask bits. Publish the full
+ * counts from this request, even if a later generation has already started. */
+static void stack_request_report(const char *event, stack_handle_t h,
+                                 const cpu_request_result_t *r)
+{
+    if (!stack_test_emit("[STACK_REQUEST][%s] slot=%u generation=%llu request=%llu cpus=%u "
+                         "targets=%u ack=%u missing=%u failed=%u send_failed=%u "
+                         "notifications=%u spins=%u elapsed_ns=%llu limit_ns=%llu status=%u\n",
+        event,h.slot,(unsigned long long)h.generation,(unsigned long long)r->generation,
+        g_cpu_count,r->target_count,r->ack_count,r->missing_count,r->failed_count,
+        r->send_failure_count,r->notifications,r->admission_spins,
+        (unsigned long long)r->elapsed_ns,(unsigned long long)CPU_REQUEST_DEADLINE_NS,
+        (unsigned)r->status)) kpanic("Stack CPU request proof record overflow");
+}
+#endif
+
 static bool install_task_stack(stack_handle_t h,stack_handle_t *handle,void **base)
 {
     stack_owner_view_t v;
@@ -239,6 +256,9 @@ static bool install_task_stack(stack_handle_t h,stack_handle_t *handle,void **ba
         h.slot,(unsigned long long)h.generation,(unsigned long long)v.base,(unsigned long long)v.physical,
         v.capacity,(unsigned long long)result.generation,(unsigned long long)result.requested,
         (unsigned long long)result.acknowledged)) kpanic("Stack allocation proof record overflow");
+#ifdef HOBBYOS_SCALING_PROBE
+    stack_request_report("ALLOC",h,&result);
+#endif
 #endif
     *handle=h;*base=(void *)(uintptr_t)v.base;return true;
 }
@@ -401,6 +421,9 @@ static void release(stack_handle_t h,uint64_t id,uint64_t lifecycle,bool unpubli
         (unsigned long long)v.task_lifecycle,(unsigned long long)v.base,(unsigned long long)v.physical,
         v.capacity,(unsigned long long)result.generation,(unsigned long long)result.requested,
         (unsigned long long)result.acknowledged)) kpanic("Stack retirement proof record overflow");
+#ifdef HOBBYOS_SCALING_PROBE
+    stack_request_report("RETIRE",h,&result);
+#endif
 #endif
 }
 void kernel_stack_discard(stack_handle_t h) { release(h,0,0,true); }

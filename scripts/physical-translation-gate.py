@@ -119,7 +119,7 @@ def verify_host(evidence,current_harness=False):
             'boot':(['scripts/physical-boot-host.c','kernel/src/memory/physical_contract.c','kernel/src/memory/ram_map_plan.c','kernel/src/memory/physical_translation.c',*STACK.hosted_inverse_sources()],
                 ['-mcmodel=large','-Wl,--defsym,_kernel_start=0xffffffff82000000,--defsym,_kernel_end=0xffffffff82400000',
                  *(['-ffunction-sections','-fdata-sections','-Wl,--gc-sections','-DHOBBYOS_DEBUG_ASSERT=0'] if STACK.enabled() else [])],
-                'status=PASS cases=14 scope=actual_boot_adapter physical_backing=SUBSTITUTED nonidentity_host_buffers=1\n'),
+                'status=PASS cases=50 scope=actual_boot_adapter physical_backing=SUBSTITUTED nonidentity_host_buffers=1\n'),
             'pmm':(['scripts/physical-pmm-host.c','kernel/src/utils/bitmap.c'],
                 ['-ffunction-sections','-fdata-sections','-Wl,--gc-sections','-DHOBBYOS_DEBUG_ASSERT=0'],
                 'status=PASS checks=176 logical_frames=268435456 scope=actual_pmm_wrappers privileged_operations=SUBSTITUTED\n')}

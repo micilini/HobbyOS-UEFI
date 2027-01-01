@@ -16,8 +16,9 @@ static unsigned watch_count, watch_index;
 static uint64_t parameters[2];
 static uint32_t statuses[2], controls[2];
 
-uint64_t xhci_dma_address(const void *pointer, size_t bytes)
+uint64_t xhci_dma_address(unsigned hc, const void *pointer, size_t bytes)
 {
+    assert(hc == 0);
     CHECK(pointer >= (const void *)ring && bytes &&
           (const unsigned char *)pointer + bytes <= (const unsigned char *)(ring + 256));
     return UINT64_C(0x200000) + (uintptr_t)pointer - (uintptr_t)ring;
@@ -91,32 +92,32 @@ static void pci_cases(void)
 
 static void producer_cases(void)
 {
-    xhci_driver.slot_ep0_rings[1] = ring;
-    xhci_driver.slot_ep0_cycle[1] = 1;
+    xhci_driver[0].slot_ep0_rings[1] = ring;
+    xhci_driver[0].slot_ep0_cycle[1] = 1;
     for (unsigned i = 0; i < 510; ++i) {
         unsigned index = i % 255;
-        uint32_t cycle = xhci_driver.slot_ep0_cycle[1];
+        uint32_t cycle = xhci_driver[0].slot_ep0_cycle[1];
         watch_count = index == 254 ? 2 : 1; watch_index = 0;
         watched[0] = ring + index; parameters[0] = UINT64_C(0x445566778899aabb);
         statuses[0] = 64; controls[0] = ring[index].Control;
         watched[1] = ring + 255; parameters[1] = ring[255].Parameter;
         statuses[1] = ring[255].Status; controls[1] = ring[255].Control;
-        CHECK(xhci_queue_trb(1, 0x8899aabb, 0x44556677, 64, TRB_TYPE_NORMAL << 10)
+        CHECK(xhci_queue_trb(0, 1, 0x8899aabb, 0x44556677, 64, TRB_TYPE_NORMAL << 10)
               == 0x200000 + index * 16);
         CHECK(watch_index == watch_count);
         CHECK(ring[index].Control == ((TRB_TYPE_NORMAL << 10) | cycle));
     }
-    xhci_driver.slot_kbd_rings[1] = ring; xhci_driver.slot_kbd_dci[1] = 3;
-    xhci_driver.slot_kbd_enqueue[1] = 255; xhci_driver.slot_kbd_cycle[1] = 1;
-    xhci_driver.slot_kbd_pending[1] = 3; xhci_driver.slot_kbd_ring_phys[1] = 0x200000;
+    xhci_driver[0].slot_kbd_rings[1] = ring; xhci_driver[0].slot_kbd_dci[1] = 3;
+    xhci_driver[0].slot_kbd_enqueue[1] = 255; xhci_driver[0].slot_kbd_cycle[1] = 1;
+    xhci_driver[0].slot_kbd_pending[1] = 3; xhci_driver[0].slot_kbd_ring_phys[1] = 0x200000;
     unsigned char buffer[64];
-    xhci_driver.slot_kbd_buffers[1][0] = buffer;
-    xhci_driver.slot_kbd_buffers_phys[1][0] = 0x300000;
+    xhci_driver[0].slot_kbd_buffers[1][0] = buffer;
+    xhci_driver[0].slot_kbd_buffers_phys[1][0] = 0x300000;
     watched[0] = ring; parameters[0] = 0x300000; statuses[0] = 8; controls[0] = ring[0].Control;
     watched[1] = ring + 255; parameters[1] = 0x200000; statuses[1] = 0; controls[1] = ring[255].Control;
     watch_count = 2; watch_index = 0;
-    xhci_queue_kbd_request_buf(1, buffer);
-    CHECK(watch_index == 2 && xhci_driver.slot_kbd_enqueue[1] == 1);
+    xhci_queue_kbd_request_buf(0, 1, buffer);
+    CHECK(watch_index == 2 && xhci_driver[0].slot_kbd_enqueue[1] == 1);
 }
 
 static void consumer_cases(void)

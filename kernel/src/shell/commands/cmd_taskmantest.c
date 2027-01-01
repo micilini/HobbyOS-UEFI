@@ -1,10 +1,27 @@
 #include "cmd_taskmantest.h"
+#if defined(HOBBYOS_SERIAL_PLATFORM_CONTROL) && !defined(HOBBYOS_SCALING_PROBE)
+#include "../serial_console.h"
+#define SERIAL_CHURN_CONTROL
+#endif
+#include "taskman_cost.h"
+#ifdef HOBBYOS_SCALING_PROBE
+#include "scaling_probe.h"
+#include "migration_probe.h"
+#include "numa_probe.h"
+#endif
+#ifdef HOBBYOS_BACKGROUND_PROBE
+#include "background_probe.h"
+#endif
+#ifdef HOBBYOS_INPUT_TIMING
+#include "../../core/input_timing.h"
+#endif
 #include "cmd_taskman.h"
 #include "taskman_view.h"
 #include "../../core/clock.h"
 #include "../../core/modal_session.h"
 #include "../../core/modal_ui.h"
 #include "../../core/scheduler.h"
+#include "../../core/semaphore.h"
 #include "../../drivers/serial.h"
 #include "../../drivers/timer.h"
 #include "../../graphics/console.h"
@@ -30,7 +47,15 @@ static volatile uint8_t g_cleanup_in_progress;
 static uint64_t g_violations,g_checks,g_churn_rounds;
 typedef struct {uint8_t valid;HeapStats baseline;} taskman_heap_baseline_t;
 static taskman_heap_baseline_t g_heap_baseline;
-typedef struct {volatile uint8_t active,stop,done;uint32_t rounds;volatile uint32_t completed;volatile uint64_t generation_changes,violations;} live_churn_t;
+typedef struct {
+    volatile uint8_t active, stop, done;
+#ifdef SERIAL_CHURN_CONTROL
+    bool serial;
+#endif
+    uint32_t rounds;
+    volatile uint32_t completed;
+    volatile uint64_t generation_changes, violations;
+} live_churn_t;
 static live_churn_t g_live_churn;static task_handle_t g_live_churn_handle;
 
 #define TASKMANTEST_MEMORY_CHECKPOINT_MAX_WORKERS 32u
@@ -325,7 +350,78 @@ static bool contains(const char*s,const char*needle){uint32_t n=strlen(needle);i
 static bool gone(task_handle_t h);
 static void worker(void *arg){fixture_gate_t *g=arg;while(!__atomic_load_n(&g->release,__ATOMIC_ACQUIRE)){task_cancel_point();timer_sleep(10);}}
 static void short_worker(void *arg){(void)arg;task_cancel_point();}
-static void live_churn_worker(void*arg){live_churn_t*c=arg;task_handle_t batch[16];task_snapshot_result_t initial=scheduler_snapshot_tasks(NULL,0,0);uint64_t prior=initial.registry_generation;if(initial.status!=TASK_OBSERVE_OK)__atomic_add_fetch(&c->violations,1,__ATOMIC_RELAXED);scheduler_test_set_lifecycle_log_quiet(true);while(c->completed<c->rounds&&!__atomic_load_n(&c->stop,__ATOMIC_ACQUIRE)){uint32_t n=0;while(n<16&&c->completed+n<c->rounds){if(!thread_create_named_with_class_flags_handle(short_worker,NULL,TASK_CLASS_NORMAL,"taskman-churn",TASK_FLAG_KILLABLE,&batch[n])){__atomic_add_fetch(&c->violations,1,__ATOMIC_RELAXED);break;}n++;}if(!n)break;uint64_t end=clock_monotonic_ns()+5000000000ULL;for(;;){uint32_t left=0;for(uint32_t i=0;i<n;i++)if(!gone(batch[i]))left++;if(!left||clock_monotonic_ns()>=end)break;scheduler_reap_zombies(0);timer_sleep(1);}for(uint32_t i=0;i<n;i++)if(!gone(batch[i]))__atomic_add_fetch(&c->violations,1,__ATOMIC_RELAXED);__atomic_add_fetch(&c->completed,n,__ATOMIC_RELAXED);task_snapshot_result_t r=scheduler_snapshot_tasks(NULL,0,0);if(r.status!=TASK_OBSERVE_OK){__atomic_add_fetch(&c->violations,1,__ATOMIC_RELAXED);break;}if(r.registry_generation!=prior){__atomic_add_fetch(&c->generation_changes,1,__ATOMIC_RELAXED);prior=r.registry_generation;}}scheduler_test_set_lifecycle_log_quiet(false);__atomic_store_n(&c->done,1,__ATOMIC_RELEASE);__atomic_store_n(&c->active,0,__ATOMIC_RELEASE);if(c->completed==c->rounds&&!c->violations){serial_write_all("[TASKMANTEST][CHURN_LIVE] COMPLETE rounds=");dec(c->rounds);serial_write_all(" generation_changes=");dec(c->generation_changes);serial_write_all(" violations=0\n");}else serial_write_all("[TASKMANTEST][CHURN_LIVE] COMPLETE_FAIL\n");}
+static void live_churn_worker(void *arg)
+{
+    live_churn_t *c = arg;
+    task_handle_t batch[16];
+    task_snapshot_result_t initial = scheduler_snapshot_tasks(NULL, 0, 0);
+    uint64_t prior = initial.registry_generation;
+    if (initial.status != TASK_OBSERVE_OK)
+        __atomic_add_fetch(&c->violations, 1, __ATOMIC_RELAXED);
+#ifdef SERIAL_CHURN_CONTROL
+    bool exporting = c->serial && serial_churn_begin();
+    if (c->serial && !exporting) {
+        __atomic_add_fetch(&c->violations, 1, __ATOMIC_RELAXED);
+        __atomic_store_n(&c->stop, 1, __ATOMIC_RELEASE);
+    }
+#endif
+    scheduler_test_set_lifecycle_log_quiet(true);
+    while (c->completed < c->rounds && !__atomic_load_n(&c->stop, __ATOMIC_ACQUIRE)) {
+        uint32_t n = 0;
+        while (n < 16 && c->completed + n < c->rounds) {
+            if (!thread_create_named_with_class_flags_handle(short_worker, NULL, TASK_CLASS_NORMAL,
+                    "taskman-churn", TASK_FLAG_KILLABLE, &batch[n])) {
+                __atomic_add_fetch(&c->violations, 1, __ATOMIC_RELAXED);
+                break;
+            }
+            ++n;
+        }
+        if (!n) break;
+        uint64_t end = clock_monotonic_ns() + 5000000000ULL;
+        for (;;) {
+            uint32_t left = 0;
+            for (uint32_t i = 0; i < n; ++i) if (!gone(batch[i])) ++left;
+            if (!left || clock_monotonic_ns() >= end) break;
+            scheduler_reap_zombies(0);
+            timer_sleep(1);
+        }
+        for (uint32_t i = 0; i < n; ++i) if (!gone(batch[i]))
+            __atomic_add_fetch(&c->violations, 1, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&c->completed, n, __ATOMIC_RELAXED);
+        task_snapshot_result_t r = scheduler_snapshot_tasks(NULL, 0, 0);
+        if (r.status != TASK_OBSERVE_OK) {
+            __atomic_add_fetch(&c->violations, 1, __ATOMIC_RELAXED);
+            break;
+        }
+        if (r.registry_generation != prior) {
+            __atomic_add_fetch(&c->generation_changes, 1, __ATOMIC_RELAXED);
+            prior = r.registry_generation;
+        }
+#ifdef SERIAL_CHURN_CONTROL
+        if (exporting && !serial_churn_batch(n, end)) {
+            __atomic_add_fetch(&c->violations, 1, __ATOMIC_RELAXED);
+            break;
+        }
+#endif
+    }
+#ifdef SERIAL_CHURN_CONTROL
+    if (exporting && !serial_churn_end())
+        __atomic_add_fetch(&c->violations, 1, __ATOMIC_RELAXED);
+#endif
+    scheduler_test_set_lifecycle_log_quiet(false);
+    /* Publish the complete record before making completion visible to the
+     * shell. A concurrent retirement must not split a field or a number. */
+    char line[160];
+    int length=0;
+    if (c->completed==c->rounds && !c->violations)
+        length=ksnprintf(line,sizeof(line),
+            "[TASKMANTEST][CHURN_LIVE] COMPLETE rounds=%u generation_changes=%llu violations=0\n",
+            c->rounds,(unsigned long long)c->generation_changes);
+    serial_write_all(length>0 && (size_t)length<sizeof(line) ? line :
+                     "[TASKMANTEST][CHURN_LIVE] COMPLETE_FAIL\n");
+    __atomic_store_n(&c->done,1,__ATOMIC_RELEASE);
+    __atomic_store_n(&c->active,0,__ATOMIC_RELEASE);
+}
 static bool gone(task_handle_t h){task_snapshot_t s;return !scheduler_snapshot_task_by_handle(h,&s);}
 
 uint32_t taskmantest_fixture_max(void)
@@ -360,7 +456,7 @@ void taskmantest_fixture_snapshot(taskmantest_fixture_snapshot_t *out)
         &g_cleanup_in_progress, __ATOMIC_ACQUIRE);
 }
 
-static bool layout_test(void){taskman_layout_t a,b,c,d;bool ok=taskman_layout_compute(160,40,0,0,&a)&&a.mode==TASKMAN_LAYOUT_WIDE&&a.visible_task_rows==34&&taskman_layout_compute(90,25,0,0,&b)&&b.mode==TASKMAN_LAYOUT_COMPACT&&taskman_layout_compute(70,25,0,0,&c)&&c.mode==TASKMAN_LAYOUT_TOO_NARROW&&taskman_layout_compute(160,4,0,0,&d)&&d.mode==TASKMAN_LAYOUT_TOO_SHORT;serial_write_all(ok?"[TASKMANTEST][LAYOUT] PASS wide=1 compact=1 narrow=1 short=1\n":"[TASKMANTEST][LAYOUT] FAIL\n");return ok;}
+static bool layout_test(void){taskman_layout_t a,b,c,d;bool ok=taskman_layout_compute(160,40,0,0,&a)&&a.mode==TASKMAN_LAYOUT_WIDE&&a.visible_task_rows==30&&a.footer_rows==6&&taskman_layout_compute(90,25,0,0,&b)&&b.mode==TASKMAN_LAYOUT_COMPACT&&taskman_layout_compute(70,25,0,0,&c)&&c.mode==TASKMAN_LAYOUT_TOO_NARROW&&taskman_layout_compute(160,4,0,0,&d)&&d.mode==TASKMAN_LAYOUT_TOO_SHORT;serial_write_all(ok?"[TASKMANTEST][LAYOUT] PASS wide=1 compact=1 narrow=1 short=1\n":"[TASKMANTEST][LAYOUT] FAIL\n");return ok;}
 static bool sort_test(void){task_snapshot_t a[5];memset(a,0,sizeof(a));a[0].id=9;a[1].id=1;a[2].id=UINT64_MAX;a[3].id=5;a[4].id=2;taskman_sort_by_pid(a,5);bool ok=a[0].id==1&&a[1].id==2&&a[2].id==5&&a[3].id==9&&a[4].id==UINT64_MAX;serial_write_all(ok?"[TASKMANTEST][SORT] PASS cases=5\n":"[TASKMANTEST][SORT] FAIL\n");return ok;}
 static bool pagination_test(void){task_snapshot_t *a=kmalloc(257*sizeof(*a));if(!a)return false;for(uint32_t i=0;i<257;i++){memset(&a[i],0,sizeof(a[i]));a[i].id=i+1;}taskman_navigation_t n={0};taskman_navigation_reconcile(&n,a,257,20);bool ok=n.page_count==13&&n.selected_id==1;taskman_navigation_input(&n,input_event_special(KEY_SPECIAL_END),257,20);ok=ok&&n.page_index==12&&n.selected_index==256;taskman_navigation_input(&n,input_event_special(KEY_SPECIAL_HOME),257,20);ok=ok&&n.page_index==0&&n.selected_index==0;taskman_navigation_input(&n,input_event_special(KEY_SPECIAL_PAGE_DOWN),257,20);ok=ok&&n.page_index==1;taskman_navigation_input(&n,input_event_special(KEY_SPECIAL_PAGE_UP),257,20);ok=ok&&n.page_index==0;n.page_index=99;n.selected_index=999;taskman_navigation_reconcile(&n,a,1,20);ok=ok&&n.page_index==0&&n.selected_index==0;
 #ifdef HOBBYOS_TASKMAN_NEGATIVE_NO_PAGE_CLAMP
@@ -2085,8 +2181,57 @@ bool taskmantest_memory_checkpoint_end_for_test(void)
 #endif
 
 static bool churn(uint32_t rounds){task_snapshot_t a[3];taskman_navigation_t n={0};for(uint32_t r=0;r<rounds;r++){uint32_t count=(r%3)+1;for(uint32_t i=0;i<count;i++){memset(&a[i],0,sizeof(a[i]));a[i].id=r+i+1;}taskman_navigation_reconcile(&n,a,count,2);if(n.selected_index>=count)g_violations++;}g_churn_rounds+=rounds;serial_write_all(g_violations?"[TASKMANTEST][CHURN] FAIL rounds=":"[TASKMANTEST][CHURN] PASS rounds=");dec(rounds);serial_write_all(" page_clamps=");dec(n.clamps);serial_write_all(" violations=");dec(g_violations);serial_write_all("\n");return !g_violations;}
-static bool churn_start(uint32_t rounds){if(!rounds||__atomic_load_n(&g_live_churn.active,__ATOMIC_ACQUIRE))return false;memset(&g_live_churn,0,sizeof(g_live_churn));g_live_churn.rounds=rounds;__atomic_store_n(&g_live_churn.active,1,__ATOMIC_RELEASE);if(!thread_create_named_with_class_flags_handle(live_churn_worker,&g_live_churn,TASK_CLASS_NORMAL,"taskman-churn-ctl",TASK_FLAG_SYSTEM,&g_live_churn_handle)){g_live_churn.active=0;return false;}serial_write_all("[TASKMANTEST][CHURN_LIVE] START rounds=");dec(rounds);serial_write_all("\n");return true;}
-static bool churn_status(bool wait){if(wait){uint64_t timeout_ms=g_live_churn.rounds>1000?1200000ULL:120000ULL;uint64_t end=clock_monotonic_ns()+timeout_ms*1000000ULL;while(!__atomic_load_n(&g_live_churn.done,__ATOMIC_ACQUIRE)&&clock_monotonic_ns()<end)timer_sleep(10);}bool done=__atomic_load_n(&g_live_churn.done,__ATOMIC_ACQUIRE),ok=done&&g_live_churn.completed==g_live_churn.rounds&&!g_live_churn.violations&&g_live_churn.generation_changes;serial_write_all(ok?"[TASKMANTEST][CHURN_LIVE] PASS rounds=":"[TASKMANTEST][CHURN_LIVE] STATUS rounds=");dec(g_live_churn.rounds);serial_write_all(" completed=");dec(g_live_churn.completed);serial_write_all(" generation_changes=");dec(g_live_churn.generation_changes);serial_write_all(" violations=");dec(g_live_churn.violations);serial_write_all("\n");return wait?ok:true;}
+static bool churn_start(uint32_t rounds)
+{
+    if (!rounds || __atomic_load_n(&g_live_churn.active,__ATOMIC_ACQUIRE)) return false;
+    char line[96];
+    int n=ksnprintf(line,sizeof(line),"[TASKMANTEST][CHURN_LIVE] START rounds=%u\n",rounds);
+    if (n<=0 || (size_t)n>=sizeof(line)) return false;
+    memset(&g_live_churn,0,sizeof(g_live_churn));
+    g_live_churn.rounds=rounds;
+#ifdef SERIAL_CHURN_CONTROL
+    g_live_churn.serial = rounds == 512 && serial_console_churn_requested();
+#endif
+    __atomic_store_n(&g_live_churn.active,1,__ATOMIC_RELEASE);
+    if (!thread_create_named_with_class_flags_handle(live_churn_worker,&g_live_churn,
+            TASK_CLASS_NORMAL,"taskman-churn-ctl",TASK_FLAG_SYSTEM,&g_live_churn_handle)) {
+        __atomic_store_n(&g_live_churn.active,0,__ATOMIC_RELEASE);
+        return false;
+    }
+    serial_write_all(line);
+    return true;
+}
+
+#if defined(HOBBYOS_SERIAL_PLATFORM_CONTROL) && !defined(HOBBYOS_SCALING_PROBE)
+uint32_t taskmantest_churn_progress(void)
+{
+    return __atomic_load_n(&g_live_churn.completed, __ATOMIC_ACQUIRE);
+}
+#endif
+
+static bool churn_status(bool wait)
+{
+    if (wait) {
+        uint64_t timeout_ms=g_live_churn.rounds>1000 ? 1200000ULL : 120000ULL;
+        uint64_t end=clock_monotonic_ns()+timeout_ms*1000000ULL;
+        while (!__atomic_load_n(&g_live_churn.done,__ATOMIC_ACQUIRE) && clock_monotonic_ns()<end)
+            timer_sleep(10);
+    }
+    bool done=__atomic_load_n(&g_live_churn.done,__ATOMIC_ACQUIRE);
+    uint32_t completed=__atomic_load_n(&g_live_churn.completed,__ATOMIC_RELAXED);
+    uint64_t changes=__atomic_load_n(&g_live_churn.generation_changes,__ATOMIC_RELAXED);
+    uint64_t violations=__atomic_load_n(&g_live_churn.violations,__ATOMIC_RELAXED);
+    bool ok=done && completed==g_live_churn.rounds && !violations && changes;
+    char line[192];
+    int n=ksnprintf(line,sizeof(line),
+        "[TASKMANTEST][CHURN_LIVE] %s rounds=%u completed=%u generation_changes=%llu violations=%llu\n",
+        ok ? "PASS" : "STATUS",g_live_churn.rounds,completed,
+        (unsigned long long)changes,(unsigned long long)violations);
+    if (n<=0 || (size_t)n>=sizeof(line)) return false;
+    serial_write_all(line);
+    return wait ? ok : true;
+}
+
 static bool churn_stop(void){__atomic_store_n(&g_live_churn.stop,1,__ATOMIC_RELEASE);uint64_t end=clock_monotonic_ns()+5000000000ULL;while(!gone(g_live_churn_handle)&&clock_monotonic_ns()<end){scheduler_reap_zombies(0);timer_sleep(10);}bool ok=gone(g_live_churn_handle);memset(&g_live_churn,0,sizeof(g_live_churn));serial_write_all(ok?"[TASKMANTEST][CHURN_LIVE] STOPPED\n":"[TASKMANTEST][CHURN_LIVE] STOP_FAIL\n");return ok;}
 static bool zombie(void){task_snapshot_t z;memset(&z,0,sizeof(z));z.id=77;z.state=TASK_ZOMBIE;z.flags=TASK_FLAG_KILLABLE;z.kernel_mem_est_bytes=16384;bool ok=!strcmp(scheduler_task_kill_state_to_string(&z),"ZOMB")&&z.kernel_mem_est_bytes>0;serial_write_all(ok?"[TASKMANTEST][ZOMBIE] PASS state=ZOMBIE kill=ZOMB mem=16384 cpu=0.0\n":"[TASKMANTEST][ZOMBIE] FAIL\n");return ok;}
 static bool anchor_reset(void){console_clear(CONSOLE_COLOR_HOBBYOS_BLUE);serial_write_all("[TASKMANTEST][ANCHOR_RESET] PASS\n");return true;}
@@ -2611,11 +2756,373 @@ bool taskmantest_emit_stats_record_for_test(size_t record_capacity)
 #endif
 static bool all(void){return layout_test()&&model_test()&&sort_test()&&pagination_test()&&refresh_test()&&input_test()&&formatter_test()&&row_test()&&formatting_max()&&geometry_test(160,40)&&geometry_test(90,25)&&geometry_test(70,25)&&geometry_test(160,4)&&churn(10000)&&zombie()&&visual_all_test()&&check();}
 
+#ifdef HOBBYOS_SELFTEST
+/* The payload belongs to mem-grow even when mem-ctrl returns it. Only one
+ * transition is issued per two complete presentations. Each acknowledgement
+ * publishes the new payload to the UI before the next request. Semaphore
+ * waits do not allocate timer nodes in either measured task. */
+enum { LIVE_OWNER, LIVE_CONTROL, LIVE_LOAD, LIVE_UI, LIVE_COUNT };
+typedef struct
+{
+    task_handle_t task[LIVE_COUNT];
+    void *payload[2];
+    uint32_t cpu[2];
+    uint32_t request, complete, stop, failed;
+    uint64_t jobs, previous_jobs;
+    uint64_t start_ns, sample_ns, frames, fixed[2];
+    bool loaded, ready;
+} live_memory_t;
+
+static live_memory_t g_live_memory;
+static semaphore_t g_live_gate[2];
+static uint32_t g_live_reserved, g_live_active;
+
+static bool live_operation(unsigned actor, unsigned step)
+{
+    live_memory_t *p = &g_live_memory;
+    scheduler_cpu_pin_t pin;
+    if (!scheduler_cpu_pin(&pin)) return false;
+    uint32_t slot = pin.slot;
+    scheduler_cpu_unpin(&pin);
+    if (slot != (actor % g_cpu_count) ||
+        actor != (step == 3 ? LIVE_CONTROL : LIVE_OWNER)) return false;
+    p->cpu[actor] = slot;
+
+    unsigned i = (step - 1) & 1u;
+    size_t bytes = (64u * 1024u) << i;
+    if (step <= 2)
+    {
+        if (p->payload[i]) return false;
+        p->payload[i] = kmalloc(bytes);
+        if (!p->payload[i]) return false;
+        memset(p->payload[i], 0xa0u + i, bytes);
+        return true;
+    }
+    unsigned char *b = p->payload[i];
+    if (!b || b[0] != 0xa0u + i || b[bytes-1] != b[0] ||
+        !heap_test_free(b)) return false;
+    p->payload[i] = NULL;
+    return true;
+}
+
+static void live_worker(void *arg)
+{
+    live_memory_t *p = &g_live_memory;
+    unsigned actor = (unsigned)(uintptr_t)arg;
+    for (;;)
+    {
+        if (sem_wait_interruptible(&g_live_gate[actor]) != TASK_WAIT_RESULT_OK)
+            break;
+        if (__atomic_load_n(&p->stop, __ATOMIC_ACQUIRE)) return;
+        unsigned step = __atomic_load_n(&p->request, __ATOMIC_ACQUIRE);
+        if (!step || step > 4 ||
+            step != __atomic_load_n(&p->complete, __ATOMIC_ACQUIRE) + 1 ||
+            !live_operation(actor, step)) break;
+        __atomic_store_n(&p->complete, step, __ATOMIC_RELEASE);
+    }
+    __atomic_store_n(&p->failed, 1, __ATOMIC_RELEASE);
+}
+
+static void live_background(void *arg)
+{
+    (void)arg;
+    live_memory_t *p = &g_live_memory;
+    while (!__atomic_load_n(&p->stop, __ATOMIC_ACQUIRE))
+    {
+        for (unsigned i = 0; i < 64; i++)
+        {
+            size_t bytes = 64u << (i % 4u);
+            void *b = kmalloc(bytes);
+            if (b) memset(b, i, bytes);
+            if (!b || !heap_test_free(b))
+            {
+                __atomic_store_n(&p->failed, 1, __ATOMIC_RELEASE);
+                return;
+            }
+        }
+        __atomic_add_fetch(&p->jobs, 1, __ATOMIC_RELEASE);
+        timer_sleep(1);
+    }
+}
+
+void taskmantest_live_select(taskman_navigation_t *nav)
+{
+    if (!__atomic_load_n(&g_live_active, __ATOMIC_ACQUIRE) ||
+        g_live_memory.frames) return;
+    task_handle_t owner = g_live_memory.task[LIVE_OWNER];
+    nav->selected_id = owner.id;
+    nav->selected_generation = owner.lifecycle_generation;
+}
+
+static bool live_row(const taskman_model_t *m, const taskman_navigation_t *nav,
+                     unsigned actor, uint64_t bytes, uint64_t peak, int64_t delta,
+                     task_cpu_sample_t *sample, HeapTaskUsage *source)
+{
+    live_memory_t *p = &g_live_memory;
+    task_handle_t h = p->task[actor];
+    for (uint32_t i = nav->first_visible; i <= nav->last_visible && i < m->count; i++)
+    {
+        const task_snapshot_t *t = &m->tasks[i];
+        if (t->id != h.id || t->lifecycle_generation != h.lifecycle_generation)
+            continue;
+        if (actor == LIVE_OWNER && nav->selected_index != i) return false;
+        if (!p->frames) p->fixed[actor] = t->kernel_mem_est_bytes;
+        *sample = m->samples[i];
+        return p->fixed[actor] && p->fixed[actor] == t->kernel_mem_est_bytes &&
+            t->state != TASK_ZOMBIE && !t->exit_started &&
+            t->allowed_count == 1 && t->first_allowed_cpu == actor % g_cpu_count &&
+            sample->memory_valid && sample->live_bytes == bytes &&
+            sample->peak_bytes == peak && sample->delta_valid == (p->frames != 0) &&
+            sample->delta_bytes == delta &&
+            heap_task_usage(h.id, h.lifecycle_generation, source) &&
+            source->live_bytes == bytes && source->peak_bytes == peak;
+    }
+    return false;
+}
+
+static bool live_abort(const char *reason)
+{
+    char line[128];
+    int n = ksnprintf(line, sizeof(line),
+        "[TASKMANTEST][LIVE_ABORT] frames=%llu reason=%s\n",
+        (unsigned long long)g_live_memory.frames, reason);
+    if (n > 0 && (size_t)n < sizeof(line)) serial_write_all(line);
+    __atomic_store_n(&g_live_memory.failed, 1, __ATOMIC_RELEASE);
+    return true;
+}
+
+bool taskmantest_live_frame(const taskman_model_t *model,
+                            const taskman_navigation_t *nav,
+                            uint64_t frames, bool rendered)
+{
+    if (!__atomic_load_n(&g_live_active, __ATOMIC_ACQUIRE)) return false;
+    live_memory_t *p = &g_live_memory;
+    if (clock_monotonic_ns() - p->start_ns >= 45000000000ULL)
+        return live_abort("timeout");
+    if (!rendered || frames != p->frames + 1 || model->capture_stale ||
+        model->allocation_failed || model->truncated || model->count != model->total ||
+        model->sample_time_ns <= p->sample_ns) return live_abort("capture");
+
+    unsigned step = frames >= 9 ? 4 : (unsigned)(frames - 1) / 2;
+    uint64_t jobs = __atomic_load_n(&p->jobs, __ATOMIC_ACQUIRE);
+    if (__atomic_load_n(&p->failed, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&p->complete, __ATOMIC_ACQUIRE) != step ||
+        (p->loaded && p->frames && jobs <= p->previous_jobs))
+        return live_abort("worker");
+
+    static const uint64_t kib[] = {0, 64, 192, 128, 0};
+    uint64_t live = kib[step] * 1024;
+    uint64_t peak = kib[step < 2 ? step : 2] * 1024;
+    int64_t delta = frames > 1 && frames <= 9 && (frames & 1) ?
+        (int64_t)live - (int64_t)(kib[step - 1] * 1024) : 0;
+    task_cpu_sample_t owner, control;
+    HeapTaskUsage a, b;
+    if (!live_row(model, nav, LIVE_OWNER, live, peak, delta, &owner, &a))
+        return live_abort("owner");
+    if (!live_row(model, nav, LIVE_CONTROL, 0, 0, 0, &control, &b))
+        return live_abort("control");
+
+    p->previous_jobs = jobs;
+    p->sample_ns = model->sample_time_ns;
+    p->frames = frames;
+    char line[640];
+    int n = ksnprintf(line, sizeof(line),
+        "[TASKMANTEST][LIVE_FRAME] frame=%llu step=%u sample_ns=%llu"
+        " fixed=%llu live=%llu peak=%llu delta_valid=%u delta=%lld"
+        " source_live=%llu source_peak=%llu control_fixed=%llu"
+        " control_live=%llu control_peak=%llu control_source_live=%llu"
+        " control_source_peak=%llu jobs=%llu\n",
+        (unsigned long long)frames, step, (unsigned long long)p->sample_ns,
+        (unsigned long long)p->fixed[LIVE_OWNER],
+        (unsigned long long)owner.live_bytes, (unsigned long long)owner.peak_bytes,
+        (unsigned)owner.delta_valid, (long long)owner.delta_bytes,
+        (unsigned long long)a.live_bytes, (unsigned long long)a.peak_bytes,
+        (unsigned long long)p->fixed[LIVE_CONTROL],
+        (unsigned long long)control.live_bytes, (unsigned long long)control.peak_bytes,
+        (unsigned long long)b.live_bytes, (unsigned long long)b.peak_bytes,
+        (unsigned long long)jobs);
+    if (n <= 0 || (size_t)n >= sizeof(line)) return live_abort("format");
+    serial_write_all(line);
+
+    if (frames == 10)
+    {
+        p->ready = true;
+        serial_write_all("[TASKMANTEST][LIVE_READY] frames=10 key=ESC\n");
+#if defined(HOBBYOS_SERIAL_PLATFORM_CONTROL) && !defined(HOBBYOS_SCALING_PROBE)
+        serial_console_live_ready();
+#endif
+    }
+    else if (step < 4 && !(frames & 1))
+    {
+        /* Preserve a post-presentation interval for independent readback.
+         * This delay is outside both capture and drawing measurements. */
+        timer_sleep(250);
+        __atomic_store_n(&p->request, step + 1, __ATOMIC_RELEASE);
+        if (!sem_signal(&g_live_gate[step == 2 ? LIVE_CONTROL : LIVE_OWNER]))
+            return live_abort("signal");
+    }
+    return false;
+}
+
+static bool live_start_workers(bool loaded)
+{
+    live_memory_t *p = &g_live_memory;
+    p->loaded = loaded;
+    for (unsigned actor = LIVE_OWNER; actor <= LIVE_CONTROL; actor++)
+    {
+        cpu_topology_mask_t mask = {0};
+        if (!task_mask_add(&mask, actor % g_cpu_count)) return false;
+        task_create_options_t options = {
+            .name = actor == LIVE_OWNER ? "mem-grow" : "mem-ctrl",
+            .task_class = TASK_CLASS_NORMAL, .flags = TASK_FLAG_SYSTEM,
+            .affinity = &mask
+        };
+        if (!thread_create_ex_handle(live_worker, (void *)(uintptr_t)actor,
+                                     &options, &p->task[actor])) return false;
+    }
+    if (loaded && !thread_create_named_with_class_flags_handle(live_background, NULL,
+        TASK_CLASS_NORMAL, "mem-load", TASK_FLAG_SYSTEM, &p->task[LIVE_LOAD]))
+        return false;
+    return true;
+}
+
+static bool live_run_monitor(void)
+{
+    live_memory_t *p = &g_live_memory;
+    task_handle_t owner = p->task[LIVE_OWNER], control = p->task[LIVE_CONTROL];
+    char line[256];
+    int n = ksnprintf(line, sizeof(line),
+        "[TASKMANTEST][LIVE_BEGIN] load=%u refresh_ms=750 owner=%llu generation=%llu"
+        " control=%llu control_generation=%llu\n", (unsigned)p->loaded,
+        (unsigned long long)owner.id, (unsigned long long)owner.lifecycle_generation,
+        (unsigned long long)control.id, (unsigned long long)control.lifecycle_generation);
+    if (n <= 0 || (size_t)n >= sizeof(line)) return false;
+    serial_write_all(line);
+    console_clear(CONSOLE_COLOR_HOBBYOS_BLUE);
+
+    taskman_stats_t stats;
+    modal_ui_test_run_snapshot_t run = {0};
+    (void)modal_ui_test_last_run_snapshot(&run);
+    uint64_t generation = run.generation;
+    taskman_stats_snapshot(&stats);
+    uint64_t inputs = stats.inputs, sessions = stats.sessions;
+    uint64_t renders = stats.render_failures, stale = stats.stale_cells;
+    p->start_ns = clock_monotonic_ns();
+    __atomic_store_n(&g_live_active, 1, __ATOMIC_RELEASE);
+    char *args[] = {"taskman", "750"};
+    int result = cmd_taskman(2, args);
+    __atomic_store_n(&g_live_active, 0, __ATOMIC_RELEASE);
+
+    if (!modal_ui_test_last_run_snapshot(&run) || run.generation != generation + 1)
+        return false;
+    p->task[LIVE_UI] = run.worker;
+    taskman_stats_snapshot(&stats);
+    return result == 0 && p->ready && p->frames >= 10 &&
+        run.worker.id && run.worker.lifecycle_generation && run.cleanup_completed &&
+        run.worker_exit_reason == TASK_EXIT_NORMAL && run.status == MODAL_UI_RUN_OK &&
+        !modal_session_is_active() && taskman_test_controls_default() &&
+        stats.sessions == sessions + 1 && stats.inputs > inputs &&
+        stats.last_session_full_frames == p->frames && !stats.last_session_fallback_frames &&
+        !stats.last_session_clipped_writes && !stats.last_session_scroll_delta &&
+        stats.render_failures == renders && stats.stale_cells == stale &&
+        !stats.model_live && !stats.visual_workspace_live;
+}
+
+static bool live_stop_workers(unsigned *retired)
+{
+    live_memory_t *p = &g_live_memory;
+    __atomic_store_n(&p->stop, 1, __ATOMIC_RELEASE);
+    for (unsigned i = LIVE_OWNER; i <= LIVE_CONTROL; i++)
+        if (p->task[i].id && !sem_signal(&g_live_gate[i]))
+            __atomic_store_n(&p->failed, 1, __ATOMIC_RELEASE);
+    uint64_t start = clock_monotonic_ns();
+    do
+    {
+        scheduler_reap_zombies(0);
+        bool present = false;
+        unsigned count = 0;
+        for (unsigned i = 0; i < LIVE_COUNT; i++)
+            if (p->task[i].id)
+            {
+                if (!gone(p->task[i])) present = true;
+                else count++;
+            }
+        if (!present && scheduler_test_retirements_complete())
+        {
+            *retired = count;
+            return true;
+        }
+        timer_sleep(10);
+    } while (clock_monotonic_ns() - start < 30000000000ULL);
+    return false;
+}
+
+static bool live_command(bool loaded)
+{
+    if (!g_cpu_count || modal_session_is_active() || !taskman_test_controls_default() ||
+        __atomic_exchange_n(&g_live_reserved, 1, __ATOMIC_ACQ_REL))
+    {
+        serial_write_all("[TASKMANTEST][LIVE] FAIL reason=busy\n");
+        return false;
+    }
+    live_memory_t *p = &g_live_memory;
+    memset(p, 0, sizeof(*p));
+    sem_init(&g_live_gate[LIVE_OWNER], 0);
+    sem_init(&g_live_gate[LIVE_CONTROL], 0);
+    bool pass = live_start_workers(loaded) && live_run_monitor();
+    unsigned retired = 0;
+    if (!live_stop_workers(&retired))
+    {
+        /* An outstanding worker may still refer to the gates or payload.
+         * Keep the static reservation, never recycle its storage on timeout. */
+        serial_write_all("[TASKMANTEST][LIVE] FAIL reason=retirement\n");
+        return false;
+    }
+
+    for (unsigned i = 0; i < 2; i++)
+        if (p->payload[i])
+        {
+            pass = false;
+            kfree(p->payload[i]);
+        }
+    uint64_t jobs = __atomic_load_n(&p->jobs, __ATOMIC_ACQUIRE);
+    pass = pass && !__atomic_load_n(&p->failed, __ATOMIC_ACQUIRE) &&
+        retired == 3u + loaded && loaded == (jobs != 0) &&
+        __atomic_load_n(&p->complete, __ATOMIC_ACQUIRE) == 4;
+    char line[256];
+    int n = ksnprintf(line, sizeof(line),
+        "[TASKMANTEST][LIVE] %s load=%u frames=%llu owner_cpu=%u control_cpu=%u"
+        " jobs=%llu retired=%u free_inflight=0\n", pass ? "PASS" : "FAIL",
+        (unsigned)loaded, (unsigned long long)p->frames, p->cpu[LIVE_OWNER],
+        p->cpu[LIVE_CONTROL], (unsigned long long)jobs, retired);
+    __atomic_store_n(&g_live_reserved, 0, __ATOMIC_RELEASE);
+    if (n <= 0 || (size_t)n >= sizeof(line)) return false;
+    serial_write_all(line);
+    return pass;
+}
+#endif
+
 int cmd_taskmantest(int argc,char **argv)
 {
     if(argc<2)return 1;
     const char *c=argv[1];bool ok=false;
+#ifdef HOBBYOS_BACKGROUND_PROBE
+    if (!strcmp(c,"background")) return background_probe_command(argc, argv);
+#endif
+#ifdef HOBBYOS_SCALING_PROBE
+    if (!strcmp(c,"scale")) return scaling_probe_command(argc, argv);
+    if (!strcmp(c,"numa")) return numa_probe_command(argc, argv);
+    if (!strcmp(c,"migration")) return migration_probe_command(argc, argv);
+#endif
+#ifdef HOBBYOS_INPUT_TIMING
+    if (!strcmp(c,"timing")) return input_timing_command(argc, argv);
+#endif
     if(!strcmp(c,"anchor-reset")&&argc==2)ok=anchor_reset();
+#ifdef HOBBYOS_SELFTEST
+    else if(!strcmp(c,"cost") && argc==3) ok=taskman_cost_command(argv[2]);
+    else if(!strcmp(c,"live")&&(argc==2||(argc==3&&!strcmp(argv[2],"load"))))
+        ok=live_command(argc==3);
+#endif
     else if(!strcmp(c,"auto-exit-frames")&&argc==3)ok=auto_exit_arm(argv[2]);
     else if(!strcmp(c,"auto-session")&&argc==4)
         ok=auto_session_command(argv[2],argv[3]);

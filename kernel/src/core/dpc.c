@@ -20,6 +20,34 @@ static semaphore_t g_dpc_sem;
 static volatile uint8_t g_dpc_initialized;
 static volatile uint8_t g_dpc_worker_started;
 
+/* A worker can consume the job before its producer returns from sem_signal.
+ * Reserve both lifetimes in a single operation before allocation. The count
+ * is bounded by active calls and heap-backed jobs, well below bit 63. */
+#define DPC_CLOSED (UINT64_C(1) << 63)
+static uint64_t g_dpc_activity = DPC_CLOSED;
+_Static_assert(__atomic_always_lock_free(sizeof(g_dpc_activity), 0), "DPC admission must be atomic");
+
+void dpc_close_admission(void)
+{
+    __atomic_fetch_or(&g_dpc_activity, DPC_CLOSED, __ATOMIC_ACQ_REL);
+}
+
+bool dpc_drained(void)
+{
+    return __atomic_load_n(&g_dpc_activity, __ATOMIC_ACQUIRE) == DPC_CLOSED;
+}
+
+void dpc_reopen(void)
+{
+    if (__atomic_load_n(&g_dpc_initialized, __ATOMIC_ACQUIRE))
+        __atomic_fetch_and(&g_dpc_activity, ~DPC_CLOSED, __ATOMIC_ACQ_REL);
+}
+
+static void dpc_retire(unsigned references)
+{
+    __atomic_fetch_sub(&g_dpc_activity, references, __ATOMIC_RELEASE);
+}
+
 static void dpc_worker_thread(void *arg)
 {
     (void)arg;
@@ -56,6 +84,7 @@ static void dpc_worker_thread(void *arg)
                 job->func(job->ctx);
             }
             kfree(job);
+            dpc_retire(1);
         }
     }
 }
@@ -73,6 +102,7 @@ void dpc_init(void)
 
     __atomic_store_n(&g_dpc_initialized, created ? 1u : 0u,
                      __ATOMIC_RELEASE);
+    dpc_reopen();
 
     console_write_debug("[CORE] DPC subsystem initialized (Worker Mode).\n");
 }
@@ -88,12 +118,19 @@ bool dpc_runtime_snapshot(dpc_runtime_snapshot_t *out)
 
 int dpc_enqueue(dpc_callback_t func, void *ctx)
 {
-    if (!func)
+    if (!func || (__atomic_load_n(&g_dpc_activity, __ATOMIC_ACQUIRE) & DPC_CLOSED))
         return -1;
 
-    dpc_job_t *job = (dpc_job_t *)kmalloc(sizeof(dpc_job_t));
+    if (__atomic_fetch_add(&g_dpc_activity, 2, __ATOMIC_ACQ_REL) & DPC_CLOSED)
+    {
+        dpc_retire(2);
+        return -1;
+    }
+
+    dpc_job_t *job = (dpc_job_t *)kmalloc_shared(sizeof(dpc_job_t));
     if (!job)
     {
+        dpc_retire(2);
         return -1;
     }
 
@@ -106,6 +143,7 @@ int dpc_enqueue(dpc_callback_t func, void *ctx)
     spin_unlock_irqrestore(&g_dpc_lock, flags);
 
     sem_signal(&g_dpc_sem);
+    dpc_retire(1);
 
     return 0;
 }

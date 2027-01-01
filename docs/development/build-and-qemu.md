@@ -9,7 +9,7 @@ receipts retain their original source and build policy. See
 [the maintenance closure](../memory/maintenance-closure.md) for the revised
 scope and deferred validation.
 
-A interface canônica é o Makefile raiz. `make deps-check` inventaria separadamente toolchain do kernel, GNU-EFI/imagem e QEMU; use `SCOPE=kernel|image|qemu|all`. Em Debian/Ubuntu, os pacotes normalmente envolvidos são `build-essential`, `binutils`, `gnu-efi`, `mtools`, `qemu-system-x86`, `ovmf` e `python3`; o script apenas sugere, nunca instala.
+A interface canônica é o Makefile raiz. `make deps-check` inventaria separadamente toolchain do kernel, GNU-EFI/imagem e QEMU; use `SCOPE=kernel|image|qemu|all`. Os nomes comuns dos pacotes são `build-essential`, `binutils`, `gnu-efi`, `mtools`, `qemu-system-x86`, `ovmf` e `python3`; o script apenas sugere, nunca instala.
 
 ## Build
 

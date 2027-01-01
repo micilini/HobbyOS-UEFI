@@ -790,7 +790,7 @@ fair_source_manifest()
         scripts/test-timer-clockevent.sh \
         scripts/verify-timer-clockevent.py \
         docs/timer-clocksource-clockevent.md \
-        docs/test-reports/TIMER_CLOCKEVENT_CERTIFICATION.md \
+        docs/development/TIMER_CLOCKEVENT_CERTIFICATION.md \
         AGENTS.md README.md | LC_ALL=C sort -k2 >"$output"
 }
 
@@ -2625,7 +2625,7 @@ candidate_gate()
     mkdir -p "$candidate"
     cp hobbyos.img kernel.elf BOOTX64.EFI "$candidate/"
     cp docs/baremetal/LAPIC_CLOCKEVENT_OPERATOR_RUNBOOK.md "$candidate/"
-    cp docs/test-reports/TIMER_CLOCKEVENT_CERTIFICATION.md "$candidate/"
+    cp docs/development/TIMER_CLOCKEVENT_CERTIFICATION.md "$candidate/"
     cp docs/timer-clocksource-clockevent.md "$candidate/"
 
     payload_tmp=$(mktemp -d /tmp/hobbyos-lapic-clockevent.XXXXXX)
@@ -2901,8 +2901,8 @@ boot_to_shell_candidate_gate()
     mkdir -p "$candidate"
     cp hobbyos.img kernel.elf BOOTX64.EFI "$candidate/"
     cp docs/baremetal/LAPIC_CLOCKEVENT_OPERATOR_RUNBOOK.md "$candidate/"
-    cp docs/test-reports/BOOT_TO_SHELL_AUTONOMOUS_CLOSURE.md "$candidate/"
-    cp docs/test-reports/TIMER_CLOCKEVENT_CERTIFICATION.md "$candidate/"
+    cp docs/development/BOOT_TO_SHELL_AUTONOMOUS_CLOSURE.md "$candidate/"
+    cp docs/development/TIMER_CLOCKEVENT_CERTIFICATION.md "$candidate/"
     cp "$autonomous_artifact/cycles.tsv" "$autonomous_artifact/cycles.json" \
         "$autonomous_artifact/autonomous-verification.log" "$candidate/"
     (
@@ -3047,7 +3047,7 @@ with zipfile.ZipFile(target) as archive:
     names = archive.namelist()
     if not any(name.endswith("/.git/HEAD") for name in names):
         raise SystemExit("review ZIP missing .git")
-    if not any(name.endswith("/docs/test-reports/BOOT_TO_SHELL_AUTONOMOUS_CLOSURE.md")
+    if not any(name.endswith("/docs/development/BOOT_TO_SHELL_AUTONOMOUS_CLOSURE.md")
                for name in names):
         raise SystemExit("review ZIP missing closure report")
     if not any(name.endswith("/artifacts/baremetal/lapic-clockevent-candidate/hobbyos.img")

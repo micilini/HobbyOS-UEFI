@@ -24,7 +24,7 @@ def participants(facts,cpu_bytes,count):
 
 
 def decode(facts,cpu_bytes,count,locks,tasks):
-    E.require(facts['schema']==6 and facts['snapshot_schema']==5,'TASK_STATE_READBACK_LAYOUT_SCHEMA')
+    E.require(facts['schema']==6 and facts['snapshot_schema']==6,'TASK_STATE_READBACK_LAYOUT_SCHEMA')
     rows=participants(facts,cpu_bytes,count)
     E.require(len(locks)==facts['lock']['size'] and set(tasks)=={r['slot'] for r in rows},'TASK_STATE_READBACK_EXTENTS')
     scheduler_locked=lock_word.owned(R.number(locks,facts['lock']['word']),'TASK_STATE_READBACK_SCHEDULER_LOCK')

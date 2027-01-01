@@ -46,6 +46,7 @@ def check(binary, mode, available, global_pages, cached_pages):
         f'pmm_free={pages * 4096} pmm_used={(262144 - pages) * 4096} '
         'heap_total=4194304 heap_used=1048576 heap_free=3145728 heap_blocks=8 '
         f'heap_free_blocks=4 heap_largest_free=2097152 pmm_integrity={int(available)} heap_integrity=1\n'
+        '[NUMA_ALLOC][SUMMARY] schema=1 active=1 reason=0 nodes=2 cpus=4 metadata_bytes=128\n'
     )
     errors = []
     if run.returncode != int(not available):

@@ -20,6 +20,7 @@ typedef struct {
     cache_attribute_t cache;
     view_state_t state;
     mmio_origin_kind_t origin;
+    bool pinned;
 } owned_view_t;
 static owned_view_t g_views[OWNED_MAPPING_CAPACITY];
 static uint8_t g_window_bits[MAPPING_WINDOW_PAGES / 8];
@@ -162,6 +163,29 @@ static bool maintain(const mapping_range_t *range, uint64_t virtual_first,
         range->pages * PAGE_SIZE, generation, &conservative);
 }
 
+static bool terminal_byte(mmio_origin_kind_t kind)
+{
+    return kind == MMIO_ACPI_RESET || kind == MMIO_ACPI_SLEEP_CONTROL ||
+           kind == MMIO_ACPI_SLEEP_STATUS;
+}
+
+static bool terminal_word(mmio_origin_kind_t kind)
+{
+    return kind >= MMIO_PM1_CONTROL_A && kind <= MMIO_PM1_STATUS_B;
+}
+
+static bool terminal_conflict(const owned_view_t *other, mmio_origin_kind_t kind,
+                              uint64_t source, uint64_t physical, size_t bytes)
+{
+    bool current = terminal_byte(kind) || terminal_word(kind);
+    bool previous = terminal_byte(other->origin) || terminal_word(other->origin);
+    if (!current && !previous) return false;
+    /* Page sharing is restricted to disjoint registers of the same FADT. */
+    if (!current || !previous || kind == other->origin || source != other->source) return true;
+    uint64_t start = other->view.physical;
+    return physical >= start ? physical - start < other->view.bytes : start - physical < bytes;
+}
+
 static mapping_status_t acquire(uint64_t physical, size_t bytes, uint64_t attributes,
     cache_attribute_t cache, mmio_origin_kind_t origin, uint64_t source,
     bool firmware_history, mapping_view_t *out)
@@ -184,7 +208,8 @@ static mapping_status_t acquire(uint64_t physical, size_t bytes, uint64_t attrib
     for (unsigned i = 0; i < OWNED_MAPPING_CAPACITY; ++i) {
         if (g_views[i].state == VIEW_FREE) { if (slot == OWNED_MAPPING_CAPACITY) slot = i; continue; }
         if (overlap(range.first, range.pages * PAGE_SIZE, &g_views[i].range) &&
-            (cache != g_views[i].cache || g_views[i].state != VIEW_LIVE)) {
+            (cache != g_views[i].cache || g_views[i].state != VIEW_LIVE ||
+             terminal_conflict(&g_views[i], origin, source, physical, bytes))) {
             status = MAPPING_CONFLICT; break;
         }
     }
@@ -208,7 +233,7 @@ static mapping_status_t acquire(uint64_t physical, size_t bytes, uint64_t attrib
         g_views[slot] = (owned_view_t){
             .view = {{++g_generation, slot, 1}, (void *)(uintptr_t)(DEVICE_WINDOW_BASE + first * PAGE_SIZE + range.offset), physical, bytes},
             .range = range, .first_page = first, .flags = attributes, .source = source,
-            .cache = cache, .state = VIEW_PREPARING, .origin = origin};
+            .cache = cache, .state = VIEW_PREPARING, .origin = origin, .pinned = origin == MMIO_ACPI_RESET};
     }
     spin_unlock_irqrestore(&g_view_lock, locked);
     if (status != MAPPING_OK) { leave(saved); return status; }
@@ -264,13 +289,69 @@ mapping_status_t mmio_mapping_acquire(const mmio_origin_t *origin,
 {
     mapping_range_t range;
     uint64_t selection;
-    if (!origin || origin->kind < MMIO_FRAMEBUFFER || origin->kind > MMIO_PCI_BAR ||
+    if (!origin || origin->kind < MMIO_FRAMEBUFFER || origin->kind > MMIO_PM1_STATUS_B ||
+        (terminal_word(origin->kind) && (cache != CACHE_UNCACHEABLE ||
+            origin->bytes != 2 || (origin->physical & 1))) ||
+        (terminal_byte(origin->kind) && (cache != CACHE_UNCACHEABLE || origin->bytes != 1)) ||
         cache == CACHE_WRITE_BACK || !cache_attribute_encode(cpu_policy_get(), cache, CACHE_LEAF_4K, &selection) ||
         !mapping_range_checked(origin->physical, origin->bytes, &range) ||
         !physical_device_extent_allowed(range.first, range.pages * PAGE_SIZE)) return MAPPING_INVALID;
     if (!mmio_origin_valid(origin)) return MAPPING_INVALID;
     return acquire(origin->physical, origin->bytes, PAGE_PRESENT | PAGE_RW | selection,
                    cache, origin->kind, origin->source, false, out);
+}
+
+bool mmio_mapping_pin_pm1(const mapping_handle_t handles[4], unsigned mask)
+{
+    if (!handles || !mask || mask > 15u) return false;
+    irq_flags_t flags = spin_lock_irqsave(&g_view_lock);
+    uint64_t source = 0;
+    bool ok = true;
+    for (unsigned i = 0; ok && i < 4; ++i) {
+        if (!(mask & (1u << i))) continue;
+        mapping_handle_t h = handles[i];
+        if (h.domain != 1 || h.slot >= OWNED_MAPPING_CAPACITY) { ok = false; break; }
+        const owned_view_t *v = &g_views[h.slot];
+        ok = v->state == VIEW_LIVE && !v->pinned && v->source &&
+             (!source || source == v->source) && v->origin == MMIO_PM1_CONTROL_A + i &&
+             v->view.handle.generation == h.generation;
+        source = v->source;
+    }
+    if (ok)
+        for (unsigned i = 0; i < 4; ++i)
+            if (mask & (1u << i)) g_views[handles[i].slot].pinned = true;
+    spin_unlock_irqrestore(&g_view_lock, flags);
+    return ok;
+}
+
+bool mmio_mapping_pin_sleep_byte(mapping_handle_t handle, mmio_origin_kind_t kind)
+{
+    if (handle.domain != 1 || handle.slot >= OWNED_MAPPING_CAPACITY ||
+        (kind != MMIO_ACPI_SLEEP_CONTROL && kind != MMIO_ACPI_SLEEP_STATUS)) return false;
+    irq_flags_t flags = spin_lock_irqsave(&g_view_lock);
+    owned_view_t *v = &g_views[handle.slot];
+    bool ok = v->state == VIEW_LIVE && !v->pinned && v->origin == kind &&
+              v->view.handle.generation == handle.generation;
+    if (ok) v->pinned = true;
+    spin_unlock_irqrestore(&g_view_lock, flags);
+    return ok;
+}
+
+bool mmio_mapping_pin_sleep_pair(mapping_handle_t control, mapping_handle_t status)
+{
+    if (control.domain != 1 || status.domain != 1 ||
+        control.slot >= OWNED_MAPPING_CAPACITY || status.slot >= OWNED_MAPPING_CAPACITY)
+        return false;
+    irq_flags_t flags = spin_lock_irqsave(&g_view_lock);
+    owned_view_t *c = &g_views[control.slot], *s = &g_views[status.slot];
+    bool ok = c->state == VIEW_LIVE && s->state == VIEW_LIVE && !c->pinned && !s->pinned &&
+              c->view.handle.generation == control.generation &&
+              s->view.handle.generation == status.generation &&
+              c->origin == MMIO_ACPI_SLEEP_CONTROL && s->origin == MMIO_ACPI_SLEEP_STATUS &&
+              c->source == s->source && c->view.physical != s->view.physical;
+    if (ok) c->pinned = s->pinned = true;
+    spin_unlock_irqrestore(&g_view_lock, flags);
+    return ok;
 }
 
 #if defined(HOBBYOS_SELFTEST) && defined(HOBBYOS_FRAMEBUFFER_REFERENCE)
@@ -302,6 +383,8 @@ mapping_status_t owned_mapping_release(mapping_handle_t handle)
     if (view.view.handle.generation != handle.generation || view.state == VIEW_FREE)
         status = MAPPING_STALE;
     else if (view.state != VIEW_LIVE) status = MAPPING_QUARANTINED;
+    /* The terminal CPU cannot retake the mapping lock after peers park. */
+    else if (view.pinned) status = MAPPING_BUSY;
     else g_views[handle.slot].state = VIEW_RETIRED;
     spin_unlock_irqrestore(&g_view_lock, flags);
     if (status != MAPPING_OK) { leave(saved); return status; }

@@ -51,7 +51,7 @@ The largest heap-labelled enclosing estimate was 912,162 ns on CPU0. A
 separate CPU9 metadata bracket established a 57,102-ns minimum. These are
 different events; they cannot be added or substituted for one another.
 
-Linux timerlat and virtual irqsoff references used different quantities and
+The timerlat and virtual irqsoff references used different quantities and
 workloads. They do not establish a matching HobbyOS performance bound.
 
 ## Production and development roles

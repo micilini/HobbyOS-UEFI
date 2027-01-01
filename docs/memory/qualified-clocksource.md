@@ -46,8 +46,8 @@ CPU under exclusion. Pages remain reserved for the kernel lifetime, including
 failed or uncertain unregister: no allocator, task or stack owns them.
 
 Readers use at most four even/equal version attempts. They neither wait for a
-hypervisor writer nor spin on a guest writer. CPU pinning is the existing IRQ
-save boundary, not Linux's preemption-disable assumption. A one-attempt owner
+hypervisor writer nor spin on a guest writer. Saving IRQ state pins the
+reader to its CPU for the duration of the read. A one-attempt owner
 guard rejects a reader interrupting the same CPU's active read. Different CPUs
 use different page and history storage. Unknown CPU, invalid scale, unsupported
 flags, guest-stop indication, inconsistent version, overflow, backward/stalled
@@ -116,6 +116,37 @@ to admit the full rate-consistent interval. A 20-ms uncertain bracket and an
 over-limit rate still reject. No reference duration is subtracted or omitted
 from outer IRQ measurements. Neither failed candidate supplied timing success.
 
+### Selecting the next KVM reference
+
+A long interval can satisfy the running-rate comparison and consume almost
+all the uncertainty allowance at the following comparison. For a one-second
+period and 10,000 ppm, the nominal allowance is 10 ms. Split this budget
+equally between the two endpoints when choosing whether to refine a valid
+sample. This is a preference during acquisition. The entire interval must
+still meet the original integer rate test.
+
+On attempts one through three, an accepted running sample wider than 5 ms
+now emits `PVCLOCK_REFERENCE_REFINE` (6). The controller tries again
+against the same committed predecessor. The fourth attempt uses the usual
+rate verdict. The original uncertain (2), failure and suspension paths retain
+their meanings. Failed, invalid and out-of-rate samples cannot become
+refinements. No attempt changes the source, offset, deadline or retry ceiling.
+The raw maximum includes the discarded samples. Repeated interference can
+still leave insufficient evidence at this or the next check.
+
+For the current producer use `--kvm-reference-policy refine` in
+`scripts/verify-concurrency-baseline.py`. Use `legacy` only for identified
+pre-refinement evidence. Select the policy from the producer revision prior
+to reading the series. The existence of a retry cannot be inferred from
+missing rows. The reader recomputes the bounds and verifies attempt numbers,
+the unchanged predecessor and completion of every group.
+
+`scripts/test-clock-reference-window.py` exercises the real two-period
+controller. The optional `--historical-source` path replays the old failure.
+`scripts/test-clock-reference-reader.py` checks both evidence formats.
+The controlled guest comparison and scope of the original observation are
+documented in [platform validation](../platform/VALIDACAO.md).
+
 ## Units, publication and failure
 
 KVM interpolation uses the ABI's shift and multiply, rounded down to integer
@@ -154,20 +185,11 @@ successful provider boot never establishes complete IRQ timing acceptance.
 
 ## Conceptual sources
 
-The Linux v6.12 `kvmclock.c`, `pvclock.c`, `timekeeping.c` and `hpet.c` informed
-the separation of clock events and elapsed time, stable per-vCPU interpolation
-and reference checking. The independently written HobbyOS implementation does
-not adopt Linux's full clocksource framework, unbounded snapshot retry,
-watchdog forgiveness after a host pause, preemption-only pinning or allocator.
-The KVM shared layout, MSR and feature numbers are interface declarations.
+The review examined clock events, elapsed time, per-vCPU interpolation and
+reference checks in version 6.12. The KVM shared layout, MSRs and feature
+numbers describe the interface. The ABI declarations in `pvclock-abi.h`
+determine the CPUID leaf and feature mask. Short examples may omit details.
 
-- [KVM system-time ABI](https://docs.kernel.org/virt/kvm/x86/msr.html)
-- [Pinned ABI declarations](https://raw.githubusercontent.com/torvalds/linux/v6.12/arch/x86/include/asm/pvclock-abi.h)
-- [Pinned KVM clock integration](https://raw.githubusercontent.com/torvalds/linux/v6.12/arch/x86/kernel/kvmclock.c)
-- [Linux timekeeping responsibilities](https://docs.kernel.org/timers/timekeeping.html)
-- [Sequence counter constraints](https://docs.kernel.org/locking/seqlock.html)
-- [KVM timekeeping limitations](https://docs.kernel.org/virt/kvm/x86/timekeeping.html)
-
-The documentation's abbreviated numeric examples are not the oracle for the
-CPUID leaf or feature mask. The ABI declarations above resolve them. None of
-these references promises a universal 50 us host scheduling bound.
+HobbyOS uses a bounded snapshot retry, IRQ-based CPU pinning and its own
+page reservation. The clock checks still apply after a host pause. The
+interface sets no universal 50 µs bound on host scheduling.

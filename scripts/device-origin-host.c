@@ -6,6 +6,7 @@
 const cpu_policy_t *cpu_policy_get(void);
 #include "../kernel/src/memory/owned_mapping.c"
 #include "../kernel/src/memory/physical_translation.c"
+#include "../kernel/src/drivers/pci_ecam.c"
 #include "../kernel/src/memory/device_origin.c"
 #include "../kernel/src/memory/image_permissions.c"
 static unsigned effects, checks;
@@ -24,6 +25,22 @@ static unsigned sequence[32],sequence_count;
 static void operation(unsigned kind){++effects;if(sequence_count<32)sequence[sequence_count++]=kind;}
 #define C(x) do {++checks;assert(x);} while(0)
 const boot_physical_objects_t *physical_boot_objects(void){return &boot;}
+static AcpiTableEntry mcfg_link;
+unsigned acpi_inventory_count(void) { return 1; }
+const AcpiTableEntry *acpi_inventory_at(unsigned index) { return index ? NULL : &mcfg_link; }
+static void publish_mcfg(void)
+{
+    AcpiSdtHeader *h = &mcfg_storage.table.Header;
+    memcpy(h->signature, "MCFG", 4);
+    h->revision = 1;
+    h->checksum = 0;
+    uint8_t sum = 0;
+    for (unsigned i=0; i<h->length; ++i) sum += mcfg_storage.bytes[i];
+    h->checksum = (uint8_t)(0u-sum);
+    mcfg_link = (AcpiTableEntry){.index=0, .physical=0x60000, .length=h->length,
+        .revision=1, .signature="MCFG", .status=ACPI_TABLE_OK, .table=h};
+    pci_ecam_init();
+}
 const AcpiSdtHeader *acpi_retained_table(const char *s,uint64_t *p)
 {if(!memcmp(s,"HPET",4)){*p=0x50000;return &hpet.header;}
  if(!memcmp(s,"MCFG",4)){*p=0x60000;return (void *)&mcfg_storage.table;}return NULL;}
@@ -34,6 +51,17 @@ bool madt_ioapic_at(uint32_t i,madt_ioapic_t *out){(void)i;(void)out;return fals
 bool pci_discovered_xhci_extent(uint64_t s,uint64_t *p,uint64_t *b)
 {if(!pci_source||s!=pci_source)return false;*p=pci_base;*b=pci_bytes;return true;}
 bool acpi_wdat_discovered_extent(uint64_t s,uint64_t *p,uint64_t *b){(void)s;(void)p;(void)b;return false;}
+#ifndef HOBBYOS_RESET_MMIO_HOST
+bool power_reset_mmio_extent(uint64_t s,uint64_t *p,uint64_t *b){(void)s;(void)p;(void)b;return false;}
+#endif
+#ifndef HOBBYOS_PM1_MMIO_HOST
+bool power_pm1_extent(uint64_t s,unsigned i,uint64_t *p,uint64_t *b)
+{(void)s;(void)i;(void)p;(void)b;return false;}
+#endif
+#ifndef HOBBYOS_SLEEP_MMIO_HOST
+bool power_sleep_mmio_extent(uint64_t s,bool status,uint64_t *p,uint64_t *b)
+{(void)s;(void)status;(void)p;(void)b;return false;}
+#endif
 const cpu_policy_t *cpu_policy_get(void){return &policy;}
 bool cpu_request_mapping_context_allowed(void){return true;}
 cpu_cache_capability_t cpu_cache_common(void){return cache_capability;}
@@ -104,6 +132,7 @@ int main(void)
  McfgHeader *mcfg=&mcfg_storage.table;mcfg->Header.length=sizeof(*mcfg)+sizeof(McfgDeviceConfig);
  McfgDeviceConfig *ecam=(void *)(mcfg_storage.bytes+sizeof(*mcfg));
  ecam->BaseAddress=0xe0000000;ecam->StartBus=2;ecam->EndBus=7;
+ publish_mcfg();
  C(mmio_origin_resolve(MMIO_PCI_ECAM,0x60000+sizeof(*mcfg),&real));
  C(real.physical==0xe0200000&&real.bytes==6*1048576&&mmio_origin_valid(&real));
  bad=real;bad.bytes++;C(!mmio_origin_valid(&bad));bad=real;bad.source++;C(!mmio_origin_valid(&bad));

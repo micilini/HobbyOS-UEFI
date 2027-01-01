@@ -21,6 +21,22 @@ static task_observation_saved_t *find(task_observation_cut_t *cut, task_handle_t
     return NULL;
 }
 
+/* The registration order is normally increasing. On unordered input,
+ * sort the private index in place before the cut is published. */
+static void member_sift(task_observation_member_t *members, uint32_t count, uint32_t root)
+{
+    task_observation_member_t moving=members[root];
+    while (root<count/2u) {
+        uint32_t child=root*2u+1u;
+        if (child+1u<count && compare(members[child].handle,members[child+1u].handle)<0)
+            ++child;
+        if (compare(moving.handle,members[child].handle)>=0) break;
+        members[root]=members[child];
+        root=child;
+    }
+    members[root]=moving;
+}
+
 task_observation_status_t task_observation_cut_prepare(task_observation_cut_t *cut,
     const task_registry_reference_t *references, uint32_t count, uint64_t *out)
 {
@@ -37,20 +53,28 @@ task_observation_status_t task_observation_cut_prepare(task_observation_cut_t *c
         __atomic_store_n(&cut->busy,0,__ATOMIC_SEQ_CST);return status;
     }
     cut->count=count;
+    bool ordered=true;
     for (uint32_t i=0;i<count;++i) {
         task_handle_t handle=references[i].handle;
         if (!references[i].task || !handle.id || !handle.lifecycle_generation) {
             status=TASK_OBSERVE_INVALID;break;
         }
-        uint32_t position=i;
-        while (position && compare(handle,cut->members[position-1u].handle)<0) {
-            cut->members[position]=cut->members[position-1u];--position;
-        }
-        if (position && !compare(handle,cut->members[position-1u].handle)) {
-            status=TASK_OBSERVE_INVALID;break;
-        }
-        cut->members[position]=(task_observation_member_t){handle,i};
+        if (i && compare(cut->members[i-1u].handle,handle)>=0) ordered=false;
+        cut->members[i]=(task_observation_member_t){handle,i};
         cut->saved[i].ready=0;
+    }
+    if (!ordered && status==TASK_OBSERVE_OK) {
+        for (uint32_t i=count/2u;i;--i) member_sift(cut->members,count,i-1u);
+        for (uint32_t end=count;end>1u;--end) {
+            task_observation_member_t last=cut->members[end-1u];
+            cut->members[end-1u]=cut->members[0];
+            cut->members[0]=last;
+            member_sift(cut->members,end-1u,0);
+        }
+        for (uint32_t i=1;i<count;++i)
+            if (!compare(cut->members[i-1u].handle,cut->members[i].handle)) {
+                status=TASK_OBSERVE_INVALID;break;
+            }
     }
     if (status!=TASK_OBSERVE_OK) {
         __atomic_store_n(&cut->busy,0,__ATOMIC_SEQ_CST);return status;

@@ -20,9 +20,9 @@ smp_trampoline_entry:
     
     mov sp, 0x1000 
 
-    mov dx, 0x3F8
-    mov al, 'R'
-    out dx, al
+    /* The BSP owns serial output. Keep the original instruction offsets
+     * across the 16/32/64-bit transitions without touching a fixed UART. */
+    .fill 6, 1, 0x90
 
     wbinvd
 
@@ -61,9 +61,7 @@ trampoline_32:
     mov esp, ebp
     add esp, 0x1000
 
-    mov dx, 0x3F8
-    mov al, 'P'
-    out dx, al
+    .fill 7, 1, 0x90
 
     /* EBP remains the relocation base across each bootstrap CPUID. */
     pushfd
@@ -226,9 +224,7 @@ trampoline_64:
     mov fs, ax
     mov gs, ax
 
-    mov dx, 0x3F8
-    mov al, 'L'
-    out dx, al
+    .fill 7, 1, 0x90
 
     mov eax, dword ptr [rbp + (smp_trampoline_x2apic_flag - smp_trampoline_entry)]
     test eax, eax
@@ -265,21 +261,17 @@ hang:
     jmp hang
 
 .bad_stack:
-    mov dx, 0x3F8
-    mov al, 'S'     
-    out dx, al
+    /* CPU_BOOT_APPLIED was published as a full dword with zero high
+     * bytes. Publish the error in that same slot for the waiting BSP. */
+    mov byte ptr [rbp + (smp_trampoline_status - smp_trampoline_entry)], CPU_BOOT_BAD_PARAMETERS
     jmp hang
 
 .bad_entry:
-    mov dx, 0x3F8
-    mov al, 'Z'     
-    out dx, al
+    mov byte ptr [rbp + (smp_trampoline_status - smp_trampoline_entry)], CPU_BOOT_BAD_PARAMETERS
     jmp hang
 
 .bad_kernel_ptr:
-    mov dx, 0x3F8
-    mov al, 'K'
-    out dx, al
+    mov byte ptr [rbp + (smp_trampoline_status - smp_trampoline_entry)], CPU_BOOT_BAD_PARAMETERS
     jmp hang
 
 .align 16

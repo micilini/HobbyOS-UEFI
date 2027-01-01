@@ -23,7 +23,7 @@ workers complete, 242/264 cells qualified, 238 maxima reaching 50 us and
 a raw maximum of 53,491,907 ns. Tracing and SSD writes perturb this guest;
 this is diagnostic evidence, not a qualified timing series.
 
-Exact Ubuntu linux 7.0.0-14.14 source, boot frequency receipts, complete
+The host kernel 7.0.0-14.14 source, boot frequency records, complete
 ancestry and ioctl coverage establish unit TSC scaling and the retained
 offset. The general uninterrupted-residency adapter conservatively refused
 four maxima because host scheduling interrupted their enclosing windows.
@@ -87,8 +87,8 @@ interval. Integer bridge arithmetic has zero rounding error in this admitted
 same-CPU epoch; cross-CPU coherence, perfect hardware clocks and architectural
 VM transition timestamps are not inferred.
 
-The event reports interrupt information 0x800000ec. Exact installed
-linux-hwe-7.0 7.0.0-28.28~24.04.1 source defines 0xec as LOCAL_TIMER_VECTOR.
+The event reports interrupt information 0x800000ec. Host kernel source
+version `7.0.0-28.28~24.04.1` defines 0xec as LOCAL_TIMER_VECTOR.
 Both exit and following entry save RIP 0xffffffff820b7b6d. In diagnostic ELF
 SHA-256 86e5b72e8440d407ce3dbfb76e02de62d0c156b51c41cf8b2e6d251fd0f2ca3e,
 INT 0xff is at 0xffffffff820b7b6b, followed by MFENCE at the saved RIP and the
@@ -142,7 +142,7 @@ cycles. The 3,874-cycle complement is unassigned; no subtraction is applied.
 The original allowance is 45,576 cycles. The trace contains no switch of this
 TID over the enclosing local interval.
 
-The exact `linux-hwe-7.0 7.0.0-28.28~24.04.1` source maps valid interrupt vector
+The host kernel source for `7.0.0-28.28~24.04.1` maps valid interrupt vector
 0xec to LOCAL_TIMER_VECTOR. The recorded guest RIP is the LFENCE immediately
 after the outer timestamp at 0xffffffff820b3dfc. The event proves a timer-triggered
 VM exit and subsequent outside-guest interval; it does not isolate the timer
@@ -201,8 +201,8 @@ formatting occurs during the guest workload. Fixed byte/time bounds remain.
 The exact installed trace-cmd 3.2 source was inspected. Its record path can write
 `/proc/sys/kernel/ftrace_enabled` despite selecting a private instance, so that
 path was not invoked. The installed raw-reader library provides the necessary
-mechanism without those global writes. Linux source was not copied into the
-HobbyOS runtime. Host-only load and native CLI decoding controls precede the
+mechanism without those global writes. The host recorder runs separately
+from HobbyOS. Host-only load and native CLI decoding controls precede the
 finite VM population. All failures remain in the external delivery.
 
 ## Local bridge and its limits
@@ -214,7 +214,7 @@ VMCS offset writes are present before calibration and all later writes are
 checked; this adapter rejects changes during the consumed epoch. Full raw events
 and their captured format/header ABI are consumed, not only PASS summaries.
 
-The exact Linux 7.0.0-28 Ubuntu source ties constant-TSC initialization to native
+The host kernel 7.0.0-28 source ties constant-TSC initialization to native
 `tsc_khz`. QEMU explicitly requests 2,611,200 kHz for each vCPU. A read-only
 four-byte kernel scalar, boot frequency, configuration and source constraints
 prove that native rate; non-native or unproven requests remain rejected. The
@@ -232,9 +232,10 @@ not imply a zero-error cross-CPU clock. The unit-scale/offset subtraction has
 zero integer arithmetic error in this admitted local domain; hardware clock
 perfection and tracepoint-to-transition error are not inferred.
 
-Linux `arch/x86/kvm/vmx/vmx.c:7633` records entry before the hardware enter/exit
-call at line 7699; line 7743 records exit afterward. Fast-path reentry follows
-that exit trace, so it does not justify omitting exits. Exit-to-entry tracepoint
+The host VMX implementation in `arch/x86/kvm/vmx/vmx.c` records entry at
+line 7633 before the hardware call at line 7699. Line 7743 records exit
+afterward. Fast-path reentry follows the exit trace. The analysis therefore
+includes those exits. Exit-to-entry tracepoint
 pairs delimit conservative outside-guest subsets. Entry-to-exit pairs enclose
 both the guest and transition-side code; they do not measure pure guest cycles.
 No whole-pair or unobserved interval is charged to a guest instruction.
@@ -336,9 +337,10 @@ final closure. Subsequent implementation is not authorized.
 ## Facts established before capture
 
 Read-only inspection observed UID 0, twelve schedulable host CPUs, sufficient
-quota/cpuset capacity for eight vCPUs, and no lockdown restriction. The host is
-Ubuntu `7.0.0-28-generic`, source package `linux-hwe-7.0 7.0.0-28.28~24.04.1`;
-QEMU is `1:8.2.2+ds-0ubuntu1.16`. Package verification reported no modified files.
+quota/cpuset capacity for eight vCPUs, and no lockdown restriction. The host
+ran kernel `7.0.0-28-generic` from source version `7.0.0-28.28~24.04.1` and
+QEMU 8.2.2. Package verification found no modified files. The retained package
+records identify the exact distribution builds.
 The exact-version source archives and distribution patches were checked against
 their DSC SHA-256 values. Selected source files were reconstructed with the
 applicable patches. These are version-bound source inspections, not rebuilt
@@ -436,9 +438,7 @@ scope distinguish available bytes from local-only history. A new delivery under
 commit separately from the frozen executable. No production rebuild or repeated
 functional campaign is required by these changes.
 
-Primary version references: [Ubuntu kernel source package](https://launchpad.net/ubuntu/+source/linux-hwe-7.0/7.0.0-28.28~24.04.1),
-[Ubuntu QEMU source package](https://launchpad.net/ubuntu/+source/qemu/1:8.2.2+ds-0ubuntu1.16).
-Conceptual references: [KVM timekeeping](https://docs.kernel.org/virt/kvm/x86/timekeeping.html),
-[ftrace](https://docs.kernel.org/trace/ftrace.html),
-[OSNOISE](https://docs.kernel.org/trace/osnoise-tracer.html).
-None of these documents proves interference in the retained boots.
+The source review used the host kernel and QEMU package versions recorded
+above. The KVM timekeeping, ftrace and OSNOISE manuals explain the tracing
+mechanisms. Only observations from the retained boots can establish actual
+interference.

@@ -139,7 +139,8 @@ def verify(args: argparse.Namespace) -> int:
         "smpstress_yield_one": re.search(r"uint32_t\s+yield_ms\s*=\s*1\s*;", smpstress)
         is not None,
         "smpstress_sleeps": "timer_sleep(c->yield_ms);" in smpstress,
-        "timer_node_allocated": "kmalloc(sizeof(*node))" in timers,
+        "timer_node_allocated": any(call in timers for call in
+                                    ("kmalloc(sizeof(*node))", "kmalloc_shared(sizeof(*node))")),
         "timer_node_fields": all(
             marker in timers
             for marker in (

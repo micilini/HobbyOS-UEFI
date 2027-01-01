@@ -83,8 +83,7 @@ passes individual bytes to a blocking character-write function. Its distribution
 build need not be byte-identical to that upstream source. Removing millions of
 these test output operations from the measured workload tests a demonstrated
 dependency; it does not assign every historic HPET/return spike to logging.
-[KVM timekeeping documentation](https://docs.kernel.org/virt/kvm/x86/timekeeping.html)
-also distinguishes guest IRQ masking from host execution scheduling. No host
+KVM can schedule a guest out even when guest interrupts are masked. No host
 time is subtracted. The two new conditions are diagnostic, not retrospective
 timing successes. All original frequency, observer, maximum, coverage and
 strict whole-window acceptance predicates remain mandatory.

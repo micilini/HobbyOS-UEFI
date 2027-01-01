@@ -154,8 +154,8 @@ package_results() {
     scripts/run-lapic-kvm-clean-host.sh \
     scripts/launch-lapic-kvm-auto-clean.sh \
     scripts/run-lapic-kvm-auto-clean-worker.sh \
-    docs/taskman-v1/reports/TMV1-CL-11-FIX13-manual-run-instructions.md \
-    docs/taskman-v1/reports/TMV1-CL-11-FIX14-auto-clean-instructions.md \
+    docs/taskman-v1/TMV1-CL-11-FIX13-manual-run-instructions.md \
+    docs/taskman-v1/TMV1-CL-11-FIX14-auto-clean-instructions.md \
     AGENTS.md; do
     [[ -f $path ]] && files+=("$path")
   done

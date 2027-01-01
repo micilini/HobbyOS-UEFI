@@ -772,7 +772,7 @@ static int test_check(void)
     input_router_diagnostics_t d={0}; input_queue_validation_t kv={0}; input_queue_stats_t ks={0};
     uint64_t violations = 0;
     bool snapshots_ok = input_router_diagnostics_snapshot(&d);
-    uint64_t expected_dispatch=d.dispatched+d.invalid+d.default_drops+d.modal_drops;
+    uint64_t expected_dispatch=d.dispatched+d.invalid+d.stale_sources+d.default_drops+d.modal_drops;
     uint64_t route_mismatch=snapshots_ok&&d.dispatch_sequence==expected_dispatch?0:1;
     uint64_t phantom=d.default_queue.phantom_empty_wakes+d.modal_queue.phantom_empty_wakes;
     bool modal_shell_ok=(d.state == INPUT_ROUTE_DEFAULT && !modal_session_is_active() && !shell_is_input_paused_for_modal_ui()) ||

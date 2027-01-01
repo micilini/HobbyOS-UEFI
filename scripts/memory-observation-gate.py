@@ -176,7 +176,7 @@ def static_invariants():
     diagnostics = [p for p in (ROOT / 'kernel/src/memory').glob('*') if p.name.startswith(('page_table_decode', 'memory_observ', 'paging_inspect')) and p.suffix in ('.c', '.h')]
     diagnostics += list((ROOT / 'kernel/src/cpu').glob('cpu_control_snapshot.[ch]'))
     diagnostics += list((ROOT / 'kernel/src/shell/commands').glob('cmd_memory_observation.[ch]'))
-    forbidden = re.compile(r'\b(paging_map|paging_load_map|invlpg|wbinvd|invd|wrmsr|cpu_write_msr|pmm_alloc|kmalloc|kfree)\b')
+    forbidden = re.compile(r'\b(paging_map|paging_load_map|invlpg|wbinvd|invd|wrmsr|cpu_write_msr|pmm_alloc|kmalloc(?:_shared|_aligned)?|kfree)\b')
     for path in diagnostics:
         src = re.sub(r'/\*.*?\*/|//[^\n]*', '', path.read_text(), flags=re.S)
         if forbidden.search(src): raise ValueError('diagnostic mutation API: ' + str(path))

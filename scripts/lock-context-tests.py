@@ -37,7 +37,7 @@ def verify(directory):
 def run(directory):
     directory = Path(directory).resolve()
     directory.mkdir(parents=True, exist_ok=False)
-    inputs = ['kernel/src/core/lock_validator.c', 'scripts/tests/lock_context_identity_test.c',
+    inputs = ['kernel/src/core/lock_validator.c', 'scripts/lock_context_identity_test.c',
               'scripts/lock-context-tests.py']
     inputs += [p.relative_to(E.ROOT).as_posix() for p in (E.ROOT/'kernel/src').rglob('*.h')]
     hashes = {p: E.sha(E.ROOT/p) for p in inputs}

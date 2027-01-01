@@ -10,6 +10,10 @@ from tlb_current import functions
 STACK_SEAL='if (!kernel_stack_close_bootstrap()) kpanic("Stack preparation is not sealed before AP startup");'
 STACK_RUNTIME='if (!kernel_stack_runtime_enable()) kpanic("Stack runtime admission precedes CPU IRQ readiness");'
 
+BOUND_REAPER = 'start_probe_service(reaper_thread_entry, "reaper", TASK_CLASS_NORMAL, 1);'
+PROBE_START = "#ifdef HOBBYOS_BACKGROUND_PROBE\n" + BOUND_REAPER + "\n#endif"
+
+
 def guarded_stacks():
     return os.environ.get('HOBBYOS_VALIDATION_CONTRACT')=='guarded-kernel-stacks'
 
@@ -33,6 +37,28 @@ def validate(source):
         runtime_ready_mark_pci_scan_complete();
         __atomic_store_n(&g_device_initialization_complete, 1, __ATOMIC_RELEASE);
     }'''
+    if guarded_stacks():
+        worker = worker.replace('console_begin_batch(); pci_init(); console_end_batch();', '''
+            if (!device_registry_add(DEVICE_IRQ_RUNTIME_ID) ||
+                !device_registry_begin(DEVICE_IRQ_RUNTIME_ID) ||
+                !device_registry_finish(DEVICE_IRQ_RUNTIME_ID,
+                    irq_bootstrap_state() == IRQ_BOOTSTRAP_CLOCKEVENT_ACTIVE))
+                kpanic("IRQ provider registration failed");
+            acpi_board_discover();
+            boot_error_discover();
+            report_boot_error();
+            console_begin_batch(); pci_init(); console_end_batch();
+            if (!device_registry_frozen())
+                kpanic("Device registry publication failed");
+            power_reset_mmio_init();
+            power_sleep_mmio_init();
+            power_pm1_init();
+            acpi_board_report(false);''')
+        E.require(source.count('power_reset_mmio_init();') == 1, 'reset MMIO preparation count')
+        E.require(source.count('power_pm1_init();') == 1, 'PM1 preparation count')
+        E.require(source.count('power_sleep_mmio_init();') == 1, 'sleep MMIO preparation count')
+        E.require(source.count('boot_error_discover();') == 1, 'boot error discovery count')
+        E.require(source.count('acpi_board_discover();') == 1, 'multiple platform discoveries')
     E.require(compact(bodies.get('initialize_runtime_devices', '')) == compact(worker),
               'device worker ordering/body')
     E.require(source.count('pci_init();') == 1, 'PCI initialization outside owned worker')
@@ -63,7 +89,11 @@ def validate(source):
         tail=tail.replace('__asm__ volatile("hlt"',
                           'boot_activity_at(now / UINT64_C(1000000)); __asm__ volatile("hlt"')
         mapping='if (!cpu_request_mapping_enable()) kpanic("Device mapping admission precedes CPU IRQ readiness");'
-        tail=tail.replace(mapping,mapping+'\n'+STACK_RUNTIME)
+        tail=tail.replace(mapping,mapping+'\n'+STACK_RUNTIME+'\n'+PROBE_START)
+        E.require(boot.count(BOUND_REAPER) == 1, 'probe reaper admission count')
+        E.require(boot.count('power_legacy_reset_init(boot_info);') == 1 and
+                  boot.index('power_legacy_reset_init(boot_info);') <
+                  boot.index('owned_mapping_close_bootstrap();'), 'legacy reset mapping order')
         E.require(boot.count(STACK_SEAL)==boot.count(STACK_RUNTIME)==1 and
             boot.index('owned_mapping_close_bootstrap();')<boot.index(STACK_SEAL)<
             boot.index('kernel_tlb_close_bootstrap();')<boot.index('smp_boot_aps();')<
@@ -88,6 +118,17 @@ def fixtures(source):
         ('duplicate-inline-PCI', source.replace('    kinit_progress("CORE_COMPLETE");', '    pci_init();\n    kinit_progress("CORE_COMPLETE");'))]
     if guarded_stacks():
         cases += [
+            ('no-irq-provider', source.replace('!device_registry_add(DEVICE_IRQ_RUNTIME_ID)', '0')),
+            ('unconditional-irq', source.replace('irq_bootstrap_state() == IRQ_BOOTSTRAP_CLOCKEVENT_ACTIVE', 'true')),
+            ('duplicate-board-scan', source.replace('    pci_init();', '    acpi_board_discover();\n    pci_init();')),
+            ('no-boot-error', source.replace('boot_error_discover();', '')),
+            ('early-boot-error', source.replace('boot_error_discover();', '').replace(
+                'acpi_board_discover();', 'boot_error_discover(); acpi_board_discover();')),
+            ('lost-boot-report', source.replace('report_boot_error();','')),
+            ('missing-reservations', source.replace('acpi_board_discover();', '')),
+            ('read-before-publication', source.replace('acpi_board_report(false);', '').replace(
+                '    pci_init();', '    acpi_board_report(false);\n    pci_init();')),
+            ('missing-publication-check', source.replace('if (!device_registry_frozen())','if (0)')),
             ('spin-instead-of-halt',source.replace('__asm__ volatile("hlt" ::: "memory");','')),
             ('missing-display-service',source.replace('boot_activity_at(now / UINT64_C(1000000));','')),
             ('restarted-device-deadline',source.replace('if (now >= device_deadline)',
@@ -96,6 +137,12 @@ def fixtures(source):
             ('stack-seal-after-AP-launch',source.replace(STACK_SEAL,'').replace('smp_boot_aps();','smp_boot_aps();\n'+STACK_SEAL)),
             ('stack-runtime-before-IF',source.replace(STACK_RUNTIME,'').replace('irq_enable();',STACK_RUNTIME+'\nirq_enable();')),
             ('stack-worker-before-seal',source.replace('kernel_tlb_runtime_init()','0').replace(STACK_SEAL,'kernel_tlb_runtime_init();\n'+STACK_SEAL)),
+            ('probe-reaper-wrong-cpu',source.replace(BOUND_REAPER, BOUND_REAPER.replace('1);','0);'))),
+            ('probe-reaper-unconditional', source.replace(
+                '#ifdef HOBBYOS_BACKGROUND_PROBE\n    /* Remote placement', '#if 1\n    /* Remote placement')),
+            ('probe-reaper-missing',source.replace(BOUND_REAPER,'')),
+            ('probe-reaper-before-stack',source.replace(BOUND_REAPER,'').replace(
+                STACK_RUNTIME, BOUND_REAPER + '\n' + STACK_RUNTIME)),
             ('stack-runtime-not-enabled',source.replace(STACK_RUNTIME,''))]
     outcomes = []
     for name, changed in cases:

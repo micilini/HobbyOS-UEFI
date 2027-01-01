@@ -100,7 +100,6 @@ void irq_stats_dump(void)
 
     uint64_t timer_cnt;
     uint64_t kbd_cnt;
-    uint64_t xhci_cnt;
     uint64_t spurious_cnt;
 
     total = irq_stats_sum_total();
@@ -110,7 +109,6 @@ void irq_stats_dump(void)
     timer_cnt = irq_stats_sum_vector(INT_VECTOR_HPET_TIMER) +
                 irq_stats_sum_vector(INT_VECTOR_LAPIC_TIMER);
     kbd_cnt = irq_stats_sum_vector(INT_VECTOR_KEYBOARD);
-    xhci_cnt = irq_stats_sum_vector(INT_VECTOR_XHCI);
     spurious_cnt = irq_stats_sum_vector(0xFF);
 
     console_set_color(CONSOLE_COLOR_YELLOW, CONSOLE_COLOR_HOBBYOS_BLUE);
@@ -137,11 +135,16 @@ void irq_stats_dump(void)
     console_print_dec((uint64_t)kbd_cnt);
     console_write("\n");
 
-    console_write("XHCI     (0x");
-    console_print_hex((uint64_t)INT_VECTOR_XHCI);
-    console_write("): ");
-    console_print_dec((uint64_t)xhci_cnt);
-    console_write("\n");
+    for (unsigned hc = 0; hc < XHCI_CONTROLLER_LIMIT; ++hc) {
+        uint8_t vector = INT_VECTOR_XHCI + hc;
+        console_write("XHCI ");
+        console_print_dec(hc);
+        console_write("   (0x");
+        console_print_hex(vector);
+        console_write("): ");
+        console_print_dec(irq_stats_sum_vector(vector));
+        console_write("\n");
+    }
 
     console_write("Spurious (0xFF): ");
     console_print_dec((uint64_t)spurious_cnt);

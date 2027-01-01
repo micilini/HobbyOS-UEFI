@@ -44,19 +44,19 @@ inside the intervals that scheduler/KVM tracepoints cannot explain. This
 continuation tests only its host userspace transport and native decoding.
 It does not substitute a new guest clock or repeat any closed VM population.
 
-The actual host is still Ubuntu `7.0.0-28-generic`, boot
+The host still runs kernel `7.0.0-28-generic`, boot
 `dfd41302-6f8b-4f1f-9f72-845fb563ead8`. Its Intel PT PMU supports CYC, MTC and
 TSC packets. Guest vPMU is disabled; that fact does not make host PT unavailable.
 No affinity, quota, governor, module, scheduler, boot or global tracing setting
 was changed. The existing host isolation remains unchanged.
 
 The installed `perf` wrapper had no executable for this kernel. The exact
-Ubuntu tools package `7.0.0-28.28~24.04.1` and its LLVM19 dependency were
+host tools package `7.0.0-28.28~24.04.1` and its LLVM19 dependency were
 downloaded and extracted under the task's ignored work directory, without
 installing packages. The native executable reports `perf version 7.0.12`.
 The initial missing-library condition has an offline reproducer; its original
 attempt timestamp was not recorded. Six selected source files
-were reconstructed from the original Ubuntu source archive and diff; none
+were reconstructed from the original host source archive and diff. None
 of these six has a selected patch. An initially requested absent header is
 recorded as a source-selection failure, not silently invented.
 
@@ -129,7 +129,6 @@ with the maintainer. Production, cache history, synchronous release, quarantine,
 the prior functional matrix and all original candidates remain unchanged.
 No later roadmap implementation or push occurred.
 
-Primary reference: Linux v7.0
-[perf Intel PT documentation](https://raw.githubusercontent.com/torvalds/linux/v7.0/tools/perf/Documentation/perf-intel-pt.txt).
-The delivered source receipt identifies the exact Ubuntu source used to inspect
-the actual tool and vDSO behavior. Documentation is not evidence of guest causality.
+The review used the Intel PT documentation for `perf` version 7.0. The
+source receipt identifies the exact host sources inspected for tool and vDSO
+behavior. Documentation alone cannot establish what caused a guest delay.

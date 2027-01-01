@@ -8,18 +8,24 @@ import re
 import tempfile
 import memory_evidence as E
 import per_cpu_evidence as V
+import cpu_topology_readback
 import task_state_codegen
+import task_state_readback
 
 
 def run(elf=None):
     reader = V.module('assert-qemu')
     verifier = V.module('verify-assert-list-evidence')
     facts = task_state_codegen.layout(False)
+    topology = cpu_topology_readback.layout()
+    assert topology['maximum_cpus'] == facts['maximum_cpus'] == 2048
+    assert topology['madt']['apic_id'] == [4, 4]
+    assert topology['madt']['size'] == reader.TOPOLOGY_CPU_BYTES
     symbols = {
         'g_assertion_test_state': dict(address=0x100000),
         'g_assertion_test_fixture': dict(address=0x200000, size=96),
         'g_scheduler_cpus': dict(address=0x300000, size=facts['cpu']['size'] * facts['maximum_cpus']),
-        'g_cpus': dict(address=0x400000, size=32 * 48),
+        'g_cpus': dict(address=0x400000, size=cpu_topology_readback.sizes(topology)['g_cpus']),
     }
     expected = dict(schema=1, layout=facts, elf_sha256='synthetic-command-control',
                     build_input_sha256=E.identity(E.manifest()),
@@ -60,6 +66,8 @@ def run(elf=None):
                   task + facts['task']['id'][0]: 71,
                   task + facts['task']['lifecycle_generation'][0]: 103}
         for lines in commands.values():
+            assert lines.count(f"set $sched_stride = {facts['cpu']['size']}") == 1
+            assert lines.count(f"set $topology_stride = {topology['madt']['size']}") == 1
             current = next(line for line in lines if line.startswith('set $current = '))
             offset = int(re.search(r'\$sched_stride \+ ([0-9]+)\)', current)[1])
             pointer = memory[cpu + offset]
@@ -87,19 +95,22 @@ def run(elf=None):
                     f"$current + {facts['task']['lifecycle_generation'][0]})", '$current + 0)'))
             reject('stale-lifecycle-' + name, stale_identity, 'OBSERVER_TASK_READ_MISMATCH')
         reject('missing-context-script', lambda: (directory / 'gdb-context-observer.cmd').unlink(), 'MISSING_FILE')
-    mismatched = copy.deepcopy(symbols)
-    mismatched['g_scheduler_cpus']['size'] -= 8
-    try: reader.observer_offsets(mismatched, facts)
-    except ValueError as error:
-        assert str(error) == 'ASSERT_OBSERVER_LAYOUT_EXTENT'
-        negatives.append(dict(name='wrong-array-extent', rejection=str(error)))
-    else: raise AssertionError('Accepted wrong CPU array extent')
+    for name, symbol in (('wrong-array-extent', 'g_scheduler_cpus'),
+                         ('wrong-topology-extent', 'g_cpus')):
+        mismatched = copy.deepcopy(symbols)
+        mismatched[symbol]['size'] -= 8
+        try: reader.observer_offsets(mismatched, facts)
+        except ValueError as error:
+            assert str(error) == 'ASSERT_OBSERVER_LAYOUT_EXTENT'
+            negatives.append(dict(name=name, rejection=str(error)))
+        else: raise AssertionError('Accepted wrong CPU array extent')
     # Keep the historical controls and cover both sides of the compiled versions.
-    assert (facts['schema'], facts['snapshot_schema']) == (6, 5)
+    assert (facts['schema'], facts['snapshot_schema']) == (6, 6)
     for name, field, value in (('stale-schema', 'schema', 4),
                                ('previous-schema', 'schema', facts['schema'] - 1),
                                ('unknown-schema', 'schema', facts['schema'] + 1),
                                ('wrong-snapshot-schema', 'snapshot_schema', 3),
+                               ('older-snapshot-schema', 'snapshot_schema', 4),
                                ('previous-snapshot-schema', 'snapshot_schema', facts['snapshot_schema'] - 1),
                                ('unknown-snapshot-schema', 'snapshot_schema', facts['snapshot_schema'] + 1)):
         bad = copy.deepcopy(facts)
@@ -109,8 +120,20 @@ def run(elf=None):
             assert str(error) == 'ASSERT_OBSERVER_LAYOUT_EXTENT'
             negatives.append(dict(name=name, rejection=str(error)))
         else: raise AssertionError('Accepted wrong observer schema: ' + name)
-    historical = reader.observer_offsets(symbols)
+        try: task_state_readback.decode(bad, b'', 0, b'', {})
+        except ValueError as error:
+            assert str(error) == 'TASK_STATE_READBACK_LAYOUT_SCHEMA'
+            negatives.append(dict(name='readback-' + name, rejection=str(error)))
+        else: raise AssertionError('Accepted wrong readback schema: ' + name)
+    legacy = copy.deepcopy(symbols)
+    legacy['g_scheduler_cpus']['size'] = 32 * 152
+    legacy['g_cpus']['size'] = 32 * 48
+    historical = reader.observer_offsets(legacy)
     assert historical == (8, 8, reader.TASK_GENERATION_OFFSET)
+    for lines in (reader.observer_commands(legacy, Path('fixture.bin'), False),
+                  reader.context_observer_commands(legacy)):
+        assert lines.count('set $sched_stride = 152') == 1
+        assert lines.count('set $topology_stride = 48') == 1
     return dict(schema=1, status='PASS', current_observers=2, historical_offset=historical,
                 negatives=negatives, current_offset=facts['cpu']['current'][0],
                 layout=expected, elf_bound=elf is not None, new_vm_boots=0)

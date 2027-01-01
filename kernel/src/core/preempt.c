@@ -2,6 +2,9 @@
 #include "preempt.h"
 #include "../smp/cpu_local.h"
 #include "idt.h"
+#ifdef HOBBYOS_INPUT_TIMING
+#include "input_intervals.h"
+#endif
 #include "interrupt_context.h"
 #include "interrupts.h"
 #include "panic.h"
@@ -68,6 +71,9 @@ static void restore_without_check(irq_flags_t flags)
 #elif defined(HOBBYOS_IRQ_LATENCY) && HOBBYOS_IRQ_LATENCY
     irq_latency_restore(flags);
 #else
+#ifdef HOBBYOS_INPUT_TIMING
+    input_intervals_restore(flags);
+#endif
     __asm__ volatile("pushq %0; popfq" :: "r"(flags) : "memory", "cc");
 #endif
 }

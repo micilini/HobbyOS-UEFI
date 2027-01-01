@@ -165,7 +165,7 @@ def qmp_identity(launch):
     argv = launch["argv"]
     address = argv[argv.index("-qmp") + 1]
     if not address.startswith("unix:"):
-        raise ValueError("Owned QMP Unix socket required")
+        raise ValueError("Owned QMP local socket required")
     transcript = []
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
         client.settimeout(2)

@@ -2,7 +2,7 @@
 """Explain captured IRQ observer probes without changing timing qualification.
 
 The trace keeps CPU-local raw cycles, every rejected probe and the original
-pre/post decision. Linux irqsoff/osnoise motivate the separation of boundaries
+pre/post decision. The irqsoff and osnoise tracers motivate the separation of boundaries
 and interference witnesses; this is an independent offline implementation.
 """
 import argparse

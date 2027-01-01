@@ -31,9 +31,9 @@ active_files=(
   makefile
   AGENTS.md
   docs/taskman-v1-visual-contract.md
-  docs/taskman-v1/reports/TASKMAN_VISUAL_REFINEMENT.md
-  docs/test-reports/TASKMAN_VISUAL_CERTIFICATION.md
-  docs/test-reports/TASKMAN_VISUAL_HUMAN_CHECKLIST.md
+  docs/taskman-v1/TASKMAN_VISUAL_REFINEMENT.md
+  docs/taskman-v1/TASKMAN_VISUAL_CERTIFICATION.md
+  docs/taskman-v1/TASKMAN_VISUAL_HUMAN_CHECKLIST.md
 )
 
 check_active_naming(){

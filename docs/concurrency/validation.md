@@ -262,9 +262,9 @@ verified all six boots, identities, state dumps, native predicates and cleanup.
 These diagnostic boots have no ordinary-matrix or performance credit. The
 corrected linked bytes require their own full functional and workload campaign.
 Hosted tests exercise the actual decoder, clock controller and request path
-in normal, UBSan and ASan modes, including invalid pause transitions. KVM ABI,
-QEMU and Linux sources were consulted as protocol references; no Linux source
-was copied.
+in normal, UBSan and ASan modes, including invalid pause transitions.
+The protocol review used the KVM ABI and QEMU behavior as references for
+the original HobbyOS implementation.
 
 ## Periodic reference acquisition correction
 

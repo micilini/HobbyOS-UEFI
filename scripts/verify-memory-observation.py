@@ -321,6 +321,226 @@ def verify_pages(lines, symbols=None):
     return tables
 
 
+ACPI_PRIMARY = ('APIC', 'FACP', 'HPET', 'MCFG', 'WAET')
+ACPI_FIXED = (*ACPI_PRIMARY, 'DSDT', 'RSDP', 'XSDT', 'RSDT')
+ACPI_STATES = {'ok', 'absent', 'invalid', 'checksum', 'unsupported', 'no_space', 'unmapped'}
+
+
+def acpi_inventory(lines, known):
+    """Bind each retained range to one root link. Legacy captures have no link block."""
+    rows = records(lines, 'MEMORY_MAP', 'ACPI')
+    headers = records(lines, 'MEMORY_MAP', 'HEADER')
+    indexed = {name for name in known if name.startswith(tuple(s+'_' for s in (*ACPI_PRIMARY, 'ACPI')))}
+    if not any('acpi_links' in h or 'xsdt_status' in h for h in headers):
+        require(not rows and not indexed, 'indexed ACPI ranges lack a declared inventory')
+        return None
+    header = one(lines, 'MEMORY_MAP', 'HEADER')
+    require(header.get('xsdt_status') in ACPI_STATES and 'acpi_links' in header and
+            number(header, 'acpi_links') == len(rows) <= 256, 'ACPI link count or XSDT status')
+    require(set(ACPI_FIXED) <= set(known), 'missing ACPI range or absence record')
+    require(bool(number(known['XSDT'], 'bytes')) == (header['xsdt_status'] == 'ok') and
+            bool(number(known['RSDT'], 'bytes')) == (header['xsdt_status'] != 'ok'),
+            'ACPI selected root differs from inventory')
+    views = records(lines, 'MEMORY_MAP', 'VIEW')
+    by_name = {r['name']: r for r in views}
+    require(len(views) == len(by_name), 'duplicate ACPI view')
+    retained, seen, addresses = set(), set(), {}
+    for index, row in enumerate(rows):
+        require(set(row) == {'schema', 'id', 'index', 'name', 'signature', 'physical',
+                             'bytes', 'revision', 'status'} and
+                row['id'] == header['id'] and number(row, 'index') == index and
+                row['status'] in ACPI_STATES and re.fullmatch('[0-9a-f]{8}', row['signature']),
+                'ACPI inventory index, fields or state')
+        address, size, revision = (number(row,k) for k in ('physical','bytes','revision'))
+        require(0 <= address <= MASK64 and 0 <= size < 1<<32 and 0 <= revision < 256,
+                'ACPI inventory field width')
+        if row['status'] != 'ok':
+            require(row['name'] == '-', 'refused ACPI table has a view')
+            continue
+        signature = bytes.fromhex(row['signature']).decode('latin1')
+        require(all(' ' <= c <= '~' for c in signature) and signature not in ('DSDT','XSDT','RSDT') and
+                address and 36 <= size <= 1048576 and address + size <= MASK64,
+                'invalid retained ACPI table')
+        if signature in ACPI_PRIMARY:
+            name = signature if signature not in seen else f'{signature}_{index}'
+            seen.add(signature)
+        else:
+            name = f'ACPI_{index}'
+        require(row['name'] == name and name in known and name in by_name,
+                'ACPI link has no matching range and view')
+        view = by_name[name]
+        require(view['id'] == header['id'] == known[name]['id'] and number(view, 'cpu') > 0 and
+                known[name]['origin'] == 'acpi_retained_table.header_length', 'ACPI view provenance')
+        equal_numbers(known[name], dict(base=address, bytes=size), 'ACPI inventory range')
+        equal_numbers(view, dict(physical=address, bytes=size), 'ACPI inventory view')
+        identity = (signature, size, revision)
+        require(addresses.setdefault(address, identity) == identity, 'ACPI alias metadata differs')
+        retained.add(name)
+    require(indexed == retained - seen and set(by_name) == retained | {'RSDP','XSDT','RSDT','DSDT'},
+            'unattributed or missing ACPI view')
+    for name in set(ACPI_PRIMARY) - seen:
+        equal_numbers(known[name], dict(base=0, bytes=0), 'missing ACPI table')
+        require(known[name]['origin'] == 'acpi_retained_table.unavailable', 'ACPI absence origin')
+    for name in ('RSDP','XSDT','RSDT','DSDT'):
+        view = by_name[name]
+        require(view['id'] == header['id'] and bool(number(view,'cpu')) == bool(number(known[name],'bytes')),
+                'ACPI retained metadata view')
+        equal_numbers(view, dict(physical=number(known[name],'base'), bytes=number(known[name],'bytes')),
+                      'ACPI retained metadata extent')
+    return rows
+
+
+ECAM_FIELDS = set(('schema id index name table_index entry_index table_physical table_bytes '
+                   'source base segment start_bus end_bus first bytes canonical_source '
+                   'table_copies copies acpi_status status').split())
+
+
+def ecam_inventory(lines, known, inventory, raw=None):
+    """Validate all allocation records, including aliases and rejected tables.
+    Historical snapshots expose only the bus-zero base of the first MCFG.
+    New snapshots bind each window to its originating root link and physical
+    allocation record. Only canonical, unambiguous segment-zero ranges are live.
+    """
+    rows = records(lines, 'MEMORY_MAP', 'ECAM')
+    names = {n for n in known if n.startswith('ecam')}
+    headers = records(lines, 'MEMORY_MAP', 'HEADER')
+    if not any('ecam_records' in item for item in headers):
+        require(not rows and all(known[n].get('origin') == 'MCFG.bus_span' for n in names),
+                'ECAM data without a catalog')
+        return False
+    header = one(lines, 'MEMORY_MAP', 'HEADER')
+    require(inventory is not None and number(header, 'ecam_records') == len(rows) <= 512,
+            'ECAM record count')
+    tables = {i: t for i,t in enumerate(inventory) if bytes.fromhex(t['signature']) == b'MCFG'}
+    by_table = {i: [] for i in tables}
+    order = []
+    for index, row in enumerate(rows):
+        require(set(row) == ECAM_FIELDS and row['id'] == header['id'] and
+                number(row, 'index') == index, 'ECAM index or identity')
+        link = number(row, 'table_index')
+        require(link in tables and (not order or order[-1] <= link), 'ECAM source table order')
+        order.append(link)
+        by_table[link].append(row)
+        table = tables[link]
+        equal_numbers(row, dict(table_physical=number(table,'physical'),table_bytes=number(table,'bytes')),
+                      'ECAM source table')
+        require(row['acpi_status'] == table['status'], 'ECAM ACPI status')
+        if row['status'] != 'ready':
+            require(row['name'] == '-', 'ECAM refusal or duplicate has a window')
+    # Check the capacity policy independently. A descriptor for a rejected
+    # table still occupies a slot. No partial prefix may become usable.
+    refusals, bodies = {}, {}
+    required = 0
+    for link, table in tables.items():
+        group = by_table[link]
+        length = number(table,'bytes')
+        require(group, 'missing ECAM table decision')
+        if table['status'] != 'ok':
+            refusals[link] = 'acpi_rejected'
+        elif length < 60 or (length-44) % 16:
+            refusals[link] = 'invalid_table'
+        elif number(table,'revision') != 1:
+            refusals[link] = 'unsupported_revision'
+        elif raw is not None:
+            data = raw[table['name']]
+            if any(data[36:44]): refusals[link] = 'table_reserved'
+            else: bodies[link] = data
+        elif group[0]['status'] == 'table_reserved':
+            refusals[link] = 'table_reserved'
+        required += 1 if link in refusals else (length-44)//16
+    eligible = []
+    ram = [(number(d,'physical'),number(d,'end')) for d in records(lines,'MEMORY_MAP','DESCRIPTOR')
+           if number(d,'type') in (1,2,3,4,5,6,7,9,10)]
+    for link, group in by_table.items():
+        table = tables[link]
+        if link in refusals or required > 512:
+            require(len(group) == 1 and group[0]['status'] == refusals.get(link,'no_space'),
+                    'ECAM table refusal')
+            equal_numbers(group[0], dict(entry_index=0xffffffff,source=0,base=0,segment=0,
+                start_bus=0,end_bus=0,first=0,bytes=0,canonical_source=0,table_copies=0,copies=0),
+                'ECAM refused table fields')
+            continue
+        require(len(group) == (number(table,'bytes')-44)//16, 'ECAM allocation count')
+        for allocation, row in enumerate(group):
+            offset = 44 + 16*allocation
+            equal_numbers(row, dict(entry_index=allocation, source=number(table,'physical')+offset),
+                          'ECAM allocation source')
+            fields = ('base','segment','start_bus','end_bus')
+            base,segment,start,end = (number(row,k) for k in fields)
+            require(0 <= base <= MASK64 and 0 <= segment <= 65535 and
+                    0 <= start <= 255 and 0 <= end <= 255 and
+                    1 <= number(row,'table_copies') <= len(tables), 'ECAM field width')
+            if raw is not None:
+                *values,reserved = struct.unpack_from('<QHBBI',bodies[link],offset)
+                equal_numbers(row, dict(zip(fields,values)), 'MCFG allocation bytes')
+                equal_numbers(row, dict(table_copies=sum(b == bodies[link] for b in bodies.values())),
+                              'MCFG byte copies')
+            else:
+                reserved = row['status'] == 'entry_reserved'
+            invalid = None
+            if reserved: invalid = 'entry_reserved'
+            elif start > end: invalid = 'bus_range'
+            elif base % (1 << 20): invalid = 'alignment'
+            elif not base or base + ((end+1) << 20) > 1 << 48: invalid = 'address_range'
+            if invalid or row['status'] in ('entry_reserved','bus_range','alignment','address_range'):
+                require(row['status'] == invalid, 'ECAM invalid allocation decision')
+                equal_numbers(row, dict(first=0,bytes=0,canonical_source=0,copies=0),
+                              'ECAM invalid allocation fields')
+                continue
+            first, stop = base + (start << 20), base + ((end+1) << 20)
+            equal_numbers(row, dict(first=first,bytes=stop-first), 'ECAM effective range')
+            in_ram = any(first < hi and lo < stop for lo,hi in ram)
+            if row['status'] == 'protected':
+                require(in_ram, 'ECAM protected window lacks RAM provenance')
+                equal_numbers(row, dict(canonical_source=0,copies=0), 'ECAM protected fields')
+                continue
+            require(not in_ram, 'ECAM overlaps RAM')
+            eligible.append((row,segment,start,end,first,stop))
+
+    # Reconstruct the translation groups from the original ranges. A short
+    # prefix cannot survive a conflict anywhere in the group's wider range.
+    conflicts = {}
+    widest = {}
+    for row,seg,start,end,first,stop in eligible:
+        key = seg,start,first
+        winner = min((other for other,s,lo,hi,left,right in eligible
+                      if (s,lo,left) == key),
+                     key=lambda r:(-number(r,'end_bus'),number(r,'source'),number(r,'table_index')))
+        widest[key] = winner
+        logical,physical = conflicts.get(key,(False,False))
+        for other,s,lo,hi,left,right in eligible:
+            if (s,lo,left) == key:
+                if hi == end or number(other,'table_physical') != number(row,'table_physical'):
+                    continue
+            logical |= seg == s and start <= hi and lo <= end
+            physical |= first < right and left < stop
+        conflicts[key] = logical,physical
+
+    admitted = set()
+    for row,seg,start,end,first,stop in eligible:
+        key = seg,start,first
+        logical,physical = conflicts[key]
+        identical = [other for other,s,lo,hi,left,right in eligible
+                     if (s,lo,hi,left,right) == (seg,start,end,first,stop)]
+        owner = (min(identical,key=lambda r:(number(r,'source'),number(r,'table_index')))
+                 if seg or logical or physical else widest[key])
+        equal_numbers(row, dict(canonical_source=number(owner,'source'),copies=len(identical)),
+                      'ECAM canonical owner')
+        expected = ('unsupported_segment' if seg else 'both_conflicts' if logical and physical else
+                    'logical_conflict' if logical else 'physical_conflict' if physical else
+                    'contained' if end < number(owner,'end_bus') else
+                    'ready' if row is owner else 'duplicate')
+        require(row['status'] == expected, 'ECAM ownership or conflict decision')
+        if expected == 'ready':
+            name = 'ecam'+row['index']
+            require(row['name'] == name and name in known and known[name]['id'] == header['id'] and
+                    known[name]['origin'] == 'pci_ecam.ready', 'ECAM admitted range provenance')
+            equal_numbers(known[name], dict(base=first,bytes=stop-first), 'ECAM admitted range')
+            admitted.add(name)
+    require(names == admitted and len(admitted) <= 256, 'unattributed ECAM window')
+    return True
+
+
 def verify_memmap(lines):
     header = one(lines, 'MEMORY_MAP', 'HEADER')
     result = one(lines, 'MEMORY_MAP', 'RESULT')
@@ -378,6 +598,8 @@ def verify_memmap(lines):
     names = {r['name'] for r in known}
     require({'framebuffer', 'lapic', 'APIC', 'FACP', 'DSDT', 'RSDP', 'XSDT', 'RSDT', 'HPET', 'MCFG'} <= names,
             'known firmware/device range missing')
+    by_name = {r['name']: r for r in known}
+    ecam_inventory(lines, by_name, acpi_inventory(lines, by_name))
     intersections = records(lines, 'MEMORY_MAP', 'INTERSECTION')
     correlations = records(lines, 'MEMORY_MAP', 'CORRELATION')
     mi = records(lines, 'MTRR', 'INTERSECTION')
@@ -473,10 +695,23 @@ def verify_representatives(lines):
         equal_numbers(r, {'base': address, 'bytes': 4096}, 'discovered IOAPIC range')
         require(r['origin'] == 'MADT.page_extent', 'IOAPIC origin')
     require(known['lapic']['origin'] == 'MADT.page_extent', 'LAPIC origin')
+    inventory = acpi_inventory(lines, known)
+    ecam_inventory(lines, known, inventory)
     for line in lines:
-        m = re.fullmatch(r'  \[\d+\] (\w{4}) addr=(0x[0-9A-Fa-f]+) len=(\d+) rev=\d+', line)
-        if m and m[1] in known:
-            equal_numbers(known[m[1]], {'base': int(m[2], 16), 'bytes': int(m[3])}, 'retained ACPI header')
+        m = re.fullmatch(r'  \[(\d+)\] (.{4}) addr=(0x[0-9A-Fa-f]+) len=(\d+) rev=(\d+)(?: status=([a-z_]+))?', line)
+        if not m: continue
+        if inventory is None:
+            if m[2] in known:
+                equal_numbers(known[m[2]], {'base': int(m[3],16), 'bytes': int(m[4])}, 'retained ACPI header')
+            continue
+        index = int(m[1])
+        require(index < len(inventory), 'printed ACPI link outside inventory')
+        row = inventory[index]
+        sig = bytes.fromhex(row['signature'])
+        label = sig.decode('ascii') if all(32 <= b <= 126 for b in sig) else '????'
+        require(m[2] == label and (m[6] or 'ok') == row['status'], 'printed ACPI signature or state')
+        equal_numbers(row, dict(physical=int(m[3],16), bytes=int(m[4]), revision=int(m[5])),
+                      'printed ACPI link differs from inventory')
     for name, r in known.items():
         if name in ('APIC', 'FACP', 'HPET', 'MCFG', 'WAET'):
             prefix = 'acpi_retained_table' if managed else 'acpi_find_table'
@@ -487,7 +722,6 @@ def verify_representatives(lines):
         elif name == 'DSDT': require(r['origin'] == ('acpi_retained_table.header_length' if managed else
                     'acpi_get_dsdt.header_length'), 'DSDT range origin')
         elif name == 'hpet': require(r['origin'] == 'HPET.GAS.page_extent', 'HPET range origin')
-        elif name.startswith('ecam'): require(r['origin'] == 'MCFG.bus_span', 'MCFG range origin')
 
 
 def verify_firmware_snapshot(directory, lines):
@@ -504,27 +738,43 @@ def verify_firmware_snapshot(directory, lines):
     for d in records(lines, 'MEMORY_MAP', 'DESCRIPTOR'):
         t, _, physical, virtual, pages, attributes = struct.unpack_from('<IIQQQQ', raw_map, number(d, 'index') * stride)
         equal_numbers(d, dict(type=t, physical=physical, virtual=virtual, pages=pages, attributes=attributes), 'raw UEFI descriptor')
-    raw = {}
+    inventory = acpi_inventory(lines, known)
+    by_name = {row['name']: row for row in inventory or [] if row['status'] == 'ok'}
+    expected = {n for n in ACPI_FIXED if number(known[n], 'bytes')} | set(by_name)
+    raw, aliases = {}, {}
     for r in meta['acpi']:
         require(r['name'] not in raw, 'duplicate ACPI dump')
+        require(r['name'] in expected, 'unexpected ACPI dump')
         data = bytes.fromhex(r['hex']); raw[r['name']] = data
         equal_numbers(known[r['name']], dict(base=r['base'], bytes=len(data)), 'ACPI raw table range')
+        require(aliases.setdefault(r['base'], data) == data, 'ACPI raw alias bytes differ')
         if r['name'] == 'RSDP':
             require(data[:8] == b'RSD PTR ' and sum(data[:20]) % 256 == 0 and
-                    (len(data) == 20 or sum(data) % 256 == 0), 'RSDP signature/checksum')
+                    (len(data) == 20 or (len(data) >= 36 and sum(data) % 256 == 0)), 'RSDP signature/checksum')
         else:
-            require(data[:4] == r['name'].encode() and struct.unpack_from('<I', data, 4)[0] == len(data)
+            row = by_name.get(r['name'])
+            signature = bytes.fromhex(row['signature']) if row else r['name'].encode()
+            require(len(data) >= 36 and data[:4] == signature and struct.unpack_from('<I', data, 4)[0] == len(data)
                     and sum(data) % 256 == 0, 'ACPI table header/checksum')
-    require({n for n in ('APIC', 'FACP', 'HPET', 'MCFG', 'WAET', 'DSDT', 'RSDP', 'XSDT', 'RSDT')
-             if number(known[n], 'bytes')} == set(raw), 'missing ACPI raw provenance')
+            if row: equal_numbers(row, dict(revision=data[8]), 'ACPI raw table revision')
+    require(expected == set(raw), 'missing ACPI raw provenance')
     rsdp_bytes = raw['RSDP']
     xsdt = struct.unpack_from('<Q', rsdp_bytes, 24)[0] if len(rsdp_bytes) > 20 else 0
     # init_acpi retains XSDT preferentially; RSDT is a fallback, not a second root.
+    if inventory is not None:
+        status = one(lines, 'MEMORY_MAP', 'HEADER')['xsdt_status']
+        require((not xsdt and status == 'absent') or (xsdt and status != 'absent'),
+                'XSDT status contradicts RSDP pointer')
+        if status != 'ok': xsdt = 0
     equal_numbers(known['RSDT'], {'base': 0 if xsdt else struct.unpack_from('<I', rsdp_bytes, 16)[0]}, 'retained RSDT pointer')
     equal_numbers(known['XSDT'], {'base': xsdt}, 'retained XSDT pointer')
     root_name, width = ('XSDT', 8) if 'XSDT' in raw else ('RSDT', 4)
+    require(root_name in raw and (len(raw[root_name])-36) % width == 0, 'ACPI root pointer array')
     pointers = [x[0] for x in struct.iter_unpack('<Q' if width == 8 else '<I', raw[root_name][36:])]
-    for n in ('APIC', 'FACP', 'HPET', 'MCFG', 'WAET'):
+    if inventory is not None:
+        require(pointers == [number(row, 'physical') for row in inventory],
+                'ACPI root pointers differ from ordered inventory')
+    for n in ACPI_PRIMARY:
         if n in raw: require(number(known[n], 'base') in pointers, 'ACPI table not referenced by root')
     fadt = raw['FACP']; dsdt = struct.unpack_from('<Q', fadt, 140)[0] if len(fadt) >= 148 else 0
     if not dsdt: dsdt = struct.unpack_from('<I', fadt, 40)[0]
@@ -541,7 +791,7 @@ def verify_firmware_snapshot(directory, lines):
     equal_numbers(known['lapic'], {'base': lapic, 'bytes': 4096}, 'MADT LAPIC')
     if 'HPET' in raw and raw['HPET'][40] == 0:
         equal_numbers(known['hpet'], {'base': struct.unpack_from('<Q', raw['HPET'], 44)[0], 'bytes': 4096}, 'HPET GAS')
-    if 'MCFG' in raw:
+    if not ecam_inventory(lines, known, inventory, raw) and 'MCFG' in raw:
         for i, (address, _, first, last, _) in enumerate(struct.iter_unpack('<QHBBI', raw['MCFG'][44:])):
             equal_numbers(known['ecam' + str(i)], {'base': address, 'bytes': (last - first + 1) << 20}, 'MCFG bus range')
 

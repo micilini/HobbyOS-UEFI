@@ -122,6 +122,30 @@ static uint8_t wdat_access_size(const AcpiGenericAddress *gas)
     return 4;
 }
 
+/* Validate the complete fixed header before reading its private length or
+ * entry count. All consumers use the same extent and register geometry. */
+static const AcpiWdatEntry *wdat_entries(const AcpiTableWdat *table)
+{
+    if (!table || table->header.length < sizeof(*table) ||
+        table->header_length < sizeof(*table) || table->header_length > table->header.length ||
+        table->entries > (table->header.length - table->header_length) / sizeof(AcpiWdatEntry))
+        return NULL;
+    return (const void *)((const uint8_t *)table + table->header_length);
+}
+
+static bool wdat_register_valid(const AcpiGenericAddress *gas)
+{
+    uint8_t access = wdat_access_size(gas);
+    if (!gas->address || !gas->register_bit_width || !access || access > 4) return false;
+    unsigned bytes = 1u << (access-1);
+    if (gas->register_bit_offset + gas->register_bit_width > bytes * 8u ||
+        (gas->address & (bytes - 1))) return false;
+    if (gas->address_space_id == ACPI_ADR_SPACE_SYSTEM_IO)
+        return bytes <= 4 && gas->address <= 0x10000u - bytes;
+    return gas->address_space_id == ACPI_ADR_SPACE_SYSTEM_MEMORY &&
+           gas->address <= (UINT64_C(1) << 48) - bytes;
+}
+
 static mapping_view_t g_wdat_views[64];
 static unsigned g_wdat_view_count;
 static bool wdat_pointer(uint64_t physical, size_t bytes, void **out)
@@ -139,17 +163,14 @@ bool acpi_wdat_discovered_extent(uint64_t source, uint64_t *physical, uint64_t *
 {
     uint64_t table_physical;
     const AcpiTableWdat *wdat = (const void *)acpi_retained_table(ACPI_SIG_WDAT, &table_physical);
-    if (!wdat || !physical || !bytes || wdat->header.length < sizeof(*wdat) ||
-        wdat->header_length < sizeof(*wdat) || wdat->header_length > wdat->header.length ||
-        wdat->entries > (wdat->header.length-wdat->header_length)/sizeof(AcpiWdatEntry)) return false;
-    const AcpiWdatEntry *entries = (const void *)((const uint8_t *)wdat+wdat->header_length);
+    const AcpiWdatEntry *entries = wdat_entries(wdat);
+    if (!entries || !physical || !bytes) return false;
     for (unsigned i=0; i<wdat->entries; ++i) {
         const AcpiGenericAddress *gas = &entries[i].register_region;
         uint64_t identity = table_physical + wdat->header_length + i*sizeof(AcpiWdatEntry) + offsetof(AcpiWdatEntry, register_region);
         if (source != identity) continue;
         uint8_t access = wdat_access_size(gas);
-        if (gas->address_space_id != ACPI_ADR_SPACE_SYSTEM_MEMORY || access < 1 || access > 4 ||
-            gas->register_bit_offset >= 64 || gas->register_bit_width > 64-gas->register_bit_offset) return false;
+        if (gas->address_space_id != ACPI_ADR_SPACE_SYSTEM_MEMORY || !wdat_register_valid(gas)) return false;
         *physical = gas->address; *bytes = 1u << (access-1); return true;
     }
     return false;
@@ -157,9 +178,11 @@ bool acpi_wdat_discovered_extent(uint64_t source, uint64_t *physical, uint64_t *
 
 static bool wdat_prepare_views(const AcpiTableWdat *wdat)
 {
-    if (wdat->header_length < sizeof(*wdat) || wdat->header_length > wdat->header.length ||
-        wdat->entries > (wdat->header.length - wdat->header_length) / sizeof(AcpiWdatEntry)) return false;
-    const AcpiWdatEntry *entries = (const void *)((const uint8_t *)wdat + wdat->header_length);
+    const AcpiWdatEntry *entries = wdat_entries(wdat);
+    if (!entries) return false;
+    /* A bad tail must not leave mappings from earlier entries behind. */
+    for (unsigned i = 0; i < wdat->entries; ++i)
+        if (!wdat_register_valid(&entries[i].register_region)) return false;
     for (unsigned i = 0; i < wdat->entries; ++i) {
         const AcpiGenericAddress *gas = &entries[i].register_region;
         if (gas->address_space_id != ACPI_ADR_SPACE_SYSTEM_MEMORY) continue;
@@ -214,7 +237,7 @@ static int wdat_read_reg(const AcpiGenericAddress *gas, uint64_t *out_val)
     }
     else if (gas->address_space_id == ACPI_ADR_SPACE_SYSTEM_IO)
     {
-        uint16_t port = (uint16_t)(gas->address & 0xFFFF);
+        uint16_t port = (uint16_t)gas->address;
 
         switch (as)
         {
@@ -271,7 +294,7 @@ static int wdat_write_reg(const AcpiGenericAddress *gas, uint64_t val)
     }
     else if (gas->address_space_id == ACPI_ADR_SPACE_SYSTEM_IO)
     {
-        uint16_t port = (uint16_t)(gas->address & 0xFFFF);
+        uint16_t port = (uint16_t)gas->address;
 
         switch (as)
         {
@@ -296,6 +319,7 @@ static int wdat_exec_entry(const AcpiWdatEntry *e, uint32_t param, uint64_t *opt
 {
     const AcpiGenericAddress *gas = &e->register_region;
 
+    if (!wdat_register_valid(gas)) return -1;
     uint32_t mask = e->mask;
     if (mask == 0)
         mask = 0xFFFFFFFFu;
@@ -351,13 +375,8 @@ static int wdat_exec_entry(const AcpiWdatEntry *e, uint32_t param, uint64_t *opt
 
 static int wdat_run_action(const AcpiTableWdat *wdat, uint8_t action, uint32_t param)
 {
-    if (!wdat || wdat->header.length < sizeof(*wdat) ||
-        wdat->header_length < sizeof(*wdat) || wdat->header_length > wdat->header.length ||
-        wdat->entries > (wdat->header.length - wdat->header_length) / sizeof(AcpiWdatEntry))
-        return -1;
-
-    const uint8_t *base = (const uint8_t *)wdat;
-    const AcpiWdatEntry *entries = (const AcpiWdatEntry *)(base + wdat->header_length);
+    const AcpiWdatEntry *entries = wdat_entries(wdat);
+    if (!entries) return -1;
 
     uint32_t count = wdat->entries;
     int ran_any = 0;

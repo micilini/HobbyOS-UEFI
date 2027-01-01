@@ -16,7 +16,7 @@ LD = ld
 OBJCOPY = objcopy
 
 # --- CONFIGURAÇÃO CRÍTICA DO GNU-EFI ---
-# Ajuste estes caminhos se o seu Linux for diferente (ex: /usr/lib64/gnuefi)
+# Ajuste estes caminhos conforme a instalação local do GNU-EFI.
 MULTIARCH := $(shell $(CC) -print-multiarch 2>/dev/null)
 EFI_LIB_CANDIDATES := /usr/lib /usr/lib64 /usr/lib/$(MULTIARCH) /usr/lib/gnuefi /usr/local/lib
 EFILIB ?= $(firstword $(foreach d,$(EFI_LIB_CANDIDATES),$(if $(wildcard $(d)/crt0-efi-$(ARCH).o),$(d))))
@@ -76,6 +76,7 @@ SERIAL_PROOF_DIAGNOSTIC ?= 0
 SERIAL_PROOF_ID ?= 0
 SERIAL_CONSOLE ?= 0
 SERIAL_CONSOLE_IO ?= 0
+SERIAL_PLATFORM_CONTROL ?= 0
 SERIAL_PROOF_CONTROL ?= 0
 ifeq ($(SERIAL_PROOF_CONTROL),1)
 ifneq ($(SELFTEST)$(SERIAL_CONSOLE)$(SERIAL_PROOF_DIAGNOSTIC),111)
@@ -220,6 +221,37 @@ else ifneq ($(ARCH_NEGATIVE_GP),0)
 $(error ARCH_NEGATIVE_GP must be 0 or 1)
 endif
 SELFTEST_CFLAGS =
+SCALING_PROBE ?= 0
+ifeq ($(SCALING_PROBE),1)
+ifneq ($(SELFTEST)$(SELFTEST_AUTORUN)$(LOCK_VALIDATOR)$(IRQ_LATENCY),1010)
+$(error SCALING_PROBE requires SELFTEST=1 SELFTEST_AUTORUN=0 LOCK_VALIDATOR=1 IRQ_LATENCY=0)
+endif
+ifneq ($(filter 1,$(INPUT_TIMING) $(BACKGROUND_PROBE) $(MEASUREMENT_PLAN) $(SERIAL_WORKLOAD_MEASURE)),)
+$(error Use separate images for scaling and other measurement profiles)
+endif
+SELFTEST_CFLAGS += -DHOBBYOS_SCALING_PROBE=1
+else ifneq ($(SCALING_PROBE),0)
+$(error SCALING_PROBE must be 0 or 1)
+endif
+BACKGROUND_PROBE ?= 0
+INPUT_TIMING ?= 0
+ifneq ($(filter-out 0 1,$(BACKGROUND_PROBE) $(INPUT_TIMING)),)
+$(error BACKGROUND_PROBE and INPUT_TIMING must be 0 or 1)
+endif
+ifneq ($(filter 1,$(BACKGROUND_PROBE) $(INPUT_TIMING)),)
+ifneq ($(SELFTEST)$(SELFTEST_AUTORUN),10)
+$(error Input and background measurements require SELFTEST=1 SELFTEST_AUTORUN=0)
+endif
+endif
+ifeq ($(BACKGROUND_PROBE),1)
+SELFTEST_CFLAGS += -DHOBBYOS_BACKGROUND_PROBE=1
+endif
+ifeq ($(INPUT_TIMING),1)
+ifneq ($(LOCK_VALIDATOR)$(IRQ_LATENCY),00)
+$(error INPUT_TIMING requires LOCK_VALIDATOR=0 IRQ_LATENCY=0)
+endif
+SELFTEST_CFLAGS += -DHOBBYOS_INPUT_TIMING=1
+endif
 MEASUREMENT_PLAN ?= 0
 SERIAL_WORKLOAD_CONTROL ?= 0
 SERIAL_WORKLOAD_IO ?= 0
@@ -267,6 +299,17 @@ $(error MEASUREMENT_PLAN must be 0 or 1)
 endif
 ifeq ($(SERIAL_CONSOLE),1)
 SELFTEST_CFLAGS += -DHOBBYOS_SERIAL_CONSOLE=1 -DHOBBYOS_SERIAL_IO=$(SERIAL_CONSOLE_IO)
+endif
+ifeq ($(SERIAL_PLATFORM_CONTROL),1)
+ifneq ($(SELFTEST)$(SERIAL_CONSOLE),11)
+$(error SERIAL_PLATFORM_CONTROL requires SELFTEST=1 SERIAL_CONSOLE=1)
+endif
+ifneq ($(SERIAL_PROOF_CONTROL)$(SERIAL_PROOF_DIAGNOSTIC)$(SERIAL_WORKLOAD_CONTROL)$(IRQ_LATENCY)$(MEASUREMENT_PLAN)$(SELFTEST_AUTORUN)$(TSC_CLOCK_TEST)$(ASSERT_TEST)$(FORMAT_TEST)$(ARCH_TEST)$(INPUT_TIMING)$(BACKGROUND_PROBE)$(CONCURRENCY_MEASURE),0000000000000)
+$(error SERIAL_PLATFORM_CONTROL requires an exclusive laboratory or scaling profile)
+endif
+SELFTEST_CFLAGS += -DHOBBYOS_SERIAL_PLATFORM_CONTROL=1
+else ifneq ($(SERIAL_PLATFORM_CONTROL),0)
+$(error SERIAL_PLATFORM_CONTROL must be 0 or 1)
 endif
 ifeq ($(SERIAL_PROOF_CONTROL),1)
 SELFTEST_CFLAGS += -DHOBBYOS_SERIAL_PROOF_CONTROL=1
@@ -323,6 +366,18 @@ SELFTEST_CFLAGS += -DHOBBYOS_ARCH_TEST=1
 ARCH_TEST_SRCS += $(KERNEL_DIR)/src/cpu/arch_selftest.c
 endif
 DIAGNOSTIC_COMMAND_SRCS =
+ifeq ($(SCALING_PROBE),1)
+DIAGNOSTIC_COMMAND_SRCS += $(KERNEL_DIR)/src/shell/commands/scaling_probe.c \
+                           $(KERNEL_DIR)/src/shell/commands/numa_probe.c \
+                           $(KERNEL_DIR)/src/shell/commands/migration_probe.c
+endif
+ifeq ($(BACKGROUND_PROBE),1)
+DIAGNOSTIC_COMMAND_SRCS += $(KERNEL_DIR)/src/shell/commands/background_probe.c
+endif
+ifeq ($(INPUT_TIMING),1)
+DIAGNOSTIC_COMMAND_SRCS += $(KERNEL_DIR)/src/core/input_timing.c \
+                           $(KERNEL_DIR)/src/core/input_intervals.c
+endif
 ifeq ($(SELFTEST),1)
 ifeq ($(LOCK_VALIDATOR),1)
 DIAGNOSTIC_COMMAND_SRCS += $(KERNEL_DIR)/src/shell/commands/cmd_lockdiag.c
@@ -338,6 +393,7 @@ DIAGNOSTIC_COMMAND_SRCS += $(KERNEL_DIR)/src/core/selftest.c \
                          $(KERNEL_DIR)/src/core/load_balance_test.c \
                          $(KERNEL_DIR)/src/core/reschedule_ipi_test.c \
                          $(KERNEL_DIR)/src/core/scheduler_entry_test.c \
+                         $(KERNEL_DIR)/src/core/task_monitor_test.c \
                          $(KERNEL_DIR)/src/shell/commands/cmd_clockdiag.c \
                          $(KERNEL_DIR)/src/shell/commands/cmd_concurrency.c \
                          $(KERNEL_DIR)/src/shell/commands/cmd_panic.c \
@@ -353,7 +409,8 @@ DIAGNOSTIC_COMMAND_SRCS += $(KERNEL_DIR)/src/core/selftest.c \
                          $(KERNEL_DIR)/src/shell/commands/cmd_reaptest.c \
                          $(KERNEL_DIR)/src/shell/commands/cmd_inputtest.c \
                          $(KERNEL_DIR)/src/shell/commands/cmd_modaltest.c \
-                         $(KERNEL_DIR)/src/shell/commands/cmd_taskmantest.c
+                         $(KERNEL_DIR)/src/shell/commands/cmd_taskmantest.c \
+                         $(KERNEL_DIR)/src/shell/commands/taskman_cost.c
 endif
 LOCK_TEST_SRCS =
 ALLOC_TEST_SRCS =
@@ -416,6 +473,9 @@ endif
 MAX_CPUS ?= 2048
 CFLAGS_KERNEL = -DHOBBYOS_MAX_CPUS=$(MAX_CPUS)u $(KERNEL_COMMON_FLAGS) $(KERNEL_C_POLICY_FLAGS) -std=gnu11 -MMD -MP $(KERNEL_WARNING_FLAGS) -Werror=implicit-function-declaration -Werror=incompatible-pointer-types -Werror=int-conversion $(KERNEL_EXTRA_CFLAGS) $(SELFTEST_CFLAGS)
 ASFLAGS_KERNEL = $(KERNEL_COMMON_FLAGS) -DHOBBYOS_LOCK_VALIDATOR=$(LOCK_VALIDATOR) -DHOBBYOS_DEBUG_ASSERT=$(DEBUG_ASSERT) -DHOBBYOS_IRQ_LATENCY=$(IRQ_LATENCY) -DHOBBYOS_IRQ_ENTRY_DIAGNOSTIC=$(IRQ_ENTRY_DIAGNOSTIC) -DHOBBYOS_IRQ_LOCAL_TSC_ORDER=$(IRQ_LOCAL_TSC_ORDER)
+ifeq ($(INPUT_TIMING),1)
+ASFLAGS_KERNEL += -DHOBBYOS_INPUT_TIMING=1
+endif
 LDFLAGS_KERNEL = -T $(KERNEL_DIR)/link.ld -static -Bsymbolic -nostdlib -z max-page-size=0x1000
 
 # Cores COnfiguration for SMP
@@ -477,6 +537,7 @@ KERNEL_SRCS = $(KERNEL_DIR)/src/core/entry.S \
               $(KERNEL_DIR)/src/core/task_metrics.c \
 			  $(KERNEL_DIR)/src/core/task_format.c \
 			  $(KERNEL_DIR)/src/core/runtime_ready.c \
+			  $(KERNEL_DIR)/src/core/diagnostics.c \
 			  $(KERNEL_DIR)/src/core/build_profile.c \
 			  $(KERNEL_DIR)/src/core/task_lifecycle.c \
               $(KERNEL_DIR)/src/graphics/splash.c \
@@ -517,6 +578,9 @@ KERNEL_SRCS = $(KERNEL_DIR)/src/core/entry.S \
               $(KERNEL_DIR)/src/memory/heap.c \
               $(KERNEL_DIR)/src/graphics/graphics.c \
               $(KERNEL_DIR)/src/acpi/acpi.c \
+              $(KERNEL_DIR)/src/acpi/aml_static.c \
+              $(KERNEL_DIR)/src/acpi/board.c \
+              $(KERNEL_DIR)/src/acpi/boot_error.c \
               $(KERNEL_DIR)/src/acpi/numa_plan.c \
               $(KERNEL_DIR)/src/acpi/numa_topology.c \
               $(KERNEL_DIR)/src/acpi/numa_report.c \
@@ -569,10 +633,23 @@ KERNEL_SRCS = $(KERNEL_DIR)/src/core/entry.S \
               $(LOCK_VALIDATOR_SRCS) \
 			  $(KERNEL_DIR)/src/core/irq_stats.c \
 			  $(KERNEL_DIR)/src/power/power.c \
+              $(KERNEL_DIR)/src/power/efi_reset.c \
+              $(KERNEL_DIR)/src/power/pci_reset.c \
+              $(KERNEL_DIR)/src/power/reset_mmio.c \
+              $(KERNEL_DIR)/src/power/pm1_mmio.c \
+              $(KERNEL_DIR)/src/power/sleep_mmio.c \
+              $(KERNEL_DIR)/src/power/efi_reset_call.S \
+              $(KERNEL_DIR)/src/power/legacy_reset.c \
+              $(KERNEL_DIR)/src/power/legacy_reset_entry.S \
+              $(KERNEL_DIR)/src/power/power_sequence.c \
+              $(KERNEL_DIR)/src/power/power_smp.c \
 			  $(KERNEL_DIR)/src/shell/commands/cmd_power.c \
 			  $(KERNEL_DIR)/src/acpi/sleep.c \
 			  $(KERNEL_DIR)/src/drivers/timer.c \
 			  $(KERNEL_DIR)/src/drivers/pci.c \
+			  $(KERNEL_DIR)/src/drivers/pci_ecam.c \
+			  $(KERNEL_DIR)/src/drivers/device_registry.c \
+			  $(KERNEL_DIR)/src/drivers/driver_lifecycle.c \
 			  $(KERNEL_DIR)/src/drivers/pci_dma.c \
 			  $(KERNEL_DIR)/src/drivers/pci_descriptors.c \
 			  $(KERNEL_DIR)/src/drivers/watchdog/intel_tco.c \
@@ -635,7 +712,7 @@ $(KERNEL_DIR)/src/libc/memory.o: CFLAGS_KERNEL += -fno-tree-loop-distribute-patt
 .PHONY: serial-profile-check
 artifacts/build/serial-profile: serial-profile-check
 	@mkdir -p $(@D)
-	@printf '%s\n' '$(SERIAL_CONSOLE) $(SERIAL_CONSOLE_IO) $(SELFTEST) $(DEBUG_ASSERT) $(SERIAL_PROOF_DIAGNOSTIC) $(SERIAL_PROOF_CONTROL) $(SERIAL_WORKLOAD_CONTROL) $(SERIAL_WORKLOAD_IO) $(SERIAL_WORKLOAD_REBOOT)' > $@.tmp
+	@printf '%s\n' '$(SERIAL_CONSOLE) $(SERIAL_CONSOLE_IO) $(SELFTEST) $(DEBUG_ASSERT) $(SERIAL_PROOF_DIAGNOSTIC) $(SERIAL_PROOF_CONTROL) $(SERIAL_WORKLOAD_CONTROL) $(SERIAL_WORKLOAD_IO) $(SERIAL_WORKLOAD_REBOOT) $(SERIAL_PLATFORM_CONTROL)' > $@.tmp
 	@cmp -s $@.tmp $@ && rm -f $@.tmp || mv $@.tmp $@
 
 artifacts/build/cpu-profile: serial-profile-check
@@ -652,7 +729,7 @@ $(BOOT_OBJS): artifacts/build/boot-profile
 
 artifacts/build/measurement-profile: serial-profile-check
 	@mkdir -p $(@D)
-	@printf '%s\n' '$(MEASUREMENT_PLAN) $(SERIAL_WORKLOAD_MEASURE) $(LOCK_VALIDATOR) $(CONCURRENCY_MEASURE) $(CONCURRENCY_WAKE_BATCHES) $(IRQ_LATENCY) $(SERIAL_PROOF_ID) $(IRQ_SMT_DIAGNOSTIC) $(IRQ_SMT_GUARD)' > $@.tmp
+	@printf '%s\n' '$(MEASUREMENT_PLAN) $(SERIAL_WORKLOAD_MEASURE) $(LOCK_VALIDATOR) $(CONCURRENCY_MEASURE) $(CONCURRENCY_WAKE_BATCHES) $(IRQ_LATENCY) $(SERIAL_PROOF_ID) $(IRQ_SMT_DIAGNOSTIC) $(IRQ_SMT_GUARD) $(INPUT_TIMING) $(BACKGROUND_PROBE) $(SCALING_PROBE)' > $@.tmp
 	@cmp -s $@.tmp $@ && rm -f $@.tmp || mv $@.tmp $@
 
 $(KERNEL_OBJS): artifacts/build/serial-profile artifacts/build/cpu-profile artifacts/build/measurement-profile
@@ -746,7 +823,7 @@ production-image:
 	+$(MAKE) clean
 	+$(MAKE) hobbyos.img SELFTEST=0 SELFTEST_AUTORUN=0 FORMAT_TEST=0 \
 		ASSERT_TEST=0 ARCH_TEST=0 ARCH_NEGATIVE_GP=0 DEBUG_ASSERT=0 IRQ_LATENCY=0 \
-		SERIAL_CONSOLE=0 SERIAL_PROOF_DIAGNOSTIC=0 SERIAL_PROOF_CONTROL=0 SERIAL_WORKLOAD_CONTROL=0 SERIAL_WORKLOAD_MEASURE=0 SERIAL_WORKLOAD_REBOOT=0 MEASUREMENT_PLAN=0 CONCURRENCY_MEASURE=0 LOCK_VALIDATOR=0 TSC_CLOCK_TEST=0 KERNEL_EXTRA_CFLAGS=
+		SERIAL_CONSOLE=0 SERIAL_PLATFORM_CONTROL=0 SERIAL_PROOF_DIAGNOSTIC=0 SERIAL_PROOF_CONTROL=0 SERIAL_WORKLOAD_CONTROL=0 SERIAL_WORKLOAD_MEASURE=0 SERIAL_WORKLOAD_REBOOT=0 MEASUREMENT_PLAN=0 CONCURRENCY_MEASURE=0 LOCK_VALIDATOR=0 TSC_CLOCK_TEST=0 KERNEL_EXTRA_CFLAGS=
 	@HOBBYOS_VALIDATION_CONTRACT='$(HOBBYOS_VALIDATION_CONTRACT)' bash scripts/verify-production-test-policy.sh
 
 production-test-policy:
@@ -824,8 +901,6 @@ run-hub-multi: hobbyos.img
 		-device usb-hub,bus=xhci.0,port=1 \
 		-device usb-kbd,bus=xhci.0,port=1.1 \
 		-device usb-kbd,bus=xhci.0,port=1.2
-
-# TO Reconize Pen Drive in Linux: udisksctl mount -b /dev/sda1
 
 # liga watch do XHCI de dump: xhci_set_debug_flags(XHCI_DBG_WATCH | XHCI_DBG_DUMP);
 

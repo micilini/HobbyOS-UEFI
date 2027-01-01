@@ -12,6 +12,8 @@
 #include "scheduler.h"
 #include "../acpi/acpi.h"
 #include "../acpi/sleep.h"
+#include "../power/power_sequence.h"
+#include "../power/x86_reset.h"
 #include "../apic/lapic.h"
 #include "../drivers/serial.h"
 #include "../smp/smp_boot.h"
@@ -774,40 +776,28 @@ static void panic_io_delay(uint32_t iterations)
         io_wait();
 }
 
-static void panic_force_triple_fault(void) __attribute__((noreturn));
-static void panic_force_triple_fault(void)
-{
-    struct
-    {
-        uint16_t limit;
-        uint64_t base;
-    } __attribute__((packed)) idtr = {0, 0};
-    __asm__ volatile("lidt %0" : : "m"(idtr) : "memory");
-    __asm__ volatile("int $3");
-    panic_halt_secondary();
-}
-
 static void panic_restart(void) __attribute__((noreturn));
 static void panic_restart(void)
 {
-    serial_write_all("[PANIC][ACTION] requested=restart attempt=cf9 budget=200000\n");
-    outb(0xCF9, 0x06);
-    io_wait();
-    outb(0xCF9, 0x0E);
-    panic_io_delay(200000u);
+    uint8_t cf9 = power_emergency_cf9(acpi_power_plan());
+    if (cf9) {
+        serial_write_all("[PANIC][ACTION] requested=restart attempt=cf9 budget=200000\n");
+        outb(0xCF9, cf9);
+        panic_io_delay(200000u);
+    } else {
+        serial_write_all("[PANIC][ACTION] requested=restart skipped=cf9 reason=unavailable\n");
+    }
 
     serial_write_all("[PANIC][ACTION] requested=restart attempt=8042 budget=300000\n");
-    uint32_t input_budget = 100000u;
-    while (input_budget && (inb(0x64) & 0x02u))
-    {
-        input_budget--;
-        io_wait();
+    if (power_keyboard_reset_ready(acpi_power_plan(), inb)) {
+        outb(0x64, 0xFE);
+        panic_io_delay(200000u);
+    } else {
+        serial_write_all("[PANIC][ACTION] requested=restart skipped=8042 reason=unavailable\n");
     }
-    outb(0x64, 0xFE);
-    panic_io_delay(200000u);
 
     serial_write_all("[PANIC][ACTION] requested=restart attempt=triple-fault terminal=1\n");
-    panic_force_triple_fault();
+    x86_terminal_reset();
 }
 
 static void panic_shutdown(void) __attribute__((noreturn));

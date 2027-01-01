@@ -230,7 +230,7 @@ def source_contract(root=E.ROOT):
               marker.index('scheduler_runqueue_enter(')<marker.index('task_observation_cut_activate(')<
               marker.index('scheduler_runqueue_leave(')<marker.index('irq_restore(') and
               'slot<g_cpu_count' in marker and
-              not re.search(r'\b(?:task_state_enter|scheduler_registry_enter|scheduler_fill_snapshot_impl|kmalloc|serial_write_all)\s*\(',marker) and
+              not re.search(r'\b(?:task_state_enter|scheduler_registry_enter|scheduler_fill_snapshot_impl|kmalloc(?:_shared|_aligned)?|serial_write_all)\s*\(',marker) and
               transaction.index('scheduler_runqueue_enter(')<transaction.index('scheduler_observe_before_write(')<
               transaction.index('scheduler_coordination_lock(') and
               selection.rindex('scheduler_runqueue_pair_enter(')<selection.index('scheduler_observe_before_write(prev)') and

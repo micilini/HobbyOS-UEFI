@@ -17,7 +17,7 @@ static volatile task_id_t g_task_view_trace_id;
 static const task_format_column_spec_t g_task_format_columns[
     TASK_FORMAT_COL_COUNT] = {
     {TASK_FORMAT_COL_PID, 21, 21, "PID", "PID"},
-    {TASK_FORMAT_COL_USER, 5, 2, "USER", "U"},
+    {TASK_FORMAT_COL_KIND, 5, 2, "KIND", "K"},
     {TASK_FORMAT_COL_CPU, 4, 3, "CPU", "C"},
     {TASK_FORMAT_COL_LCPU, 5, 3, "LCPU", "L"},
     {TASK_FORMAT_COL_AFF, 4, 2, "AFF", "A"},
@@ -103,6 +103,26 @@ const task_format_column_spec_t *task_format_column_spec(
     if ((uint32_t)id >= TASK_FORMAT_COL_COUNT)
         return NULL;
     return &g_task_format_columns[id];
+}
+
+const char *task_format_wait_reason(const task_snapshot_t *task)
+{
+    if (!task || task->transition==TASK_TRANSITION_INVALID) return "unknown";
+    if (task->transition==TASK_TRANSITION_EXIT) return "exiting";
+    if (task->state==TASK_ZOMBIE) return "exited";
+    if (task->transition==TASK_TRANSITION_WAKE || task->wake_intent.stage!=TASK_WAKE_INTENT_NONE)
+        return "waking";
+    if (task->wait_active || task->transition==TASK_TRANSITION_WAIT) {
+        switch (task->wait_kind) {
+        case TASK_WAIT_SEMAPHORE: return "semaphore";
+        case TASK_WAIT_TIMER_SLEEP: return "timer";
+        case TASK_WAIT_INPUT_QUEUE: return "input";
+        case TASK_WAIT_GENERIC: return "generic";
+        default: return "unknown";
+        }
+    }
+    if (task->state==TASK_READY) return "runqueue";
+    return task->state==TASK_RUNNING ? "none" : "unknown";
 }
 
 const char *task_format_state(task_state_t state, task_format_style_t style)
@@ -249,20 +269,31 @@ bool task_format_snapshot_fields(const task_snapshot_t *task,
     memset(out, 0, sizeof(*out));
 
     bool ok = task_format_pid(task->id, out->pid, sizeof(out->pid));
-    ok = ok && copy_text(style == TASK_FORMAT_COMPACT ? "R" : "Root",
-                         out->user, sizeof(out->user));
+    /* Creation flags identify a task role. They carry no account or privilege ID. */
+    bool compact = style == TASK_FORMAT_COMPACT;
+    const char *kind = task->is_idle || (task->flags & TASK_FLAG_IDLE) ? (compact ? "I" : "Idle") :
+        task->flags & TASK_FLAG_SYSTEM ? (compact ? "S" : "Sys") :
+        task->flags & TASK_FLAG_USER ? (compact ? "U" : "User") : "-";
+    ok = ok && copy_text(kind, out->kind, sizeof(out->kind));
     if (task->on_cpu || task->is_current)
         ok = ok && format_u64(task->current_cpu_slot, out->cpu,
                               sizeof(out->cpu));
     else
         ok = ok && copy_text("-", out->cpu, sizeof(out->cpu));
-    if (task->last_cpu_slot == TASK_CPU_SLOT_NONE)
+    if (!task->last_run_end_ns || task->last_run_slot == TASK_CPU_SLOT_NONE)
         ok = ok && copy_text("-", out->last_cpu, sizeof(out->last_cpu));
     else
-        ok = ok && format_u64(task->last_cpu_slot, out->last_cpu,
+        ok = ok && format_u64(task->last_run_slot, out->last_cpu,
                               sizeof(out->last_cpu));
-    ok = ok && copy_text(style == TASK_FORMAT_COMPACT ? "A" : "Any",
-                         out->affinity, sizeof(out->affinity));
+    if (task->affinity_restricted && task->allowed_count==1 &&
+        task->first_allowed_cpu < (compact ? 10u : 1000u))
+        ok = ok && format_u64(task->first_allowed_cpu, out->affinity, sizeof(out->affinity));
+    else {
+        const char *label = !task->allowed_count ? "?" :
+            !task->affinity_restricted ? (compact ? "A" : "All") :
+            task->allowed_count==1 ? (compact ? "P" : "Pin") : (compact ? "S" : "Set");
+        ok = ok && copy_text(label, out->affinity, sizeof(out->affinity));
+    }
     ok = ok && copy_text(task_format_state(task->state, style), out->state,
                          sizeof(out->state));
     ok = ok && copy_text(task_format_class(task->task_class, style),

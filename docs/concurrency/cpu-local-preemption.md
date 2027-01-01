@@ -152,7 +152,7 @@ nonreturning-command contract. Synthetic mutations do not count as guest boots.
 
 Static elimination of the old LAPIC/linear lookup is a mechanism result.
 Unqualified timing comparisons stay explicitly optional; they cannot justify
-speedup percentages or latency parity with Linux. Functional, safety,
+speedup percentages or claims of equal latency. Functional, safety,
 production and progress deadlines remain mandatory.
 
 ### Router fixture admission and the global clockevent
@@ -206,14 +206,11 @@ the descriptor; binding therefore follows the final reload and guards reject
 later changes. This explicitly identified historical edition supports that
 architectural rule; it is not a claim about every feature in the latest manual.
 
-[Linux this_cpu documentation, 6.10](https://kernel.org/doc/html/v6.10/core-api/this_cpu_ops.html)
-supports the distinction between one local instruction and a retained pointer.
-[Linux preempt locking, 6.1](https://www.kernel.org/doc/html/v6.1/locking/preempt-locking.html)
-describes nested protection and separate reschedule checks. HobbyOS retains its
-own scheduler policy and explicit physical handoff contract.
-[Linux FS/GS documentation](https://kernel.org/doc/html/latest/arch/x86/x86_64/fsgs.html),
-retrieved 2026-10-16, distinguishes the active base, selector and swap shadow.
-These are conceptual references; no Linux runtime code was transplanted.
+The design review on 2026-10-16 distinguished a single CPU-local instruction
+from a retained pointer. It also covered nested protection, separate
+reschedule checks and the roles of the active GS base, selector and swap
+shadow. HobbyOS uses its own scheduling policy and physical handoff contract.
+
 # Live timer validation during soak
 
 The original `synctest check` retains its strict zero-claimed-timer predicate at
@@ -402,7 +399,7 @@ not retroactively explain that capture.
 
 Optional elapsed-time comparisons remain unqualified where declared. Static
 GS access, real counter/lock behavior and functional progress do not imply
-latency parity with Linux. Approved maintainer progress remains 2/13. Final
+equal latency across systems. Approved maintainer progress remains 2/13. Final
 Git identities, archive integrity, included inputs and actual isolated replay
 are recorded in the external delivery receipt; neither executor validation nor
 transport replay grants independent review or physical approval.

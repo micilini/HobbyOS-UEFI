@@ -39,10 +39,9 @@ Use actual-C hosted tests with normal/UBSan/ASan and compiling causal controls,
 then local two/four-node QEMU. Physical i9 validation remains C16. Preserve all
 failed candidates, unchanged legacy controls, production TX-only and no push.
 
-Reference: Linux v6.19-rc5 `mm/page_alloc.c`, `find_next_best_node` and
-`build_zonelists`, at commit 0f61b1860cc3f52aef9036d7235ed1f017632193.
-Use the local-first and prepared-fallback concepts; HobbyOS keeps its bitmap,
-ownership and existing pressure contracts rather than importing Linux zones.
+The [NUMA design notes](numa-reference.md) explain the reasoning behind
+local allocation and the fallback list prepared at boot. HobbyOS keeps its
+PMM bitmap, ownership checks and pressure handling.
 
 ## Implementation and validation boundary
 

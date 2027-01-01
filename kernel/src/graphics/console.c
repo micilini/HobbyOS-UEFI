@@ -1,3 +1,6 @@
+#ifdef HOBBYOS_INPUT_TIMING
+#include "../core/input_timing.h"
+#endif
 #include "console.h"
 #include "../shell/serial_console.h"
 #include "graphics.h"
@@ -153,6 +156,9 @@ static void draw_char_pixels_at(char c, uint32_t cx, uint32_t cy, uint32_t fg_co
         }
         fontPtr++;
     }
+#ifdef HOBBYOS_INPUT_TIMING
+    input_timing_glyph();
+#endif
 }
 
 static void console_scroll()

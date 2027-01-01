@@ -11,7 +11,7 @@ import memory_evidence as E
 import tlb_current as T
 
 SOURCE='kernel/src/apic/lapic.c'
-TEST='scripts/tests/lapic_panic_targets_test.c'
+TEST='scripts/lapic_panic_targets_test.c'
 MUTATIONS=[
     ('firmware-target','__atomic_load_n(&cpu->state, __ATOMIC_ACQUIRE) != CPU_STATE_ONLINE ||','false ||','!sent_count'),
     ('self-target','cpu->apic_id == self','false','!sent_count'),

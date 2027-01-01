@@ -262,7 +262,7 @@ def verify_current(evidence, candidate):
     current_payloads = [(name, guest, candidate / name if name in c['artifacts'] else source,
                          receipt['payload']['files'][name]['sha256']) for name, guest, source, _ in PAYLOADS]
     payloads = verify_payloads(current_payloads, candidate / 'hobbyos.img')
-    human = (ROOT / 'docs/test-reports/TASKMAN_VISUAL_HUMAN_CHECKLIST.md').read_text()
+    human = (ROOT / 'docs/taskman-v1/TASKMAN_VISUAL_HUMAN_CHECKLIST.md').read_text()
     require('STATUS: AWAITING_HUMAN_REVIEW' in human and '[x]' not in human.lower(), 'human review checklist changed')
     return {'status': 'PASS', 'contract': 'current-taskman-visual', 'candidate_id': candidate_id,
             'checks': checks, 'container': container, 'payloads': payloads, 'human_review': 'PENDING'}
@@ -290,7 +290,7 @@ def main() -> int:
         container = verify_container(hashes)
         payloads = verify_payloads()
         checks.extend(("kernel continuity", "image container", "image payload"))
-        checklist = ROOT / "docs/test-reports/TASKMAN_VISUAL_HUMAN_CHECKLIST.md"
+        checklist = ROOT / "docs/taskman-v1/TASKMAN_VISUAL_HUMAN_CHECKLIST.md"
         text = checklist.read_text(encoding="utf-8")
         require("STATUS: AWAITING_HUMAN_REVIEW" in text,
                 "human gate not pending")

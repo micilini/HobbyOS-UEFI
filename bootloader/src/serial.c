@@ -38,9 +38,6 @@ enum
 
 #define UART_LSR_THRE (1u << 5)
 
-static int uart_probe(uint16_t base);
-static int bootinfo_add_serial_port(BootInfo *bi, uint16_t io_base);
-
 #pragma pack(push, 1)
 typedef struct
 {
@@ -84,9 +81,12 @@ typedef struct
     uint8_t InterfaceType;
     uint8_t Reserved[3];
     AcpiGas BaseAddress;
-
+    uint8_t LegacyFields[28]; /* Remaining fields of the 80-byte base table. */
 } AcpiSpcr;
 #pragma pack(pop)
+
+_Static_assert(sizeof(AcpiSpcr) == 80 && offsetof(AcpiSpcr, BaseAddress) == 40,
+               "SPCR base table layout");
 
 static uint8_t acpi_checksum8(const void *p, uint32_t len)
 {
@@ -97,384 +97,394 @@ static uint8_t acpi_checksum8(const void *p, uint32_t len)
     return sum;
 }
 
-static const AcpiSdtHeader *acpi_find_sdt(const void *rsdp_void, const char sig4[4])
+#define UART_TX_POLL_LIMIT 2000000u
+#define PCI_HANDLE_LIMIT 4096u
+#define ACPI_ROOT_ENTRY_LIMIT 1024u
+#define UART_IO_SLOTS (65536u / 8u)
+
+/* One entry per possible aligned base. Keep first-seen order even when a
+ * later source enables I/O decoding for an earlier candidate. */
+static uint16_t candidates[UART_IO_SLOTS];
+static uint8_t sources[UART_IO_SLOTS];
+static unsigned candidate_count;
+static uint8_t stalled[HOBBYOS_MAX_SERIAL_PORTS];
+
+typedef struct {
+    unsigned rsdp, root, entry, spcr, pci, bar, probe, limit;
+} DiscoveryRejections;
+static DiscoveryRejections rejected;
+
+static void add_candidate(uint64_t address, uint8_t source)
 {
-    if (!rsdp_void)
-        return NULL;
-
-    const AcpiRsdp *rsdp = (const AcpiRsdp *)rsdp_void;
-    if (memcmp(rsdp->Signature, "RSD PTR ", 8) != 0)
-        return NULL;
-
-    if (acpi_checksum8(rsdp, 20) != 0)
-        return NULL;
-
-    if (rsdp->Revision >= 2 && rsdp->Length >= sizeof(AcpiRsdp))
-    {
-        if (acpi_checksum8(rsdp, rsdp->Length) != 0)
-            return NULL;
+    if (!hobbyos_serial_base_valid(address)) {
+        ++rejected.bar;
+        return;
     }
+    unsigned slot = address / 8;
+    if (!sources[slot]) candidates[candidate_count++] = (uint16_t)address;
+    sources[slot] |= source;
+}
 
-    const AcpiSdtHeader *xsdt = NULL;
-    const AcpiSdtHeader *rsdt = NULL;
+/* Neither the XSDT payload at offset 36 nor a PCI config byte buffer
+ * guarantees alignment for the corresponding native integer. */
+static uint64_t load_le(const uint8_t *p, unsigned width)
+{
+    uint64_t value = 0;
+    for (unsigned i = 0; i < width; ++i) value |= (uint64_t)p[i] << (8 * i);
+    return value;
+}
 
-    if (rsdp->Revision >= 2 && rsdp->XsdtAddress)
-    {
-        xsdt = (const AcpiSdtHeader *)(uintptr_t)rsdp->XsdtAddress;
-        if (memcmp(xsdt->Signature, "XSDT", 4) != 0)
-            xsdt = NULL;
-        else if (acpi_checksum8(xsdt, xsdt->Length) != 0)
-            xsdt = NULL;
-    }
+/* The EFI map snapshot may contain adjacent descriptors in any order.
+ * Check the prefix before reading its length, then cover the entire body. */
+static int covered(MemoryMap *map, uint64_t start, uint64_t bytes)
+{
+    const uint64_t limit = UINT64_C(1) << 47;
+    if (!map || !map->Base || map->DescriptorSize < sizeof(EfiMemoryDescriptor) ||
+        map->DescriptorSize > 256 || map->DescriptorSize % 8 ||
+        map->Size % map->DescriptorSize || !bytes || start < EFI_PAGE_SIZE ||
+        start >= limit || bytes > limit - start) return 0;
+    uint64_t count = mmap_get_entry_count(map);
+    if (count > HOBBYOS_EFI_DESCRIPTORS) return 0;
 
-    if (!xsdt && rsdp->RsdtAddress)
-    {
-        rsdt = (const AcpiSdtHeader *)(uintptr_t)rsdp->RsdtAddress;
-        if (memcmp(rsdt->Signature, "RSDT", 4) != 0)
-            rsdt = NULL;
-        else if (acpi_checksum8(rsdt, rsdt->Length) != 0)
-            rsdt = NULL;
-    }
-
-    const AcpiSdtHeader *root = xsdt ? xsdt : rsdt;
-    if (!root)
-        return NULL;
-
-    uint32_t hdr_len = (uint32_t)sizeof(AcpiSdtHeader);
-    if (root->Length < hdr_len)
-        return NULL;
-
-    if (memcmp(root->Signature, "XSDT", 4) == 0)
-    {
-        uint32_t entries = (root->Length - hdr_len) / 8;
-        const uint64_t *table_ptrs = (const uint64_t *)((const uint8_t *)root + hdr_len);
-        for (uint32_t i = 0; i < entries; i++)
-        {
-            const AcpiSdtHeader *h = (const AcpiSdtHeader *)(uintptr_t)table_ptrs[i];
-            if (!h)
-                continue;
-            if (memcmp(h->Signature, sig4, 4) == 0)
-            {
-                if (h->Length >= sizeof(AcpiSdtHeader) && acpi_checksum8(h, h->Length) == 0)
-                    return h;
+    uint64_t end = start + bytes;
+    while (start < end) {
+        uint64_t next = start;
+        for (uint64_t i = 0; i < count; ++i) {
+            const EfiMemoryDescriptor *d = mmap_get_descriptor(map, i);
+            if (d->Type != EFI_RESERVED_MEMORY_TYPE && !mmap_is_ram(d->Type)) continue;
+            uint64_t first = d->PhysicalStart;
+            if (first > start || (first & EFI_PAGE_MASK) ||
+                d->NumberOfPages > (UINT64_MAX - first) / EFI_PAGE_SIZE) continue;
+            uint64_t last = first + d->NumberOfPages * EFI_PAGE_SIZE;
+            if (last > start) {
+                next = last;
+                break;
             }
         }
+        if (next == start) return 0;
+        start = next;
     }
-    else
-    {
-        uint32_t entries = (root->Length - hdr_len) / 4;
-        const uint32_t *table_ptrs = (const uint32_t *)((const uint8_t *)root + hdr_len);
-        for (uint32_t i = 0; i < entries; i++)
-        {
-            const AcpiSdtHeader *h = (const AcpiSdtHeader *)(uintptr_t)table_ptrs[i];
-            if (!h)
-                continue;
-            if (memcmp(h->Signature, sig4, 4) == 0)
-            {
-                if (h->Length >= sizeof(AcpiSdtHeader) && acpi_checksum8(h, h->Length) == 0)
-                    return h;
-            }
+    return 1;
+}
+
+static const AcpiSdtHeader *acpi_root(MemoryMap *map, uint64_t addr, unsigned width)
+{
+    const AcpiSdtHeader *root = (const AcpiSdtHeader *)(uintptr_t)addr;
+    if (!covered(map, addr, sizeof(*root)) ||
+        memcmp(root->Signature, width == 8 ? "XSDT" : "RSDT", 4) ||
+        root->Length < sizeof(*root) ||
+        root->Length > sizeof(*root) + width * ACPI_ROOT_ENTRY_LIMIT ||
+        (root->Length - sizeof(*root)) % width ||
+        !covered(map, addr, root->Length) || acpi_checksum8(root, root->Length)) {
+        ++rejected.root;
+        return NULL;
+    }
+    return root;
+}
+
+static void inspect_spcr(MemoryMap *map, uint64_t addr)
+{
+    const AcpiSdtHeader *header = (const AcpiSdtHeader *)(uintptr_t)addr;
+    if (!covered(map, addr, sizeof(*header))) {
+        ++rejected.entry;
+        return;
+    }
+    if (memcmp(header->Signature, "SPCR", 4)) return;
+    const AcpiSpcr *spcr = (const AcpiSpcr *)header;
+    if (header->Length < sizeof(*spcr) || header->Length > EFI_PAGE_SIZE ||
+        !covered(map, addr, header->Length) || acpi_checksum8(header, header->Length)) {
+        ++rejected.spcr;
+        return;
+    }
+
+    const AcpiGas *gas = &spcr->BaseAddress;
+    if ((spcr->InterfaceType != 0 && spcr->InterfaceType != 1 && spcr->InterfaceType != 0x12) ||
+        gas->AddressSpace != 1 || gas->BitWidth != 8 || gas->BitOffset != 0 ||
+        gas->AccessSize > 1 || !hobbyos_serial_base_valid(gas->Address)) {
+        ++rejected.spcr;
+        return;
+    }
+    add_candidate(gas->Address, HOBBYOS_SERIAL_SOURCE_SPCR);
+}
+
+static void discover_spcr(const BootInfo *boot)
+{
+    MemoryMap *map = boot->memory_map;
+    const AcpiRsdp *rsdp = boot->rsdp;
+    uint64_t addr = (uintptr_t)rsdp;
+    if (!covered(map, addr, 20) || memcmp(rsdp->Signature, "RSD PTR ", 8) ||
+        acpi_checksum8(rsdp, 20)) {
+        ++rejected.rsdp;
+        return;
+    }
+
+    const AcpiSdtHeader *root = NULL;
+    unsigned width = 8;
+    if (rsdp->Revision >= 2) {
+        if (!covered(map, addr, sizeof(*rsdp)) || rsdp->Length < sizeof(*rsdp) ||
+            rsdp->Length > EFI_PAGE_SIZE || !covered(map, addr, rsdp->Length) ||
+            acpi_checksum8(rsdp, rsdp->Length)) {
+            ++rejected.rsdp;
+            return;
         }
+        if (rsdp->XsdtAddress) root = acpi_root(map, rsdp->XsdtAddress, width);
     }
-
-    return NULL;
-}
-
-static void serial_discover_from_spcr(BootInfo *boot_info)
-{
-    if (!boot_info)
-        return;
-    if (!boot_info->rsdp)
-        return;
-
-    const AcpiSdtHeader *spcr_hdr = acpi_find_sdt(boot_info->rsdp, "SPCR");
-    if (!spcr_hdr)
-        return;
-    if (spcr_hdr->Length < sizeof(AcpiSpcr))
-        return;
-
-    const AcpiSpcr *spcr = (const AcpiSpcr *)spcr_hdr;
-
-    if (!(spcr->InterfaceType == 0 || spcr->InterfaceType == 1 || spcr->InterfaceType == 0x12))
-        return;
-
-    if (spcr->BaseAddress.AddressSpace != 1)
-        return;
-    if (spcr->BaseAddress.Address == 0)
-        return;
-
-    uint16_t io_base = (uint16_t)(spcr->BaseAddress.Address & 0xFFFF);
-    if (uart_probe(io_base))
-        bootinfo_add_serial_port(boot_info, io_base);
-}
-
-static void uart_init_115200_8n1(uint16_t base)
-{
-    outb_u8(base + UART_IER_DLM, 0x00);
-    outb_u8(base + UART_LCR, 0x80);
-    outb_u8(base + UART_RBR_THR_DLL, 0x01);
-    outb_u8(base + UART_IER_DLM, 0x00);
-    outb_u8(base + UART_LCR, 0x03);
-    outb_u8(base + UART_IIR_FCR, 0xC7);
-    outb_u8(base + UART_MCR, 0x03);
-    io_wait();
-}
-
-static int uart_wait_thre(uint16_t base)
-{
-
-    for (uint32_t spin = 0; spin < 2000000; spin++)
-    {
-        uint8_t lsr = inb_u8(base + UART_LSR);
-        if (lsr & UART_LSR_THRE)
-            return 1;
+    if (!root) {
+        width = 4;
+        root = acpi_root(map, rsdp->RsdtAddress, width);
     }
-    return 0;
+    if (!root) return;
+
+    const uint8_t *entries = (const uint8_t *)root + sizeof(*root);
+    unsigned count = (root->Length - sizeof(*root)) / width;
+    for (unsigned i = 0; i < count; ++i)
+        inspect_spcr(map, load_le(entries + i * width, width));
 }
 
-static void uart_putc(uint16_t base, char c)
+static int pci_enable_io_space(EFI_PCI_IO_PROTOCOL *pci)
 {
-    if (c == '\n')
-        uart_putc(base, '\r');
+    UINT16 command;
+    if (uefi_call_wrapper(pci->Pci.Read, 5, pci, EfiPciIoWidthUint16, 4, 1, &command)
+        != EFI_SUCCESS) return 0;
+    if (command & 1u) return 1;
 
-    if (!uart_wait_thre(base))
-    {
+    UINT16 enabled = command | 1u;
+    UINT16 readback;
+    return pci->Pci.Write &&
+           uefi_call_wrapper(pci->Pci.Write, 5, pci, EfiPciIoWidthUint16, 4, 1, &enabled)
+               == EFI_SUCCESS &&
+           uefi_call_wrapper(pci->Pci.Read, 5, pci, EfiPciIoWidthUint16, 4, 1, &readback)
+               == EFI_SUCCESS &&
+           readback == (UINT16)(command | 1u);
+}
 
+static void inspect_pci(EFI_HANDLE handle)
+{
+    EFI_PCI_IO_PROTOCOL *pci = NULL;
+    UINT8 cfg[64];
+    if (uefi_call_wrapper(BS->HandleProtocol, 3, handle, &gEfiPciIoProtocolGuid,
+                          (void **)&pci) != EFI_SUCCESS || !pci || !pci->Pci.Read ||
+        uefi_call_wrapper(pci->Pci.Read, 5, pci, EfiPciIoWidthUint8, 0, sizeof(cfg), cfg)
+            != EFI_SUCCESS) {
+        ++rejected.pci;
         return;
     }
+    if (cfg[0x0b] != 7 || (cfg[0x0a] != 0 && cfg[0x0a] != 2) ||
+        (cfg[0x0e] & 0x7f) != 0) return;
 
-    outb_u8(base + UART_RBR_THR_DLL, (uint8_t)c);
+    int enabled = 0;
+    for (unsigned i = 0; i < 6; ++i) {
+        uint32_t bar = (uint32_t)load_le(cfg + 0x10 + i * 4, 4);
+        if (!(bar & 1u)) {
+            if ((bar & 6u) == 4u) ++i; /* Skip the high half of a 64-bit MMIO BAR. */
+            continue;
+        }
+        uint64_t base = bar & ~3u;
+        if ((bar & 2u) || !hobbyos_serial_base_valid(base)) {
+            ++rejected.bar;
+            continue;
+        }
+        if (!enabled && !pci_enable_io_space(pci)) {
+            ++rejected.pci;
+            return;
+        }
+        enabled = 1;
+        add_candidate(base, HOBBYOS_SERIAL_SOURCE_PCI);
+#if HOBBYOS_SERIAL_SCAN_KNUP_OFFSETS
+        add_candidate(base + 0xc0, HOBBYOS_SERIAL_SOURCE_PCI);
+        add_candidate(base + 0xc8, HOBBYOS_SERIAL_SOURCE_PCI);
+#endif
+    }
+}
+
+static void discover_pci(void)
+{
+    EFI_HANDLE *handles = NULL;
+    UINTN count = 0;
+    if (uefi_call_wrapper(BS->LocateHandleBuffer, 5, ByProtocol, &gEfiPciIoProtocolGuid,
+                          NULL, &count, &handles) != EFI_SUCCESS) {
+        ++rejected.pci;
+        return;
+    }
+    if (!handles) {
+        if (count) ++rejected.pci;
+        return;
+    }
+    if (count > PCI_HANDLE_LIMIT) {
+        count = PCI_HANDLE_LIMIT;
+        ++rejected.limit;
+    }
+    for (UINTN i = 0; i < count; ++i) inspect_pci(handles[i]);
+    if (uefi_call_wrapper(BS->FreePool, 1, handles) != EFI_SUCCESS) ++rejected.pci;
 }
 
 static int uart_probe(uint16_t base)
 {
-
-    uint8_t lsr = inb_u8(base + UART_LSR);
-    uint8_t iir = inb_u8(base + UART_IIR_FCR);
-
-    if (lsr == 0xFF && iir == 0xFF)
-        return 0;
-
+    if (inb_u8(base + UART_LSR) == 0xff) return 0;
     uint8_t old = inb_u8(base + UART_LCR);
-    outb_u8(base + UART_LCR, (uint8_t)(old ^ 0x03));
-    uint8_t now = inb_u8(base + UART_LCR);
+    uint8_t test = old ^ 3u;
+    outb_u8(base + UART_LCR, test);
+    uint8_t actual = inb_u8(base + UART_LCR);
     outb_u8(base + UART_LCR, old);
+    return actual == test && inb_u8(base + UART_LCR) == old;
+}
 
-    if (now == 0xFF)
-        return 0;
-    if (now == old)
-        return 0;
-
+static int uart_init_115200_8n1(uint16_t base)
+{
+    outb_u8(base + UART_LCR, 0x03);
+    outb_u8(base + UART_IER_DLM, 0x00);
+    outb_u8(base + UART_LCR, 0x80);
+    if (inb_u8(base + UART_LCR) != 0x80) return 0;
+    outb_u8(base + UART_RBR_THR_DLL, 0x01);
+    outb_u8(base + UART_IER_DLM, 0x00);
+    outb_u8(base + UART_LCR, 0x03);
+    if (inb_u8(base + UART_LCR) != 0x03) return 0;
+    outb_u8(base + UART_IIR_FCR, 0xC7);
+    outb_u8(base + UART_MCR, 0x03);
+    io_wait();
     return 1;
 }
 
-static void uart_write(uint16_t base, const char *s)
+void serial_discover_ports(BootInfo *boot)
 {
-    while (*s)
-        uart_putc(base, *s++);
-}
+    if (!boot) return;
+    boot->serial.count = 0;
+    rejected = (DiscoveryRejections){0};
+    while (candidate_count) sources[candidates[--candidate_count] / 8] = 0;
+    for (unsigned i = 0; i < HOBBYOS_MAX_SERIAL_PORTS; ++i) stalled[i] = 0;
 
-static void uart_write_hex64(uint16_t base, uint64_t v)
-{
-    for (int i = 60; i >= 0; i -= 4)
-    {
-        uint8_t nibble = (v >> i) & 0xF;
-        char c = (nibble < 10) ? ('0' + nibble) : ('A' + (nibble - 10));
-        uart_putc(base, c);
-    }
-}
-
-static void pci_enable_io_space(EFI_PCI_IO_PROTOCOL *PciIo)
-{
-    UINT16 cmd = 0;
-    EFI_STATUS st;
-
-    st = uefi_call_wrapper(PciIo->Pci.Read, 5,
-                           PciIo,
-                           EfiPciIoWidthUint16,
-                           0x04,
-                           1,
-                           &cmd);
-    if (EFI_ERROR(st))
-        return;
-
-    if ((cmd & 0x0001) == 0)
-    {
-        UINT16 new_cmd = (UINT16)(cmd | 0x0001);
-        uefi_call_wrapper(PciIo->Pci.Write, 5,
-                          PciIo,
-                          EfiPciIoWidthUint16,
-                          0x04,
-                          1,
-                          &new_cmd);
-    }
-}
-
-static int bootinfo_add_serial_port(BootInfo *bi, uint16_t io_base)
-{
-    for (uint32_t i = 0; i < bi->serial.count; i++)
-    {
-        if (bi->serial.ports[i].io_base == io_base)
-            return 0;
-    }
-
-    if (bi->serial.count >= HOBBYOS_MAX_SERIAL_PORTS)
-        return -1;
-
-    bi->serial.ports[bi->serial.count].io_base = io_base;
-    bi->serial.ports[bi->serial.count].kind = HOBBYOS_SERIAL_KIND_16550_IO;
-    bi->serial.count++;
-    return 1;
-}
-
-void serial_try_init_and_write(uint16_t io_base, const char *msg)
-{
-    uart_init_115200_8n1(io_base);
-    uart_write(io_base, msg);
-}
-
-void serial_write_all(const BootInfo *boot_info, const char *msg)
-{
-    if (!boot_info)
-        return;
-
-    for (uint32_t i = 0; i < boot_info->serial.count; i++)
-    {
-        uint16_t base = boot_info->serial.ports[i].io_base;
-        /* The boot banner initializes the port; resetting here can discard queued bytes. */
-        uart_write(base, msg);
-    }
-}
-
-void serial_write_hex64_all(const BootInfo *boot_info, uint64_t value)
-{
-    if (!boot_info)
-        return;
-
-    for (uint32_t i = 0; i < boot_info->serial.count; i++)
-    {
-        uint16_t base = boot_info->serial.ports[i].io_base;
-        uart_write_hex64(base, value);
-    }
-}
-
-void serial_discover_ports(BootInfo *boot_info)
-{
-    boot_info->serial.count = 0;
-
-    serial_discover_from_spcr(boot_info);
-
-    EFI_STATUS st;
-    EFI_HANDLE *handles = NULL;
-    UINTN count = 0;
-
-    st = uefi_call_wrapper(BS->LocateHandleBuffer, 5,
-                           ByProtocol,
-                           &gEfiPciIoProtocolGuid,
-                           NULL,
-                           &count,
-                           &handles);
-    if (EFI_ERROR(st) || count == 0)
-        goto fallback;
-
-    for (UINTN i = 0; i < count; i++)
-    {
-        EFI_PCI_IO_PROTOCOL *PciIo = NULL;
-        st = uefi_call_wrapper(BS->HandleProtocol, 3,
-                               handles[i],
-                               &gEfiPciIoProtocolGuid,
-                               (void **)&PciIo);
-        if (EFI_ERROR(st) || !PciIo)
-            continue;
-
-        UINT8 cfg[256];
-        st = uefi_call_wrapper(PciIo->Pci.Read, 5,
-                               PciIo,
-                               EfiPciIoWidthUint8,
-                               0,
-                               sizeof(cfg),
-                               cfg);
-        if (EFI_ERROR(st))
-            continue;
-
-        UINT8 class_base = cfg[0x0B];
-        UINT8 class_sub = cfg[0x0A];
-
-        if (class_base != 0x07)
-            continue;
-
-        if (!(class_sub == 0x00 || class_sub == 0x02))
-            continue;
-
-        int has_io_bar = 0;
-        for (int bar = 0; bar < 6; bar++)
-        {
-            UINT32 barv = *(UINT32 *)&cfg[0x10 + bar * 4];
-            if (!barv)
-                continue;
-            if (barv & 0x1)
-            {
-                has_io_bar = 1;
-                break;
-            }
-        }
-        if (!has_io_bar)
-            continue;
-
-        pci_enable_io_space(PciIo);
-
-        for (int bar = 0; bar < 6; bar++)
-        {
-            UINT32 barv = *(UINT32 *)&cfg[0x10 + bar * 4];
-            if (!barv)
-                continue;
-
-            if (barv & 0x1)
-            {
-                uint16_t io_base = (uint16_t)(barv & ~0x3);
-
-                if (uart_probe(io_base))
-                    bootinfo_add_serial_port(boot_info, io_base);
-
-#if HOBBYOS_SERIAL_SCAN_KNUP_OFFSETS
-                uint16_t b1 = (uint16_t)(io_base + 0xC0);
-                if (uart_probe(b1))
-                    bootinfo_add_serial_port(boot_info, b1);
-
-                uint16_t b2 = (uint16_t)(io_base + 0xC8);
-                if (uart_probe(b2))
-                    bootinfo_add_serial_port(boot_info, b2);
-#endif
-            }
-        }
-    }
-
-    if (handles)
-        uefi_call_wrapper(BS->FreePool, 1, handles);
-
-fallback:
-
-    if (boot_info->serial.count == 0)
-    {
-        bootinfo_add_serial_port(boot_info, 0x3F8);
-        bootinfo_add_serial_port(boot_info, 0x2F8);
-        bootinfo_add_serial_port(boot_info, 0x3E8);
-        bootinfo_add_serial_port(boot_info, 0x2E8);
-    }
-
+    discover_spcr(boot);
+    discover_pci();
+    const uint16_t legacy[] = {0x3f8, 0x2f8, 0x3e8, 0x2e8};
+    for (unsigned i = 0; i < sizeof(legacy) / sizeof(*legacy); ++i)
+        add_candidate(legacy[i], HOBBYOS_SERIAL_SOURCE_LEGACY);
 #if HOBBYOS_SERIAL_INCLUDE_KNUP_FALLBACK
-    bootinfo_add_serial_port(boot_info, 0x40C0);
-    bootinfo_add_serial_port(boot_info, 0x40C8);
+    add_candidate(0x40c0, HOBBYOS_SERIAL_SOURCE_CONFIG);
+    add_candidate(0x40c8, HOBBYOS_SERIAL_SOURCE_CONFIG);
 #endif
+
+    /* PCI may just have enabled an SPCR or configured port. Only now
+     * probe and program each distinct base, once, in discovery order. */
+    for (unsigned i = 0; i < candidate_count; ++i) {
+        if (boot->serial.count == HOBBYOS_MAX_SERIAL_PORTS) {
+            rejected.limit += candidate_count - i;
+            break;
+        }
+        uint16_t base = candidates[i];
+        if (!uart_probe(base) || !uart_init_115200_8n1(base)) {
+            ++rejected.probe;
+            continue;
+        }
+        boot->serial.ports[boot->serial.count++] = (HobbyOSSerialPort){
+            .io_base = base, .kind = HOBBYOS_SERIAL_KIND_16550_IO,
+            .sources = sources[base / 8]
+        };
+    }
 }
 
-void serial_broadcast_boot_banner(const BootInfo *boot_info)
+/* Starting at the banner, a single THRE timeout silences this port for
+ * the rest of EFI. Neither a newline nor another log fragment retries it. */
+static int uart_send(unsigned index, uint16_t base, char c)
 {
-    const char *msg = "\nHobbyOS Started (UEFI Bootloader)\n";
+    if (stalled[index]) return 0;
+    for (unsigned spin = 0; spin < UART_TX_POLL_LIMIT; ++spin) {
+        uint8_t lsr = inb_u8(base + UART_LSR);
+        if (lsr == 0xff) break;
+        if (lsr & UART_LSR_THRE) {
+            outb_u8(base + UART_RBR_THR_DLL, (uint8_t)c);
+            return 1;
+        }
+    }
+    stalled[index] = 1;
+    return 0;
+}
 
-    for (uint32_t i = 0; i < boot_info->serial.count; i++)
-    {
-        uint16_t base = boot_info->serial.ports[i].io_base;
-        serial_try_init_and_write(base, msg);
+static unsigned port_count(const BootInfo *boot)
+{
+    return boot && boot->serial.count <= HOBBYOS_MAX_SERIAL_PORTS ? boot->serial.count : 0;
+}
+
+void serial_write_all(const BootInfo *boot, const char *msg)
+{
+    if (!msg) return;
+    for (unsigned i = 0; i < port_count(boot); ++i) {
+        uint16_t base = boot->serial.ports[i].io_base;
+        for (const char *s = msg; *s; ++s) {
+            if (*s == '\n' && !uart_send(i, base, '\r')) break;
+            if (!uart_send(i, base, *s)) break;
+        }
+    }
+}
+
+static void write_hex(const BootInfo *boot, uint64_t value, unsigned width)
+{
+    char text[17];
+    text[width] = 0;
+    while (width) {
+        text[--width] = "0123456789ABCDEF"[value & 15u];
+        value >>= 4;
+    }
+    serial_write_all(boot, text);
+}
+
+void serial_write_hex64_all(const BootInfo *boot, uint64_t value)
+{
+    write_hex(boot, value, 16);
+}
+
+void serial_broadcast_boot_banner(const BootInfo *boot)
+{
+    for (unsigned i = 0; i < port_count(boot); ++i) {
+        const HobbyOSSerialPort *port = &boot->serial.ports[i];
+        /* A legacy list with no provenance was never programmed. */
+        if (!port->sources && !uart_init_115200_8n1(port->io_base)) stalled[i] = 1;
+    }
+    serial_write_all(boot, "\nHobbyOS Started (UEFI Bootloader)\n");
+}
+
+static void write_count(const BootInfo *boot, const char *label, unsigned value)
+{
+    char text[11];
+    char *p = text + sizeof(text);
+    *--p = 0;
+    do {
+        *--p = '0' + value % 10;
+        value /= 10;
+    } while (value);
+    serial_write_all(boot, label);
+    serial_write_all(boot, p);
+}
+
+void serial_report_discovery(const BootInfo *boot)
+{
+    if (!boot) return;
+    unsigned count = port_count(boot);
+    unsigned total = rejected.rsdp + rejected.root + rejected.entry + rejected.spcr +
+                     rejected.pci + rejected.bar + rejected.probe + rejected.limit;
+    if (!count) {
+        Print(L"[SERIAL][UEFI] ports=0 rejected=%u rsdp=%u root=%u entry=%u spcr=%u pci=%u bar=%u probe=%u limit=%u\r\n",
+              total, rejected.rsdp, rejected.root, rejected.entry, rejected.spcr,
+              rejected.pci, rejected.bar, rejected.probe, rejected.limit);
+        return;
+    }
+    write_count(boot, "[SERIAL][UEFI] ports=", count);
+    write_count(boot, " rejected=", total);
+    write_count(boot, " rsdp=", rejected.rsdp);
+    write_count(boot, " root=", rejected.root);
+    write_count(boot, " entry=", rejected.entry);
+    write_count(boot, " spcr=", rejected.spcr);
+    write_count(boot, " pci=", rejected.pci);
+    write_count(boot, " bar=", rejected.bar);
+    write_count(boot, " probe=", rejected.probe);
+    write_count(boot, " limit=", rejected.limit);
+    serial_write_all(boot, "\n");
+    for (unsigned i = 0; i < count; ++i) {
+        const HobbyOSSerialPort *port = &boot->serial.ports[i];
+        write_count(boot, "[SERIAL][UEFI] order=", i);
+        serial_write_all(boot, " io=0x");
+        write_hex(boot, port->io_base, 4);
+        serial_write_all(boot, " sources=0x");
+        write_hex(boot, port->sources, 2);
+        serial_write_all(boot, stalled[i] ? " tx=stalled\n" : " tx=ready\n");
     }
 }

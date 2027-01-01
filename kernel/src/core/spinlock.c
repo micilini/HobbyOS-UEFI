@@ -3,6 +3,9 @@
 #include "../smp/cpu_local.h"
 #include "concurrency_measurement.h"
 #include "preempt.h"
+#ifdef HOBBYOS_INPUT_TIMING
+#include "input_intervals.h"
+#endif
 
 /* P orders node publication. A orders admission. D counts every admission
  * until release, including a pending, direct or still unpublished position. */
@@ -382,6 +385,9 @@ int spin_trylock(spinlock_t *lock)
 #if defined(HOBBYOS_CONCURRENCY_MEASURE) && HOBBYOS_CONCURRENCY_MEASURE
     uint64_t observation = concurrency_measurement_lock_begin(lock, true);
 #endif
+#ifdef HOBBYOS_INPUT_TIMING
+    uint64_t wait_start = input_intervals_before();
+#endif
 #if HOBBYOS_LOCK_VALIDATOR
     lock_validation_token_t validation=lock_validator_begin(lock,true,(uintptr_t)__builtin_return_address(0));
     validation.before=lock_validator_attempt_stamp(validation.attempt.token);
@@ -394,6 +400,9 @@ int spin_trylock(spinlock_t *lock)
 #endif
 #if defined(HOBBYOS_CONCURRENCY_MEASURE) && HOBBYOS_CONCURRENCY_MEASURE
         concurrency_measurement_lock_end(observation, true, false);
+#endif
+#ifdef HOBBYOS_INPUT_TIMING
+        input_intervals_acquire(wait_start, (uintptr_t)lock, false);
 #endif
         preempt_enable();
         return 0;
@@ -411,10 +420,16 @@ int spin_trylock(spinlock_t *lock)
 #if defined(HOBBYOS_CONCURRENCY_MEASURE) && HOBBYOS_CONCURRENCY_MEASURE
         concurrency_measurement_lock_end(observation, true, false);
 #endif
+#ifdef HOBBYOS_INPUT_TIMING
+        input_intervals_acquire(wait_start, (uintptr_t)lock, false);
+#endif
         preempt_enable();
         return 0;
     }
     QUEUE_EVENT(try_success, SPINLOCK_HELD, 0);
+#ifdef HOBBYOS_INPUT_TIMING
+    input_intervals_acquire(wait_start, (uintptr_t)lock, true);
+#endif
 #if HOBBYOS_LOCK_VALIDATOR
     lock_validator_acquired(validation,true,false,lock_validator_attempt_stamp(validation.attempt.token));
 #endif
@@ -432,6 +447,9 @@ void spin_lock(spinlock_t *lock)
     preempt_disable();
 #if defined(HOBBYOS_CONCURRENCY_MEASURE) && HOBBYOS_CONCURRENCY_MEASURE
     uint64_t observation = concurrency_measurement_lock_begin(lock, false);
+#endif
+#ifdef HOBBYOS_INPUT_TIMING
+    uint64_t wait_start = input_intervals_before();
 #endif
 #if HOBBYOS_LOCK_VALIDATOR
     lock_validation_token_t validation=lock_validator_begin(lock,false,(uintptr_t)__builtin_return_address(0));
@@ -458,6 +476,9 @@ void spin_lock(spinlock_t *lock)
     if (!fast)
         queue_publish(lock, state >> QUEUE_A_SHIFT);
     QUEUE_EVENT(acquired, state, fast ? QUEUE_MASK : state >> QUEUE_A_SHIFT);
+#ifdef HOBBYOS_INPUT_TIMING
+    input_intervals_acquire(wait_start, (uintptr_t)lock, true);
+#endif
 #if HOBBYOS_LOCK_VALIDATOR
     lock_validator_acquired(validation,true,distance!=0,lock_validator_attempt_stamp(validation.attempt.token));
 #endif
@@ -468,6 +489,9 @@ void spin_lock(spinlock_t *lock)
 
 static void spin_release(spinlock_t *lock)
 {
+#ifdef HOBBYOS_INPUT_TIMING
+    input_intervals_release((uintptr_t)lock);
+#endif
 #if defined(HOBBYOS_IRQ_ENTRY_DIAGNOSTIC) && HOBBYOS_IRQ_ENTRY_DIAGNOSTIC
     irq_latency_interior_before_unlock((uintptr_t)lock);
 #endif

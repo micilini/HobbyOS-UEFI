@@ -5,7 +5,7 @@ select `--schema-version 5` in the verifier. Schema 5 implements the owner's rev
 optimization policy: 50 us remains a reported reference, while correctness,
 transport, clock/observer validity and complete coverage still determine
 whether a diagnostic is qualified. It never grants comparative or full
-implementation acceptance. See [the policy and Linux comparison](linux-latency-comparison.md).
+implementation acceptance. See [the policy and reference measurements](reference-latency-comparison.md).
 The schema-4 `irqlatency serial` instructions and strict historical verdicts
 below remain available for exact replay. USB deployment is separate from
 building and testing a new candidate in QEMU. The controlled RX profile uses
@@ -167,7 +167,7 @@ loads. An unchanged open tag identifies a software interval, which can
 also include an interrupt. The tag cannot prove overlap with an MMIO
 instruction, exclude other HPET consumers or establish the cause of a
 latency peak. The added memory traffic and preemption pins can affect
-the run. A virtual sibling can run on any host processor allowed by Linux.
+the run. A virtual sibling can run on any host CPU in its affinity mask.
 
 The reader checks boot APIC identities, reciprocal topology, identity
 across series, final counters against both calibration ledgers, probe
@@ -208,7 +208,7 @@ production profile excludes this state and these operations.
 
 ### Physical serial capture
 
-On the receiving Linux machine, start picocom before booting HobbyOS:
+Start picocom on the receiving machine before booting HobbyOS.
 
 ```bash
 sudo picocom --baud 115200 --flow n --parity n --databits 8 --stopbits 1 --logfile "$HOME/hobbyos-physical-$(date +%Y%m%d-%H%M%S).log" /dev/ttyUSB0

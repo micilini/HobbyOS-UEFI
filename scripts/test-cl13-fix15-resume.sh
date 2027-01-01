@@ -300,18 +300,18 @@ finalize_resume(){
   grep -Fq '[CL13][SOAK] PASS smp=8 accel=kvm' \
     "$artifact_dir/cl13-soak-smp8-kvm.log"
   grep -Fq 'Status: APPROVED' \
-    docs/test-reports/TMV1-CL-13-FIX15-taskman-transaction-batching.md
+    docs/taskman-v1/TMV1-CL-13-FIX15-taskman-transaction-batching.md
   grep -Fq 'TMV1-CL-13-FIX15: APPROVED' \
-    docs/test-reports/TMV1-CL-13-taskman-v1-certification.md
+    docs/taskman-v1/TMV1-CL-13-taskman-v1-certification.md
   grep -Fq 'FIX15: APPROVED' \
-    docs/test-reports/TMV1-CL-13-FIX14-modal-ownership-vs-global-heap.md
+    docs/taskman-v1/TMV1-CL-13-FIX14-modal-ownership-vs-global-heap.md
   git diff --check
   git status --short >"$artifact_dir/cl13fix15-pre-stage-status.log"
   git diff --stat >"$artifact_dir/cl13fix15-pre-stage-stat.log"
   git diff >"$artifact_dir/cl13fix15-pre-stage.diff"
 
   stage=commit
-  git add AGENTS.md docs/development/build-and-qemu.md docs/test-reports \
+  git add AGENTS.md docs/development/build-and-qemu.md docs/taskman-v1 \
     kernel makefile scripts/*.sh scripts/*.py
   ! git diff --cached --name-only | grep -E \
     '(^|/)(ROADMAP_TASKMAN_V1_CLOSURE_HARDENING\.md|artifacts|\.qemu|kernel\.elf|hobbyos\.img|.*\.(o|d|su|log|json|tsv|env|tar\.gz))$'

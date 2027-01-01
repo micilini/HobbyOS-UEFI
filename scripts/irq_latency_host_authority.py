@@ -85,7 +85,7 @@ def cgroups(pid):
 def qmp_identity(argv):
     argument = argv[argv.index('-qmp')+1]
     if not argument.startswith('unix:'):
-        raise ValueError('host CPU identity needs the owned QMP Unix socket')
+        raise ValueError('host CPU identity needs the owned QMP local socket')
     transcript = []
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
         client.settimeout(5)

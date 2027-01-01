@@ -13,6 +13,7 @@
 #include "../../core/clock.h"
 #include "../../core/scheduler.h"
 #include "../serial_console.h"
+#define PHYSICAL_REFERENCE_POLICY "reference-comparative-v1"
 #ifdef HOBBYOS_SERIAL_PROOF_CONTROL
 #define PHYSICAL_REFERENCE_SCHEMA 6u
 #else
@@ -56,7 +57,7 @@ static int physical_serial_run(bool reference)
     if (!runtime_ready_is_test_ready()) return physical_serial_start_failure(session,"boot_not_ready",reference);
     if (!stack_test_emit_checked("[PHYSICAL_LATENCY][BEGIN] version=%u build=0x%llx cpus=%u role=PHYSICAL_DIAGNOSTIC transport=uart-115200-8n1 proof_output=3 budget_ns=50000 boot_ready=%u%s\n",
                         reference ? PHYSICAL_REFERENCE_SCHEMA : 4u,(unsigned long long)session,g_cpu_count,runtime_ready_is_test_ready()?1u:0u,
-                        reference ? " budget_role=REFERENCE_ONLY policy=linux-comparative-v1" : ""))
+                        reference ? " budget_role=REFERENCE_ONLY policy=" PHYSICAL_REFERENCE_POLICY : ""))
         return physical_serial_start_failure(session,"opening_transport",reference);
     int prepared=irq_latency_test_proof(true,session,1);
     int begun=prepared ? 1 : irq_latency_test_begin();
@@ -86,9 +87,9 @@ static int physical_serial_run(bool reference)
         (unsigned long long)summary.maximum_ns,summary.maximum_cpu,summary.maximum_path,
         !available ? "UNAVAILABLE" : reference ? (qualified ? "QUALIFIED" : "UNQUALIFIED") :
             below ? "BELOW_BUDGET_OBSERVED" : "REJECTED",
-        reference ? (!qualified ? " policy=linux-comparative-v1 reference=UNAVAILABLE" :
-                     summary.over_budget ? " policy=linux-comparative-v1 reference=EXCEEDED" :
-                                          " policy=linux-comparative-v1 reference=BELOW") : "");
+        reference ? (!qualified ? " policy=" PHYSICAL_REFERENCE_POLICY " reference=UNAVAILABLE" :
+                     summary.over_budget ? " policy=" PHYSICAL_REFERENCE_POLICY " reference=EXCEEDED" :
+                                          " policy=" PHYSICAL_REFERENCE_POLICY " reference=BELOW") : "");
     if (!emitted) return physical_serial_start_failure(session,"closing_transport",reference);
     return complete && emitted && (reference ? qualified : below) && !serial_proof_failure_mask() ? 0 : 1;
 }

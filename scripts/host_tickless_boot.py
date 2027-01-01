@@ -1,8 +1,8 @@
 """Prepare and audit a bounded host boot; never install, arm or reboot it.
 
 This is environment preparation, not guest timing qualification. The supported
-GRUB layout is deliberately narrow: the existing first Ubuntu entry is retained
-byte for byte except its title/ID and the three declared Linux arguments.
+GRUB layout is deliberately narrow: the existing first host entry is retained
+byte for byte except its title/ID and the three declared kernel arguments.
 """
 import argparse
 import hashlib

@@ -6,7 +6,7 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-NORMAL = "help clear version mem shutdown restart cpu pci acpi echo ps kill taskman".split()
+NORMAL = "help clear version mem shutdown restart cpu pci diag acpi echo ps kill taskman".split()
 DEVELOPMENT = "panic irq usbdiag smpstress taskdiag tasktest schedtest synctest accounttest killtest reaptest inputtest modaltest taskmantest diagnosticresulttest locktest alloctest profiletest ptinspect tlbtest mappingtest lowmap wxtest stacktest phystest rammap cpustate memmap concurrency cpulocal clockdiag".split()
 ALIASES = {"int": "irq", "pnc": "panic", "usb": "usbdiag", "stress": "smpstress", "td": "taskdiag", "tt": "tasktest", "st": "schedtest", "kt": "killtest", "rt": "reaptest", "it": "inputtest", "mt": "modaltest", "tmt": "taskmantest", "accttest": "accounttest", "sync-test": "synctest"}
 
@@ -15,7 +15,7 @@ def main():
     headers = '#include <assert.h>\n#include <string.h>\n#include "kernel/src/shell/commands/registry.h"\n'
     stubs = "\n".join(f"int cmd_{name}(int argc, char **argv) {{ (void)argc; (void)argv; return 7; }}" for name in NORMAL + DEVELOPMENT + ["irqlatency", "lockdiag"])
     source = headers + stubs + '\nint diagnostic_result_complete(const char *name, int rc) { assert(name && *name); return rc; }\nint main(void) {\nuint64_t violations=99; uint32_t count=0; assert(shell_registry_validate(&violations) && violations==0); assert(shell_registry_get_all(&count));\n'
-    source += 'assert(count == 13 + (DEVELOPMENT_ENABLED ? 31 : 0) + (LATENCY_ENABLED ? 1 : 0) + LOCK_DIAGNOSTIC_ENABLED);\n'
+    source += 'assert(count == 14 + (DEVELOPMENT_ENABLED ? 31 : 0) + (LATENCY_ENABLED ? 1 : 0) + LOCK_DIAGNOSTIC_ENABLED);\n'
     source += 'assert(!shell_registry_find(NULL)); assert(!shell_registry_find("")); assert(!shell_registry_find("unknown-command"));\n'
     for name in NORMAL:
         source += f'assert(shell_registry_find("{name}"));\n'

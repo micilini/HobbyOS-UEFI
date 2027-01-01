@@ -12,12 +12,12 @@ to remain at 1/13 while waiting for qualified virtual timing comparisons.
 Repeated finite investigations did not establish the required temporal authority
 in the available QEMU/KVM environment. This does not establish that measurement
 is universally impossible, that the clock is defective, that every excess comes
-from the host, or that HobbyOS matches Linux latency. The measurement state
+from the host, or that HobbyOS matches the reference guest. The measurement state
 remains `BLOCKED_TIMING_AUTHORITY` / `INCOMPLETE_QUALIFIED_SERIES`; it no longer
 blocks development by itself under this explicit decision. Original failures
 and rejected probes retain their original results.
 
-Continue comparisons against Debian/Linux in QEMU when equivalent boundaries,
+Repeat the QEMU comparison when both guests have equivalent boundaries,
 workloads, identities and measurement authority are available. If a comparison
 cannot be measured with sufficient authority in that environment, document the
 specific missing capability and classify that comparison as optional and
@@ -65,7 +65,7 @@ replays remain distinct; replay does not create additional boots.
 
 Clean-cycle request counts changed from 4 in the global-writeback baseline to
 3 in the predecessor and 1 in the accepted runtime. Clean acquisition changed
-from 3 to 2 to 0 requests. The measured Debian implementation also had 0 on
+from 3 to 2 to 0 requests. The reference guest also recorded 0 on
 acquisition and 1 for its cycle. A 75% reduction in cycle request count is not
 a demonstrated 75% speedup, equal latency or whole-system superiority.
 
@@ -93,7 +93,7 @@ without indicated loss or decode errors. This proves host-helper replay, not
 guest causality, continuous residency or a guest/host clock bridge. The same-boot
 vDSO reconstruction remains explicitly identified as derived input.
 
-The three retained Debian 6.12.111 boots provide 27 measurements. Their nine
+The three retained boots of guest kernel 6.12.111 provide 27 measurements. Their nine
 valid 16-KiB BAR cycles span 15,381–169,209 ns, and acquisitions 577–2,110 ns.
 They do not implement the same observer qualification or full IRQ-disabled
 boundary. No qualified latency ranking follows. An observer envelope of a few

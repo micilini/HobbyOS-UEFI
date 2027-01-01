@@ -88,6 +88,7 @@ static task_id_t g_next_task_id,g_test_reap_hold_ids[TEST_REAP_HOLD_MAX];
 static uint64_t g_next_lifecycle_generation;
 static uint8_t g_test_hold_next_ready,g_test_hold_next_reap,g_test_quiet_lifecycle;
 static task_reaper_stats_t g_reaper_stats;
+static uint64_t g_pending_release_bytes;
 static unsigned checks,cases,allocated,freed,discarded,retired,published;
 static bool host_if,expected_panic,current,mutate_after_claim;
 static jmp_buf panic_return;
@@ -97,15 +98,36 @@ static enum failure failure;
 enum { HOST_TASKS=20 };
 static task_t tasks[HOST_TASKS];
 static unsigned char payloads[HOST_TASKS][STACK_SIZE] __attribute__((aligned(4096)));
-static struct { bool acquired,bound,published,released,freed; uint64_t id,life; } owners[HOST_TASKS];
+static struct { bool acquired,bound,published,released,freed,accounted; uint64_t id,life; } owners[HOST_TASKS];
 #define CHECK(x) do {++checks;if(!(x)){fprintf(stderr,"scheduler stack check %u line %u: %s\n",checks,__LINE__,#x);exit(1);}} while(0)
 
 static unsigned task_index(const task_t *task)
 { CHECK(task>=tasks && task<tasks+HOST_TASKS);return (unsigned)(task-tasks); }
 static unsigned handle_index(stack_handle_t h)
 { CHECK(h.slot>=128 && h.slot<128+HOST_TASKS && h.generation==7);return h.slot-128; }
-static void *kmalloc(size_t bytes)
+static void *kmalloc_shared(size_t bytes)
 { CHECK(!g_scheduler_lock.word && !g_scheduler_cpus[0].runqueue.lock.word && bytes==sizeof(task_t));if(failure==TASK_ALLOC)return NULL;CHECK(allocated<HOST_TASKS);return &tasks[allocated++]; }
+
+/* The heap is a controlled boundary. Only the task lifetime may open and
+ * close an account. Neither event may nest inside scheduler locks. */
+static void heap_owner_begin(uint64_t id, uint64_t generation)
+{
+    CHECK(allocated && !host_if && !registry_held && !g_scheduler_lock.word &&
+          !g_scheduler_cpus[0].runqueue.lock.word);
+    unsigned i=allocated-1;
+    CHECK(!owners[i].accounted && !tasks[i].state_lock_ready && owners[i].acquired &&
+          id && generation && tasks[i].id==id && tasks[i].lifecycle_generation==generation);
+    owners[i].accounted=true;
+}
+static void heap_owner_end(uint64_t id, uint64_t generation)
+{
+    CHECK(!registry_held && !g_scheduler_lock.word && !g_scheduler_cpus[0].runqueue.lock.word);
+    unsigned i=0;
+    while (i<allocated && (tasks[i].id!=id || tasks[i].lifecycle_generation!=generation)) ++i;
+    CHECK(i<allocated && owners[i].accounted && !owners[i].released &&
+          !tasks[i].state_lock_ready && !tasks[i].registry_registered);
+    owners[i].accounted=false;
+}
 static void kfree(void *p)
 { unsigned i=task_index(p);CHECK(!g_scheduler_lock.word && !g_scheduler_cpus[0].runqueue.lock.word && !owners[i].freed && (!owners[i].acquired || owners[i].released));
 #ifdef HOBBYOS_TASK_STATE_ADAPTER
@@ -143,6 +165,7 @@ void spin_unlock(spinlock_t *lock)
  * implementations and threaded transfer/claim tests are compiled separately. */
 task_state_result_t task_state_init(task_t *task)
 {
+    CHECK(owners[task_index(task)].accounted);
     CHECK(!host_if && !task->state_lock_ready && task->id && task->lifecycle_generation);
     task->state_lock_ready=1;task->state_lock_lifecycle=task->lifecycle_generation;return TASK_STATE_OK;
 }
@@ -186,12 +209,16 @@ bool kernel_stack_publish(stack_handle_t h)
 void kernel_stack_discard(stack_handle_t h)
 {
     unsigned i=handle_index(h);CHECK(!g_scheduler_lock.word && !owners[i].published && owners[i].acquired && !owners[i].released && !tasks[i].registry_registered);
+    CHECK(!owners[i].accounted);
     owners[i].released=true;++discarded;
 }
 void kernel_stack_retire(stack_handle_t h,uint64_t id,uint64_t life)
 {
     unsigned i=handle_index(h);CHECK(host_if && !g_scheduler_lock.word && owners[i].published && !owners[i].released &&
         id==owners[i].id && life==owners[i].life && tasks[i].reap_claimed && !tasks[i].registry_registered && !tasks[i].on_cpu);
+    CHECK(!owners[i].accounted);
+    CHECK(scheduler_pending_release_bytes()==(g_reaper_stats.current_zombies+
+          g_reaper_stats.free_inflight)*(sizeof(task_t)+STACK_SIZE));
     if(failure==RETIRE)kpanic("HOSTED retirement remains quarantined");
     owners[i].released=true;++retired;
 }
@@ -379,9 +406,12 @@ bool task_registry_counts(task_t *t,uint32_t *refs,uint64_t *gets,uint64_t *puts
 
 static unsigned reap_and_drain(void)
 {
+    uint64_t before=scheduler_pending_release_bytes();
     unsigned count=scheduler_reap_zombies(3000);
     CHECK(host_if && !registry_held && g_reaper_stats.retired_pending==count);
+    CHECK(scheduler_pending_release_bytes()==before);
     rcu_host_drain();
+    CHECK(scheduler_pending_release_bytes()==before-count*(sizeof(task_t)+STACK_SIZE));
     return count;
 }
 
@@ -400,6 +430,8 @@ static void reset(void)
     registry_held=false;
 #endif
     memset(&g_scheduler_lock,0,sizeof(g_scheduler_lock));memset(&g_reaper_stats,0,sizeof(g_reaper_stats));
+    scheduler_publish_pending_release();
+    CHECK(scheduler_pending_release_bytes()==0);
     memset(g_test_reap_hold_ids,0,sizeof(g_test_reap_hold_ids));list_init(&g_all_tasks);
     allocated=freed=discarded=retired=published=0;g_next_task_id=41;g_next_lifecycle_generation=73;
     g_test_hold_next_ready=g_test_hold_next_reap=0;g_test_quiet_lifecycle=1;host_if=true;
@@ -421,6 +453,8 @@ static void create_ok(void)
 static void zombie(task_t *t)
 {
     CHECK(t->state!=TASK_ZOMBIE);++g_reaper_stats.current_zombies;
+    scheduler_publish_pending_release();
+    CHECK(scheduler_pending_release_bytes()==g_reaper_stats.current_zombies*(sizeof(task_t)+STACK_SIZE));
     t->state=TASK_ZOMBIE;t->queue_membership=TASK_QUEUE_NONE;
     t->exit_started=t->cleanup_started=t->cleanup_done=t->lifecycle_notify_started=t->lifecycle_notify_completed=1;
     t->exit_reason=TASK_EXIT_NORMAL;t->zombie_generation=9;

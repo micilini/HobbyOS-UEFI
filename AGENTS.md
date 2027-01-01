@@ -5,12 +5,26 @@ Kernel x86_64 freestanding em C. O layout principal é `bootloader/`, `kernel/`,
 
 ## Current maintainer acceptance
 
+William accepted the platform power checks for HobbyOS 0.5 on 2026-12-31.
+Both commands passed in the two virtual guests and on the physical i9.
+See docs/platform/VALIDACAO.md and docs/platform/HARDWARE.md. Direct
+ACPI S5 on the PRIME Z690-A is the first follow-up. Preserve the verified
+UEFI shutdown path and production serial output policy.
+
+The release branch consolidates the work above Kernel-Version. Historical
+commit IDs and file inventories identify the original validation inputs.
+Use the matching archived sources for historical replays. The active host
+checks use C sources in scripts/ alongside their runners. Generated images,
+QEMU state and test output stay outside the published tree.
+
+## Previous SMP and NUMA acceptance
+
 On 2026-12-30 William accepted closure upon the executor's approval.
 PASS_TOTAL_EXECUTOR_C16 closes the original cycle (13/13) and the
 SRAT/NUMA extension (4/4). See docs/concurrency/c16-executor-closure.md.
 Preserve production TX-only, the measured EXCEEDED result and the 50 µs
-waiver. Physical coverage was one compatibility node. The later 0.4 change
-affects only the displayed version. William authorized publishing the
+waiver. Physical coverage was one compatibility node. The display change
+in `241da27` followed the physical campaign. William authorized publishing the
 consolidated feat/smp-concurrency branch and will handle the PR and merge.
 
 William requested removal of the local working backups, build artifacts
@@ -25,7 +39,7 @@ C16-A passed on 2026-12-29 at frozen runtime
 passed all 65 commands with original reads denied in parent and child.
 See docs/concurrency/c16-a-software.md and NUMA_RESUME.md. Preserve the
 full local evidence including the interrupted timer attempt and compiler
-failure. C16-B starts with the i9 in Linux, then separate operator steps
+failure. C16-B starts with the i9 running its host system, then separate operator steps
 for GRUB, serial and bare metal. Keep exact software-tested profiles,
 the physical C12 contracts, three interleaved pairs per workload and the
 50 µs waiver. Production stays TX-only. No C16 total or acceptance yet.
@@ -56,7 +70,7 @@ one-delivery oracle and require the integrated matrix on this new freeze.
 
 William accepted the C15 closure and authorized C16 with “Então ja podemos
 iniciar... Vai fundo!”. Accepted extension progress is 3/4. Complete the
-integrated local C16-A matrix on a frozen revision before i9 Linux, COM or
+integrated local C16-A matrix on a frozen revision before i9 host, COM or
 media work in C16-B. Preserve the full roadmap, explicit CPU/RAM/NUMA
 geometries, actual-C and guest proofs, resource admission, failures and fresh
 portable replay. C16-B uses the exact software-validated candidates through
@@ -73,7 +87,7 @@ were denied in parent and child. Preserve all prior failures, the raw reader
 correction and the first ZIP executable-mode refusal; final replay restored
 modes from the unchanged archive. Executor progress is 3/4; separately recorded
 maintainer acceptance is C13/C14 (2/4). C16 is next: integrated local software
-first, then i9 Linux and bare metal via GRUB/serial. No physical work or push
+first, then i9 host and bare metal via GRUB/serial. No physical work or push
 was performed in C15. See docs/concurrency/c15-executor-closure.md.
 
 William accepted C14 and authorized C15 with “Vamos para a próxima!” after
@@ -118,7 +132,7 @@ denied original-project reads in parent and child. C13 changes no allocation
 or scheduling policy. That receipt predates the separate C13 acceptance above.
 See docs/concurrency/c13-executor-closure.md and NUMA_RESUME.md.
 The completed C14 successor is recorded above. Keep C13–C15 local;
-the other Linux and physical i9 stay reserved for C16. No push.
+the i9 host and bare metal stay reserved for C16. No push.
 
 On 2026-12-28 William accepted C12's completed executor result and authorized
 starting SRAT/NUMA on the existing `feat/smp-concurrency` branch. The original
@@ -126,7 +140,7 @@ cycle is closed at 13/13. Name the four new phases C13–C16: discovery and
 immutable descriptive topology; local-preference page allocation; scheduler
 proximity; integrated software and final i9 validation. The former N4 and N5
 are combined in C16 without removing requirements. C13–C15 validation stays
-on the notebook using hosted C and QEMU. Use the other Linux and physical i9
+on the notebook using hosted C and QEMU. Use the i9 host and bare metal
 only in C16. The COM is disconnected; no early physical execution or media
 write. C13 is authorized now, with its complete local gates, documentation,
 evidence and local commit. Preserve global allocation and scheduling policy
@@ -289,7 +303,7 @@ existing GRUB with a fresh menu/session correlation; no media rewrite follows.
 This changes preboot conditioning, not in-run thermal evidence or C12 status.
 
 After selecting C3 manually, William reported `failed to open root volume`
-and requested returning to Linux and fixing GRUB serial as well. This resumes
+and requested returning to the host and fixing GRUB serial as well. This resumes
 the automatic-menu correction; retain both failed physical attempts and the
 explicit manual fallback's limits. A larger virtual disk reproduced the EFI
 filesystem-handle failure. The GRUB generator now binds its root to the firmware
@@ -358,7 +372,7 @@ seeds, windows, deadlines, qualification and production TX-only unchanged.
 The 50 us reference is no longer an owner acceptance target; preserve its
 actual measured values and EXCEEDED status. Neither decision supplies total
 C12 acceptance. William paused and then explicitly resumed work, confirming
-the i9 in Linux on 2026-12-27. See SERIAL_RESUME.md and private attempt
+the i9 running its host system on 2026-12-27. See SERIAL_RESUME.md and private attempt
 026-cargas-rx for the identified preparation and current evidence.
 
 The explicit SERIAL_WORKLOAD_CONTROL=1 laboratory profile receives only the
@@ -817,7 +831,7 @@ and remote wake queues require another decision. Waits continue to use
 `object lock -> scheduler lock`. Topology remains descriptive, including its
 explicit synthetic fallback. Approved progress remains 6/13 during this work.
 Optional comparison limits and the reserved physical capture are unchanged.
-The initiating causes of historical HPET, QEMU and Linux PID 1 failures remain
+The initiating causes of historical HPET, QEMU and host PID 1 failures remain
 unproved; this acceptance supplies no retrospective attribution.
 
 Historical acceptance retained:
@@ -828,11 +842,11 @@ correction and qualified native TSC functional closure at
 `1b7aebab61834ce0d3234ca4a6c99f03975bc7a9`, advancing approved progress to
 5/13. Its composed replay, independent hosted tests and retained guest checks
 have the limits stated in that review; they are not fresh reviewer boots,
-physical approval or measured Linux performance parity. Descriptive CPU and
+physical approval or measured parity with the reference system. Descriptive CPU and
 cache-sharing topology is now authorized. Scheduler placement, affinity,
 runqueues, balancing, lock order and clockevent ownership remain unchanged;
 subsequent implementation requires another maintainer decision. The historical
-HPET image panic and Linux PID 1 failure retain their unproved initiating causes.
+HPET image panic and host PID 1 failure retain their unproved initiating causes.
 
 Historical acceptance retained:
 
@@ -844,7 +858,7 @@ environment limits stated in that review; they are not a new VM campaign,
 physical approval or qualified comparative latency result. This supersedes
 earlier no-advance statements for that implementation only. The
 device-mapping acceptance with timing limitation remains unchanged. Continue
-valid Debian/Linux comparisons in QEMU; a comparison without sufficient
+valid reference guest comparisons in QEMU; a comparison without sufficient
 authority is optional and nonblocking. Functional, integrity, production and
 regression gates remain mandatory. Preserve historical failures and do not
 claim unmeasured speed parity. Qualified native TSC timekeeping is currently

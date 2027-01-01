@@ -78,7 +78,9 @@ STATE_OFFSETS = {
 }
 PANIC_STATE_SCENARIO = 4
 PANIC_STATE_REENTRY_FAULTS = 60
-MAX_CPUS = 32
+MAX_CPUS = 2048
+HISTORICAL_MAX_CPUS = 32
+TOPOLOGY_CPU_BYTES = 48
 SCHEDULER_CURRENT_OFFSET = 8
 TASK_ID_OFFSET = 8
 # The guarded-stack owner handle precedes the unchanged lifecycle fields.
@@ -167,8 +169,9 @@ def observer_offsets(symbols, layout=None):
     """Current offsets come from the real C producer; None is historical only."""
     if layout is None:
         return SCHEDULER_CURRENT_OFFSET, TASK_ID_OFFSET, TASK_GENERATION_OFFSET
-    if (layout['schema'] != 6 or layout['snapshot_schema'] != 5 or
+    if (layout['schema'] != 6 or layout['snapshot_schema'] != 6 or
             layout['maximum_cpus'] != MAX_CPUS or
+            symbols['g_cpus']['size'] != TOPOLOGY_CPU_BYTES * MAX_CPUS or
             symbols['g_scheduler_cpus']['size'] != layout['cpu']['size'] * MAX_CPUS):
         raise ValueError('ASSERT_OBSERVER_LAYOUT_EXTENT')
     result = []
@@ -198,8 +201,9 @@ def observer_commands(symbols, before_path, has_lock, layout=None):
     fixture = symbols["g_assertion_test_fixture"]
     scheduler = symbols["g_scheduler_cpus"]
     topology = symbols["g_cpus"]
-    scheduler_stride = scheduler["size"] // MAX_CPUS
-    topology_stride = topology["size"] // MAX_CPUS
+    slots = MAX_CPUS if layout is not None else HISTORICAL_MAX_CPUS
+    scheduler_stride = scheduler["size"] // slots
+    topology_stride = topology["size"] // slots
     fixture_start = fixture["address"]
     fixture_end = fixture_start + fixture["size"]
     slot_address = state_address(state, "observed_slot")
@@ -247,8 +251,9 @@ def context_observer_commands(symbols, layout=None):
     state = symbols["g_assertion_test_state"]["address"]
     scheduler = symbols["g_scheduler_cpus"]
     topology = symbols["g_cpus"]
-    scheduler_stride = scheduler["size"] // MAX_CPUS
-    topology_stride = topology["size"] // MAX_CPUS
+    slots = MAX_CPUS if layout is not None else HISTORICAL_MAX_CPUS
+    scheduler_stride = scheduler["size"] // slots
+    topology_stride = topology["size"] // slots
     slot_address = state_address(state, "context_slot")
     current_offset, id_offset, generation_offset = observer_offsets(symbols, layout)
     return [
@@ -364,12 +369,13 @@ def main():
         parser.error("instrumentation symbols missing: " + ", ".join(missing))
     if symbols["g_assertion_test_state"]["size"] != 144:
         parser.error("unexpected assertion test state size")
-    if symbols["g_scheduler_cpus"]["size"] % MAX_CPUS:
-        parser.error("scheduler CPU array size is not divisible by max CPUs")
-    if symbols["g_cpus"]["size"] % MAX_CPUS:
-        parser.error("topology array size is not divisible by max CPUs")
     layout_receipt = compiled_observer_layout(elf, symbols)
     observer_layout = layout_receipt['layout'] if layout_receipt else None
+    slots = MAX_CPUS if observer_layout is not None else HISTORICAL_MAX_CPUS
+    if symbols["g_scheduler_cpus"]["size"] % slots:
+        parser.error("scheduler CPU array size is not divisible by max CPUs")
+    if symbols["g_cpus"]["size"] % slots:
+        parser.error("topology array size is not divisible by max CPUs")
     if layout_receipt:
         atomic_json(run_dir / 'observer-layout.json', layout_receipt)
 

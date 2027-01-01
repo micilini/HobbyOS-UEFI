@@ -44,7 +44,7 @@ def plan(evidence):
             'timing_window':'Explicit timing-on before workloads and timing-off after; generation-bound endpoints, validation and counts always enabled.',
             'role':'lock-observed-workloads','comparison':'NOT_AUTHORITATIVE; inherited finite observer-off controls remain separate.',
             'deadline':'Original native launcher/command deadlines; no retry or timeout extension.'},
-        'comparison':'OPTIONAL_NOT_MEASURED: no compatible Linux API benchmark; no speedup inferred from diagnostic statistics.',
+        'comparison':'OPTIONAL_NOT_MEASURED: no compatible reference benchmark; no speedup inferred from diagnostic statistics.',
         'physical':'PENDING_PHYSICAL_CAPTURE','maintainer_approved':3,'total':13,
         'next_implementation':'NOT_AUTHORIZED'}
     path=evidence/'lock-validation-plan.json'

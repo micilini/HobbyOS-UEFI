@@ -12,6 +12,7 @@
 #include "../kernel/src/core/interrupt_vectors.h"
 #include "../kernel/src/core/reschedule_ipi.h"
 #include "../kernel/src/smp/cpu_local.h"
+#include "../kernel/src/power/power_smp.h"
 
 #define CHECK(condition, message) do { if (!(condition)) { fputs(message "\n", stderr); abort(); } } while (0)
 
@@ -21,6 +22,9 @@ static reschedule_ipi_t notice;
 static uint8_t vectors[4], nesting;
 static unsigned eois[256], stats[256], entries, decisions, token_calls, ticks, unexpected, masked, maintenance;
 static unsigned local_events;
+static unsigned power_probes;
+static unsigned delivered[XHCI_CONTROLLER_LIMIT];
+uint64_t g_power_smp_request;
 static bool inject;
 static uint64_t expected_flags;
 static uint8_t expected_boundary;
@@ -46,9 +50,21 @@ void lock_validator_irq_exit(void) { CHECK(nesting, "validator_underflow"); --ne
 void irq_stats_record(uint8_t v) { ++stats[v]; }
 void irq_stats_record_unhandled(void) { ++unexpected; }
 void lapic_eoi(void) { CHECK(nesting, "eoi_before_validator_exit"); ++eois[vectors[nesting-1]]; }
-bool ioapic_disable_vector(uint8_t v) { CHECK(v==0xd2, "only_unknown_route_is_masked"); ++masked; return true; }
+bool ioapic_disable_vector(uint8_t v)
+{
+    CHECK(v==0xd2 || v==INT_VECTOR_XHCI_LAST+1, "only_unknown_route_is_masked");
+    ++masked;
+    return true;
+}
 void cpu_control_snapshot_irq(void) { abort(); }
-void xhci_handle_interrupt(void) { abort(); }
+void xhci_handle_interrupt_on(unsigned hc)
+{
+    CHECK(hc < XHCI_CONTROLLER_LIMIT && nesting == 1 &&
+          vectors[0] == INT_VECTOR_XHCI + hc, "wrong_xhci_controller");
+    CHECK(!delivered[hc] && !eois[vectors[0]] && stats[vectors[0]]==1,
+          "xhci_service_precedes_single_eoi");
+    ++delivered[hc];
+}
 void keyboard_handle_interrupt(void) {}
 bool hpet_timer0_quarantine_stray(void) { abort(); }
 void lapic_timer_record_irq_at(uint64_t now) { CHECK(now==700, "real_timer_timestamp"); ++ticks; }
@@ -83,9 +99,19 @@ void scheduler_preempt_reschedule_irq(uint8_t vector,uint64_t flags)
         ++decisions;
     }
 }
+void power_smp_respond(uint64_t request, uint64_t flags)
+{
+    interrupt_cpu_snapshot_t s;
+    CHECK(request==g_power_smp_request && flags==514 && !nesting &&
+          eois[INT_VECTOR_LAPIC_TIMER]==1 && !power_probes &&
+          interrupt_context_snapshot(local.slot,&s) && !s.depth && s.preempt_epilogue,
+          "power_probe_requires_outermost_tick_after_eoi");
+    ++power_probes;
+}
 void scheduler_preempt_from_irq(uint64_t now)
 {
     CHECK(local_events==1 && eois[INT_VECTOR_LAPIC_TIMER]==1,"ap_event_and_eoi_before_preemption");
+    CHECK(power_probes==1,"power_probe_before_preemption");
     CHECK(now==700 && !nesting && interrupt_context_consume_preempt_epilogue() &&
           interrupts_consume_reschedule(), "only_timer_can_charge_an_actual_tick");
 }
@@ -131,12 +157,22 @@ int main(void)
     irq_external_dispatch(INT_VECTOR_SPURIOUS,0,514);
     CHECK(masked==1 && unexpected==1 && eois[0xd2]==1 && !eois[INT_VECTOR_SPURIOUS],
           "unrecognized_and_spurious_vectors_remain_distinct");
+    for (unsigned hc=0; hc<XHCI_CONTROLLER_LIMIT; ++hc) {
+        irq_external_dispatch(INT_VECTOR_XHCI+hc,0,514);
+        CHECK(delivered[hc]==1 && eois[INT_VECTOR_XHCI+hc]==1 && !nesting,
+              "xhci_dispatch_must_match_each_vector");
+    }
+    irq_external_dispatch(INT_VECTOR_XHCI_LAST+1,0,514);
+    CHECK(masked==2 && unexpected==2 && eois[INT_VECTOR_XHCI_LAST+1]==1,
+          "xhci_boundary_is_exclusive");
+    g_power_smp_request=(UINT64_C(1)<<32)|1u;
     irq_external_dispatch(INT_VECTOR_LAPIC_TIMER,0,514);
     interrupt_cpu_snapshot_t snapshot;
     CHECK(interrupt_context_snapshot(local.slot,&snapshot) && !snapshot.depth &&
           !snapshot.underflow && !snapshot.mismatch && snapshot.max_depth==2 &&
-          snapshot.unexpected==1 && snapshot.entered_total==snapshot.returned_total &&
-          snapshot.entered_total==entries && ticks==1 && local_events==1 && eois[INT_VECTOR_LAPIC_TIMER]==1,
+          snapshot.unexpected==2 && snapshot.entered_total==snapshot.returned_total &&
+          snapshot.entered_total==entries && ticks==1 && local_events==1 && power_probes==1 &&
+          eois[INT_VECTOR_LAPIC_TIMER]==1,
           "journal_balances_every_nested_entry_and_return");
     CHECK(syscall(SYS_arch_prctl,ARCH_SET_GS,old_gs)==0,"restore_gs");
     puts("RESCHEDULE_IRQ_HOST PASS");

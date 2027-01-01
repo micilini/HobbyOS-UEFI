@@ -20,7 +20,9 @@ hobbyos.img
 *.zip
 # TMV1-CL-01 local build/QEMU runtime
 *.d
-artifacts/build/
+*.su
+/artifacts/
+/config-temps/
 .qemu/
 # Local source backups, candidates, and review evidence.
 /backups/

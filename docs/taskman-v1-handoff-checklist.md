@@ -19,7 +19,7 @@ Status: READY
   interface changes.
 - [ ] Use `scripts/test-taskman-visual.sh focused` for the bounded visual smoke;
   do not replace impact-based testing with an automatic long campaign.
-- [ ] Inspect `docs/test-reports/TASKMAN_VISUAL_HUMAN_CHECKLIST.md` and leave it
+- [ ] Inspect `docs/taskman-v1/TASKMAN_VISUAL_HUMAN_CHECKLIST.md` and leave it
   pending until a person reviews WIDE, COMPACT, selection, pagination, flicker,
   and ESC in QEMU.
 - [ ] Keep frozen release bytes and handoff packages unchanged. New evidence

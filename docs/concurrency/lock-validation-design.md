@@ -122,9 +122,8 @@ in both task and IRQ contexts. Treating that successful IRQ trylock as a
 blocking acquisition caused the initial integrated validator to reject this
 legitimate protocol. The guest failure remains preserved; no xHCI mechanism
 was changed to silence it. Both discovery orders have actual-C controls.
-Linux v6.10 `mark_usage` was consulted as conceptual confirmation of this
-distinction, without copying implementation:
-https://github.com/torvalds/linux/blob/v6.10/kernel/locking/lockdep.c
+The design review checked the distinction between a successful trylock
+and an acquisition that can block.
 
 The debug-only registry and per-CPU collections are separate from the existing
 128-byte CPU-local layout. A semantic build knob requires DEBUG_ASSERT. All new
@@ -309,13 +308,10 @@ integrity sidecars and transport envelopes below 100 MiB when necessary.
 
 ## Conceptual references
 
-Consulted 2026-10-17: Linux documentation on
-[dependency classes and interrupt usage](https://docs.kernel.org/locking/lockdep-design.html)
-and [lock statistics boundaries](https://docs.kernel.org/locking/lockstat.html).
-These are conceptual references only. The implementation and specific handoff,
-non-LIFO, lifetime and production contracts are HobbyOS's own; no Linux code is
-transplanted and no universal deadlock-freedom claim is made.
-
+The review on 2026-10-17 covered dependency classes, interrupt usage
+and the boundaries of lock statistics. The HobbyOS implementation defines
+its own handoff, non-LIFO, lifetime and production contracts. Validation
+covers the observed dependencies and cannot rule out every deadlock.
 
 ## Emergency-context identity stability
 

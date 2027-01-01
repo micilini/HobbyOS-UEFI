@@ -415,7 +415,7 @@ static void simultaneous(void)
             stats().dispatched==2 && frees==2,"parallel_completion");
 }
 
-xhci_controller_t xhci_driver;
+xhci_controller_t xhci_driver[XHCI_CONTROLLER_LIMIT];
 static uint32_t work;
 static bool hub;
 static void *cookie;
@@ -426,11 +426,12 @@ int dpc_enqueue(dpc_callback_t cb,void *ctx)
     __atomic_add_fetch(&work,1,__ATOMIC_RELAXED);
     return 0;
 }
-bool xhci_disable_slot(uint8_t slot) { (void)slot;abort(); }
-int xhci_configure_owned_root(int p,int s,uint64_t g) { (void)p;(void)s;(void)g;abort(); }
-void usb_hub_invalidate_by_slot(uint8_t slot) { (void)slot;abort(); }
-int usb_hub_get_count(void) { abort(); }
-void usb_hub_poll_all(void) { abort(); }
+bool usb_hub_retire_tree(unsigned hc, usb_hub_retirement_t *tree) { (void)hc; (void)tree;abort(); }
+int xhci_configure_owned_root(unsigned hc, int p,int s,uint64_t g) { (void)hc; (void)p;(void)s;(void)g;abort(); }
+void usb_hub_disconnect_tree(unsigned hc, uint8_t slot, usb_hub_retirement_t *tree)
+{ (void)hc; (void)slot; (void)tree;abort(); }
+int usb_hub_get_count(unsigned hc) { (void)hc; abort(); }
+void usb_hub_poll_all(unsigned hc) { (void)hc; abort(); }
 static void usb_callback(void *ctx)
 {
     REQUIRE(!enabled && !preempt_count() && ctx==cookie,"usb_cookie");
@@ -440,11 +441,11 @@ static void usb_callback(void *ctx)
 }
 static void usb_race(void)
 {
-    xhci_driver.max_ports=16;
-    usb_hotplug_init();
+    xhci_driver[0].max_ports=16;
+    usb_hotplug_init(0);
     uint64_t generation;
-    REQUIRE(usb_hotplug_begin_root(1,&generation),"root_generation");
-    hp_schedule(1,generation,100);
+    REQUIRE(usb_hotplug_begin_root(0, 1,&generation),"root_generation");
+    hp_schedule(0, 1,generation,100);
     /* Capture the actual two immutable timer cookies without running a DPC. */
     timer_base_t *b=&g_timer_bases[BSP];
     for (int i=0;i<2;++i) {
@@ -458,8 +459,8 @@ static void usb_race(void)
         pthread_t peer=start(dispatch,FIRST);
         step(SECOND,now);
         join(peer);
-        REQUIRE(work==(unsigned)i+1 && !g_poll_failed &&
-                (hub ? g_poll_ticket!=0 : g_port_ctx[1].pending_ticket!=0),"one_usb_successor");
+        REQUIRE(work==(unsigned)i+1 && !g_poll_failed[0] &&
+                (hub ? g_poll_ticket[0]!=0 : g_port_ctx[0][1].pending_ticket!=0),"one_usb_successor");
     }
 }
 /* The timer fixture uses sparse scheduler IDs. Represent its one or three

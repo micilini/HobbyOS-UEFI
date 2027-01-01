@@ -117,7 +117,7 @@ def scan():
                         flags = row['arguments'][2]
                         row['flag_meaning'], row['flag_proof'] = mapping_flags(flags, text, row['line'])
                     mapping.append(row)
-            for row in calls(text, ('kmalloc_aligned', 'kmalloc', 'pmm_alloc_frame', 'pmm_alloc_contiguous_frames')):
+            for row in calls(text, ('kmalloc_aligned', 'kmalloc_shared', 'kmalloc', 'pmm_alloc_frame', 'pmm_alloc_contiguous_frames')):
                 row['path'] = name; allocations.append(row)
         for match in re.finditer(r'\([^();\n]*\*\)\s*(?:\([^;\n]*\)|[A-Za-z_][\w.>\[\]-]*)', code):
             line = code.count('\n', 0, match.start()) + 1

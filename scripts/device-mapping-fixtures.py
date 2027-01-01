@@ -31,7 +31,7 @@ COMPILED=[
  ('child-overwrites-root','hub-ownership','kernel/src/drivers/usb/xhci/usb_hub.c',
   'if (ok) hub->child_slot[ctx->port_on_parent] = slot;','if (ok) hub->slot_id = slot;','parent->slot_id==1'),
  ('duplicate-poll-callback','usb-hotplug','kernel/src/drivers/usb/xhci/usb_hotplug.c',
-  'g_poll_ticket == (uintptr_t)ctx','ctx != NULL','scheduled==before'),
+  'g_poll_ticket[hc] == ((uintptr_t)ctx >> HP_TICKET_SHIFT)','ctx != NULL','scheduled==before'),
  ('wrong-trb-completes-lane','usb-ownership','kernel/src/drivers/usb/xhci/usb_ownership.c',
   'if (trb == o->trb[i])','if (i + 1 == o->count)','!usb_ep0_event'),
  ('completion-before-event-retirement','usb-ownership','kernel/src/drivers/usb/xhci/usb_ownership.c',

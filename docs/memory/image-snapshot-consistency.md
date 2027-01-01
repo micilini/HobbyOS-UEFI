@@ -8,7 +8,7 @@ DEVICES panic was selected on HPET and preceded the command. Its internal
 rejection branch was not captured. The real-C legal-owner-lifecycle example
 demonstrates an integration defect, not that historical branch's cause.
 
-The Linux host interruption is separate: retained EFI pstore records PID 1
+A separate interruption affected the host. EFI pstore records PID 1
 (`systemd`) terminating with SIGSEGV and `Attempted to kill init`. Several
 processes attempted core dumps immediately before that panic. The initiating
 cause is unknown. Initial repository status was clean at the delivery commit.
@@ -111,9 +111,9 @@ Retain source, candidate, toolchain and invocation identity. Final review remain
 BLOCKED_FUNCTIONAL until these obligations pass. Delivery/replay do not confer
 maintainer approval. No C5, push, physical capture or comparative-speed campaign.
 
-The [Linux sequence-counter documentation](https://www.kernel.org/doc/html/v5.9/locking/seqlock.html)
-was consulted only for the progress and pointer-lifetime caveats; implementation
-and evidence are specific to the HobbyOS writers above.
+The review considered how sequence counters affect reader progress and
+pointer lifetime. The implementation and validation cover the HobbyOS writers
+listed above.
 
 ## Guest proof and finite roles
 

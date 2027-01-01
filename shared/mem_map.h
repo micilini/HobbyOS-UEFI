@@ -35,6 +35,10 @@ typedef struct
 #define EFI_ACPI_RECLAIM_MEMORY 9
 #define EFI_ACPI_MEMORY_NVS 10
 #define EFI_MEMORY_MAPPED_IO 11
+#define EFI_MEMORY_MAPPED_IO_PORT_SPACE 12
+#define EFI_PAL_CODE 13
+#define EFI_PERSISTENT_MEMORY 14
+#define EFI_UNACCEPTED_MEMORY_TYPE 15
 
 /* Types which contribute installed, addressable RAM. Reserved and
  * device descriptors may extend far beyond the last actual RAM bank. */

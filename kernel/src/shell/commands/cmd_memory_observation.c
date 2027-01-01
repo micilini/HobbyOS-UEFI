@@ -4,10 +4,12 @@
 #include "../../memory/owned_mapping.h"
 #include "../../memory/physical_translation.h"
 #include "../../drivers/serial.h"
+#include "../../libc/memory.h"
 #include "../../libc/string.h"
+#include "../../acpi/acpi.h"
 #include "../../acpi/madt.h"
 #include "../../timer/hpet.h"
-#include "../../drivers/pci.h"
+#include "../../drivers/pci_ecam.h"
 #include "../diagnostic_result.h"
 #include <stdarg.h>
 
@@ -246,22 +248,122 @@ static bool correlate(uint64_t id, const char *name, const char *origin,
 }
 
 static bool correlate_pointer(uint64_t id, const char *name, const char *origin,
-                               const void *pointer, uint64_t bytes)
+                               const void *pointer, uint64_t bytes, uint64_t expected)
 {
     uint64_t physical=0;
     if(bytes && !physical_address_range(pointer,bytes,&physical))return false;
+    if (expected && physical != expected) return false;
     return correlate(id,name,origin,physical,bytes) && record(
         "\n[MEMORY_MAP][VIEW] schema=1 id=%llu name=%s cpu=0x%llx physical=0x%llx bytes=%llu\n",
         U64(id),name,U64((uintptr_t)pointer),U64(physical),U64(bytes));
 }
 
+/* Every link has its own root index, even when two entries point at the
+ * same table. Preserve the established names for the first valid views.
+ * Encode the four signature bytes independently of the field delimiters. */
+static bool correlate_inventory(uint64_t id, unsigned links)
+{
+    static const char *const names[] = {"APIC", "FACP", "HPET", "MCFG", "WAET"};
+    bool seen[sizeof(names)/sizeof(names[0])] = {false};
+    bool ok = true;
+    for (unsigned index = 0; index < links; ++index) {
+        const AcpiTableEntry *entry = acpi_inventory_at(index);
+        if (!entry || entry->index != index ||
+            (entry->table != NULL) != (entry->status == ACPI_TABLE_OK)) return false;
+        const uint8_t *sig = (const uint8_t *)entry->signature;
+        const char *name = "-";
+        char indexed[32];
+        if (entry->table) {
+            if (!entry->physical || entry->length < sizeof(AcpiSdtHeader) ||
+                entry->length > ACPI_TABLE_BYTE_LIMIT ||
+                entry->table->length != entry->length || entry->table->revision != entry->revision ||
+                memcmp(entry->table->signature, sig, 4)) return false;
+            const char *prefix = "ACPI";
+            for (unsigned j = 0; j < sizeof(names)/sizeof(names[0]); ++j) {
+                if (memcmp(sig, names[j], 4)) continue;
+                if (!seen[j]) name = names[j];
+                seen[j] = true;
+                prefix = names[j];
+                break;
+            }
+            if (*name == '-') {
+                int n = ksnprintf(indexed, sizeof(indexed), "%s_%u", prefix, index);
+                if (n < 1 || (size_t)n >= sizeof(indexed)) return false;
+                name = indexed;
+            }
+        }
+        ok &= record("\n[MEMORY_MAP][ACPI] schema=1 id=%llu index=%u name=%s "
+            "signature=%02x%02x%02x%02x physical=0x%016llx bytes=%u revision=%u status=%s\n",
+            U64(id), index, name, sig[0], sig[1], sig[2], sig[3],
+            U64(entry->physical), entry->length, entry->revision,
+            acpi_table_status_name(entry->status));
+        if (entry->table)
+            ok &= correlate_pointer(id, name, "acpi_retained_table.header_length",
+                                    entry->table, entry->length, entry->physical);
+    }
+    for (unsigned i = 0; i < sizeof(names)/sizeof(names[0]); ++i)
+        if (!seen[i]) ok &= correlate(id, names[i], "acpi_retained_table.unavailable", 0, 0);
+    return ok;
+}
+
+/* Observe the published decisions, including every refusal and alias.
+ * A correlation describes only the effective range of a canonical window.
+ * Neither this query nor the ACPI list may acquire an ECAM mapping. */
+static bool correlate_ecam(uint64_t id, unsigned links, unsigned count)
+{
+    unsigned index = 0;
+    for (unsigned link = 0; link < links; ++link) {
+        const AcpiTableEntry *table = acpi_inventory_at(link);
+        if (!table) return false;
+        if (memcmp(table->signature, ACPI_SIG_MCFG, 4)) continue;
+        unsigned entry = 0;
+        do {
+            if (index >= count) return false;
+            const pci_ecam_record_t *r = pci_ecam_at(index);
+            if (!r || r->table_index != link || r->table_physical != table->physical ||
+                r->table_bytes != table->length || r->acpi_status != table->status) return false;
+            if (r->entry_index != PCI_ECAM_NO_ENTRY) {
+                if (table->status != ACPI_TABLE_OK || r->entry_index != entry++) return false;
+            } else if (entry || r->source || r->status == PCI_ECAM_READY) return false;
+            char window[32];
+            const char *name = "-";
+            if (r->status == PCI_ECAM_READY) {
+                int n = ksnprintf(window, sizeof(window), "ecam%u", index);
+                if (n < 1 || (size_t)n >= sizeof(window) || !r->first || !r->bytes ||
+                    !r->source || r->canonical_source != r->source || r->segment) return false;
+                name = window;
+            }
+            if (!record("\n[MEMORY_MAP][ECAM] schema=1 id=%llu index=%u name=%s "
+                    "table_index=%u entry_index=%u table_physical=0x%016llx table_bytes=%u "
+                    "source=0x%016llx base=0x%016llx segment=%u start_bus=%u end_bus=%u "
+                    "first=0x%016llx bytes=%llu canonical_source=0x%016llx "
+                    "table_copies=%u copies=%u acpi_status=%s status=%s\n",
+                    U64(id), index, name, link, r->entry_index, U64(r->table_physical), r->table_bytes,
+                    U64(r->source), U64(r->base), r->segment, r->start_bus, r->end_bus, U64(r->first),
+                    U64(r->bytes), U64(r->canonical_source), r->table_copies, r->copies,
+                    acpi_table_status_name(r->acpi_status), pci_ecam_status_name(r->status))) return false;
+            if (r->status == PCI_ECAM_READY &&
+                !correlate(id, name, "pci_ecam.ready", r->first, r->bytes)) return false;
+            ++index;
+            if (r->entry_index == PCI_ECAM_NO_ENTRY) break;
+            const pci_ecam_record_t *next = pci_ecam_at(index);
+            if (!next || next->table_index != link) break;
+        } while (index < count);
+    }
+    return index == count;
+}
+
 static bool map_dump(uint64_t id)
 {
     const memory_boot_observation_t *b = memory_observation_boot();
+    unsigned links = acpi_inventory_count();
+    unsigned ecam = pci_ecam_count();
     bool ok = record("\n[MEMORY_MAP][HEADER] schema=1 id=%llu base=0x%016llx "
-        "bytes=%llu stride=%llu count=%llu descriptor_version=NOT_IN_HANDOFF valid=%u\n",
-        U64(id), U64(b->base), U64(b->bytes), U64(b->stride), U64(b->count), b->valid);
-    if (!b->valid) return false;
+        "bytes=%llu stride=%llu count=%llu descriptor_version=NOT_IN_HANDOFF valid=%u "
+        "acpi_links=%u xsdt_status=%s ecam_records=%u\n",
+        U64(id), U64(b->base), U64(b->bytes), U64(b->stride), U64(b->count), b->valid,
+        links, acpi_table_status_name(acpi_table_status("XSDT")), ecam);
+    if (!b->valid || links > ACPI_ROOT_ENTRY_LIMIT || ecam > PCI_ECAM_RECORD_LIMIT) return false;
     for (uint64_t i = 0; i < b->count; i++)
     {
         memory_descriptor_t d;
@@ -319,38 +421,19 @@ static bool map_dump(uint64_t id)
         (void)ksnprintf(name, sizeof(name), "ioapic%u", i);
         ok &= correlate(id, name, "MADT.page_extent", io.mmio_base, 4096);
     }
-    static const char *const signatures[] = {"APIC", "FACP", "HPET", "MCFG", "WAET"};
-    for (unsigned i = 0; i < sizeof(signatures) / sizeof(signatures[0]); i++)
-    {
-        uint64_t physical;
-        const AcpiSdtHeader *table = acpi_retained_table(signatures[i], &physical);
-        if (!table) { ok &= correlate(id, signatures[i], "acpi_retained_table.unavailable", 0, 0); continue; }
-        ok &= correlate_pointer(id, signatures[i], "acpi_retained_table.header_length", table, table->length);
-        if (!strcmp(signatures[i], "HPET") && table->length >= sizeof(HpetTable))
-        {
-            const HpetTable *hpet = (const HpetTable *)table;
-            if (hpet->address_space_id == 0)
-                ok &= correlate(id, "hpet", "HPET.GAS.page_extent", hpet->address, 4096);
-        }
-        if (!strcmp(signatures[i], "MCFG") && table->length >= sizeof(McfgHeader))
-        {
-            uint32_t count = (table->length - sizeof(McfgHeader)) / sizeof(McfgDeviceConfig);
-            if (count > 256) return false;
-            const McfgDeviceConfig *configs = (const McfgDeviceConfig *)
-                ((const uint8_t *)table + sizeof(McfgHeader));
-            for (uint32_t j = 0; j < count; j++)
-            {
-                char name[32]; (void)ksnprintf(name, sizeof(name), "ecam%u", j);
-                uint64_t bytes = configs[j].EndBus >= configs[j].StartBus ?
-                    ((uint64_t)configs[j].EndBus - configs[j].StartBus + 1) << 20 : 0;
-                ok &= correlate(id, name, "MCFG.bus_span", configs[j].BaseAddress, bytes);
-            }
-        }
+    ok &= correlate_inventory(id, links);
+    uint64_t hpet_physical;
+    const AcpiSdtHeader *timer = acpi_retained_table(ACPI_SIG_HPET, &hpet_physical);
+    if (timer && timer->length >= sizeof(HpetTable)) {
+        const HpetTable *hpet = (const HpetTable *)timer;
+        if (hpet->address_space_id == 0)
+            ok &= correlate(id, "hpet", "HPET.GAS.page_extent", hpet->address, 4096);
     }
-    uint64_t dsdt_physical;
+    ok &= correlate_ecam(id, links, ecam);
+    uint64_t dsdt_physical = 0;
     const AcpiSdtHeader *dsdt = acpi_retained_table("DSDT", &dsdt_physical);
     ok &= correlate_pointer(id, "DSDT", "acpi_retained_table.header_length", dsdt,
-                     dsdt ? dsdt->length : 0);
+                     dsdt ? dsdt->length : 0, dsdt_physical);
     static const char *const roots[] = {"RSDP", "XSDT", "RSDT"};
     for (unsigned i = 0; i < 3; i++)
     {
@@ -358,7 +441,7 @@ static bool map_dump(uint64_t id)
         uint32_t bytes;
         bool available = acpi_observe_root(i, &address, &bytes);
         ok &= correlate_pointer(id, roots[i], "acpi_observe_root.retained_metadata",
-                         available ? address : NULL, available ? bytes : 0);
+                         available ? address : NULL, available ? bytes : 0, 0);
     }
     return ok;
 }

@@ -10,9 +10,9 @@ import kernel_image_current as WX
 ROOT=Path(__file__).resolve().parent.parent
 SUMMARIES={
     'usb-ownership':'USB_OWNERSHIP_HOST checks=1758 status=PASS\n',
-    'usb-hotplug':'USB_HOTPLUG_HOST checks=382 status=PASS\n',
-    'hub-buffer':'USB_HUB_BUFFER_HOST wire_sizes=9,12 bounded_output=PASS\n',
-    'hub-ownership':'USB_HUB_OWNERSHIP_HOST checks=63 status=PASS\n',
+    'usb-hotplug':'USB_HOTPLUG_HOST checks=467 status=PASS\n',
+    'hub-buffer':'USB_HUB_BUFFER_HOST wire_sizes=9,12 descriptors=519 bounded_output=PASS\n',
+    'hub-ownership':'USB_HUB_OWNERSHIP_HOST checks=547 status=PASS\n',
     'probe':'MAPPING_PROBE_HOST exact_site_and_fault_boundaries=PASS\n',
     'origin':'DEVICE_ORIGIN_HOST checks=97 status=PASS\n'}
 

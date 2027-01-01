@@ -5,7 +5,9 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import resource
 import shutil
+import signal
 import subprocess
 import time
 
@@ -67,6 +69,25 @@ MUTANTS = [
 def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
+def request_accounting_guard():
+    """Select the first refusal from the producer source, before running any mutant."""
+    heap = Path('kernel/src/memory/heap.c')
+    text = heap.read_text()
+    if '#include "heap_usage.h"' not in text:
+        return None
+    usage = heap.with_name('heap_usage.h')
+    guard = ('size_t slack = b->size - raw;\n'
+             '    if (slack >= 64 || token > USAGE_MASK ||\n'
+             '        (b->state == HEAP_BLOCK_REGISTERED && slack >= HEAP_ALIGN))\n'
+             '        kpanic("HEAP: invalid request accounting");')
+    if (usage.read_text().count(guard) != 1 or
+            text.count('heap_charge(b, requested, raw, token, cache_slot());') != 1 or
+            text.count('heap_charge(object_block(key), requested, requested, token, slot);') != 1):
+        raise ValueError('unrecognized heap request accounting guard')
+    return dict(heap_sha256=sha(heap), usage_sha256=sha(usage),
+                variants=['slack-client', 'class-bound'],
+                exit=-signal.SIGABRT, stderr='panic HEAP: invalid request accounting\n')
+
 def execute(folder, name, argv, env):
     start = time.time_ns()
     with (folder/(name+'.stdout')).open('xb') as out, (folder/(name+'.stderr')).open('xb') as err:
@@ -82,6 +103,10 @@ def run(root):
                UBSAN_OPTIONS='halt_on_error=1:print_stacktrace=1')
     spec = dict(cases=CASES, modes=MODES, mutations=MUTANTS, gcc=sha(Path(shutil.which('gcc'))),
                 sanitizers={k:env[k] for k in ('ASAN_OPTIONS','UBSAN_OPTIONS')})
+    guard = request_accounting_guard()
+    if guard:
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+        spec['request_accounting_guard'] = guard
     (root/'plan.json').write_text(json.dumps(spec,indent=2))
     rows = []
     for mode, flags in MODES.items():
@@ -112,7 +137,11 @@ def run(root):
             digest = sha(binary)
             for name in [case] if mutation else CASES:
                 status, out, err = execute(directory,name,[str(binary),name],env)
-                if mutation:
+                if guard and label in guard['variants']:
+                    # Both an oversized registration and an undersized cache
+                    # hit stop before the caller can inspect the returned block.
+                    ok = (status,out,err)==(guard['exit'],'',guard['stderr'])
+                elif mutation:
                     ok = (status,out,err)==(41,'','REFUSED '+cause+'\n')
                 elif name in ('owned','pending'):
                     ok = (status,out,err)==(17,'DETECTED live-embedded-lock\n','')
@@ -120,6 +149,8 @@ def run(root):
                     ok = (status,out,err)==(0,'PASS '+name+'\n','')
                 if not ok: raise ValueError((mode,label,name,status,out[-200:],err[-800:]))
                 rows.append(dict(mode=mode,case=name,variant=label,binary=digest,exit=status))
+    if request_accounting_guard() != guard:
+        raise ValueError('heap request accounting changed during run')
     report = dict(executions=len(rows), scenarios=len(CASES), mutations=len(MUTANTS),
                   compilations=len(MODES)*(1+len(MUTANTS)), rows=rows)
     (root/'results.json').write_text(json.dumps(report,sort_keys=True))

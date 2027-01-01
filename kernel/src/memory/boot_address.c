@@ -16,7 +16,13 @@ static boot_physical_objects_t g_objects;
 static bool g_attempted, g_complete;
 static mapping_view_t g_framebuffer_view;
 static mapping_view_t g_rsdp_view;
-extern char _kernel_start[], _kernel_end[];
+extern char _kernel_start[], _kernel_end[], _boot_text_start[];
+static const char *g_error = "invalid_handoff";
+
+const char *physical_boot_error(void)
+{
+    return g_error;
+}
 
 /* This seam substitutes only physical backing in hosted boot-object tests. */
 #ifdef HOBBYOS_PHYSICAL_HOST
@@ -57,15 +63,95 @@ static bool boot_copy(uint64_t physical, void *out, size_t bytes)
     return true;
 }
 
+/* The PMM may place its bitmap in any conventional page before its first
+ * allocation. The entire image (including low entry code and page tables)
+ * and every live handoff byte must already be outside that population. */
+typedef enum { LOADER_STORAGE, FIRMWARE_ROOT, FRAMEBUFFER_WINDOW } boot_storage_t;
+
+static bool protected_range(uint64_t first, uint64_t bytes, boot_storage_t owner)
+{
+    uint64_t end;
+    if (!physical_range_valid(first, bytes, &end)) return false;
+    uint64_t cursor = first;
+    for (uint32_t i = 0; i < g_physical_contract.count && cursor < end; ++i) {
+        const physical_region_t *r = &g_physical_contract.regions[i];
+        if (r->end <= cursor) continue;
+        if (r->first >= end) break;
+        /* A PCI BAR need not appear in the EFI memory map. Any described
+         * portion must still be reserved or MMIO, never allocatable RAM. */
+        if (owner == FRAMEBUFFER_WINDOW) {
+            if (r->type != EFI_MEMORY_MAPPED_IO && r->type != EFI_RESERVED_MEMORY_TYPE)
+                return false;
+        } else {
+            if (r->first > cursor) return false;
+            if (owner == FIRMWARE_ROOT ? !firmware_storage_type(r->type) :
+                                        r->type != EFI_LOADER_DATA) return false;
+        }
+        cursor = r->end;
+    }
+    return owner == FRAMEBUFFER_WINDOW || cursor >= end;
+}
+
+static bool boot_reservations_valid(void)
+{
+    const boot_physical_objects_t *b = &g_objects;
+    const uint64_t mask = PHYSICAL_PAGE_BYTES - 1;
+    const uint64_t image = (uintptr_t)_boot_text_start & ~mask;
+    const uint64_t image_end = ((uintptr_t)_kernel_end - KERNEL_IMAGE_OFFSET + mask) & ~mask;
+    if (!image || image > (uintptr_t)_kernel_start - KERNEL_IMAGE_OFFSET ||
+        image_end <= image) return false;
+
+    /* Separate allocations from an EFI pool can share a page. Check the
+     * owned bytes, not page-rounded intervals, for pairwise overlap. */
+    const struct { uint64_t first, bytes; boot_storage_t owner; } spans[] = {
+        {image, image_end - image, LOADER_STORAGE},
+        {b->handoff, sizeof(BootInfo), LOADER_STORAGE},
+        {b->map_descriptor, sizeof(MemoryMap), LOADER_STORAGE},
+        {b->map, b->map_bytes, LOADER_STORAGE},
+        {b->framebuffer_descriptor, sizeof(Framebuffer), LOADER_STORAGE},
+        {b->framebuffer, b->framebuffer_bytes, FRAMEBUFFER_WINDOW},
+        {b->rsdp, b->rsdp_bytes, FIRMWARE_ROOT},
+        {b->font_descriptor, b->font_descriptor ? sizeof(Psf1_Font) : 0, LOADER_STORAGE},
+        {b->font_header, b->font_header ? sizeof(Psf1_Header) : 0, LOADER_STORAGE},
+        {b->glyphs, b->glyph_bytes, LOADER_STORAGE},
+        {b->logo_descriptor, b->logo_descriptor ? sizeof(SimpleImage) : 0, LOADER_STORAGE},
+        {b->pixels, b->pixel_bytes, LOADER_STORAGE}
+    };
+    for (size_t i = 0; i < sizeof(spans) / sizeof(spans[0]); ++i) {
+        if (!spans[i].bytes) continue;
+        if (!protected_range(spans[i].first, spans[i].bytes, spans[i].owner)) return false;
+        for (size_t j = 0; j < i; ++j) {
+            if (spans[j].bytes && spans[i].first < spans[j].first + spans[j].bytes &&
+                spans[j].first < spans[i].first + spans[i].bytes) return false;
+        }
+    }
+    return true;
+}
+
 bool physical_boot_adapt(uint64_t handoff, BootInfo **view)
 {
     if (g_attempted || !view) return false;
     g_attempted = true;
+    BootInfoHeader prefix;
     BootInfo raw;
-    if (!early_copy(handoff, &raw, sizeof(raw)) || !raw.framebuffer || !raw.memory_map ||
-        raw.serial.count > HOBBYOS_MAX_SERIAL_PORTS ||
-        !early_copy((uintptr_t)raw.memory_map, &g_map, sizeof(g_map)) ||
+    g_error = "bootinfo_header";
+    if (!early_copy(handoff, &prefix, sizeof(prefix))) return false;
+    if (!hobbyos_boot_header_valid(&prefix)) {
+        if (prefix.magic != HOBBYOS_BOOT_MAGIC) g_error = "bootinfo_magic";
+        else if (prefix.version != HOBBYOS_BOOT_VERSION) g_error = "bootinfo_version";
+        else if (prefix.required_flags) g_error = "bootinfo_flags";
+        else g_error = "bootinfo_size";
+        return false;
+    }
+    if (!early_copy(handoff, &raw, sizeof(raw)) || memcmp(&prefix, &raw.header, sizeof(prefix)))
+        return false;
+    g_error = "bootinfo_fields";
+    if (!raw.framebuffer || !raw.memory_map || raw.serial.count > HOBBYOS_MAX_SERIAL_PORTS)
+        return false;
+    g_error = "memory_map";
+    if (!early_copy((uintptr_t)raw.memory_map, &g_map, sizeof(g_map)) ||
         g_map.DescriptorSize < sizeof(EfiMemoryDescriptor) || g_map.DescriptorSize > 256 ||
+        g_map.DescriptorSize % sizeof(uint64_t) ||
         !g_map.Size || g_map.Size > sizeof(g_map_bytes) ||
         g_map.Size % g_map.DescriptorSize ||
         g_map.Size / g_map.DescriptorSize > PHYSICAL_DESCRIPTOR_CAPACITY ||
@@ -75,11 +161,13 @@ bool physical_boot_adapt(uint64_t handoff, BootInfo **view)
     g_objects.map_stride = g_map.DescriptorSize;
     g_map.Base = (EfiMemoryDescriptor *)g_map_bytes;
     if (!physical_translation_publish(&g_map, (uintptr_t)_kernel_start, (uintptr_t)_kernel_end)) return false;
+    g_error = "handoff_storage";
     void *checked;
     if (!boot_pointer(handoff, sizeof(raw), &checked) ||
         !boot_pointer(g_objects.map_descriptor, sizeof(MemoryMap), &checked) ||
         !boot_pointer(g_objects.map, g_objects.map_bytes, &checked) ||
         !boot_copy((uintptr_t)raw.framebuffer, &g_framebuffer, sizeof(g_framebuffer))) return false;
+    g_error = "framebuffer";
     uint64_t end;
     if (!g_framebuffer.Width || !g_framebuffer.Height ||
         g_framebuffer.Width > g_framebuffer.PixelsPerScanLine ||
@@ -96,25 +184,27 @@ bool physical_boot_adapt(uint64_t handoff, BootInfo **view)
     g_framebuffer.BaseAddress = NULL;
     g_view = raw; g_view.framebuffer = &g_framebuffer; g_view.memory_map = &g_map;
     if (raw.font) {
+        g_error = "font";
         if (!boot_copy((uintptr_t)raw.font, &g_font, sizeof(g_font)) ||
             !boot_copy((uintptr_t)g_font.psf_header, &g_font_header, sizeof(g_font_header)) ||
-            g_font_header.magic[0] != 0x36 || g_font_header.magic[1] != 0x04 || !g_font_header.charsize) return false;
+            !hobbyos_glyph_bytes(&g_font_header)) return false;
         g_objects.font_descriptor = (uintptr_t)raw.font;
         g_objects.font_header = (uintptr_t)g_font.psf_header;
         g_objects.glyphs = (uintptr_t)g_font.glyph_buffer;
-        g_objects.glyph_bytes = (g_font_header.mode & PSF1_MODE512 ? 512u : 256u) * g_font_header.charsize;
+        g_objects.glyph_bytes = hobbyos_glyph_bytes(&g_font_header);
         if (!boot_pointer(g_objects.glyphs, g_objects.glyph_bytes, &g_font.glyph_buffer)) return false;
         g_font.psf_header = &g_font_header; g_view.font = &g_font;
     }
     if (raw.logo) {
+        g_error = "logo";
         if (!boot_copy((uintptr_t)raw.logo, &g_logo, sizeof(g_logo))) return false;
-        uint64_t pixels = (uint64_t)g_logo.Width * g_logo.Height;
-        if (!pixels || pixels > UINT64_MAX / 4 || pixels * 3 > g_logo.Size) return false;
+        if (!hobbyos_image_valid(&g_logo)) return false;
         g_objects.logo_descriptor = (uintptr_t)raw.logo;
         g_objects.pixels = (uintptr_t)g_logo.PixelBuffer; g_objects.pixel_bytes = g_logo.Size;
         if (!boot_pointer(g_objects.pixels, g_objects.pixel_bytes, &g_logo.PixelBuffer)) return false;
         g_view.logo = &g_logo;
     }
+    g_error = "firmware_root";
     if (!raw.rsdp) return false;
     AcpiRsdp rsdp = {0};
     if (!boot_copy((uintptr_t)raw.rsdp, &rsdp, 20)) return false;
@@ -126,6 +216,9 @@ bool physical_boot_adapt(uint64_t handoff, BootInfo **view)
     }
     g_objects.rsdp = (uintptr_t)raw.rsdp; g_objects.rsdp_bytes = rsdp_bytes;
     if (!boot_pointer(g_objects.rsdp, rsdp_bytes, &g_view.rsdp)) return false;
+    g_error = "boot_reservations";
+    if (!boot_reservations_valid()) return false;
+    g_error = NULL;
     g_complete = true; *view = &g_view;
     return true;
 }

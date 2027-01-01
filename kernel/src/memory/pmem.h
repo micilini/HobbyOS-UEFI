@@ -57,6 +57,19 @@ bool pmm_is_frame_free(uint64_t physical_address);
 void pmm_mark_frame_used(uint64_t physical_address);
 
 uint64_t pmm_get_free_memory(void);
+/* Emergency summary. Excludes per-CPU caches and never waits for them. */
+bool pmm_try_global_free_bytes(uint64_t *out);
+
+/* Live post-boot accounting, in bytes. Free includes reusable cached pages.
+ * Used includes reserved RAM (outside PMM management) and active DMA runs.
+ * These subcounts must never be added to the two totals. One try, no bitmap
+ * walk. On contention or inconsistent counters leave the output untouched. */
+typedef struct {
+    uint64_t total_bytes, free_bytes, used_bytes;
+    uint64_t reserved_bytes, cached_bytes, dma_bytes;
+} PmmLiveStats;
+bool pmm_try_live_stats(PmmLiveStats *out);
+
 uint64_t pmm_get_total_memory(void);
 /* Exclusive address bound, including holes. Do not use as installed RAM. */
 uint64_t pmm_physical_span(void);

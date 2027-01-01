@@ -11,7 +11,7 @@ This receipt does not start SRAT/NUMA or supply the maintainer's decision.
 - Twelve correlated physical R1 returns to the identified SanDisk GRUB.
 - Local keyboard input in Current and final Production. Production's `mem`
   integrity checks and complete 24-row `cpu` response passed the full reader.
-- Five retained SMP24/KVM roles and four R1 returns collected in the i9 Linux
+- Five retained SMP24/KVM roles and four R1 returns collected in the i9 host
   campaign, replayed again from the final package.
 - Prior H2, full SELFTEST, production and qualified IRQ evidence replayed with
   their own source identities. These are not new executions of the final image.
@@ -92,5 +92,5 @@ old binaries. HPET lock-duration sampling uses divisor 64 and TSC uses divisor
 1; their totals and maxima are not equivalent populations. Missing lock samples
 are not zero cost. Lock-duration percentiles are unavailable. Batch endpoints
 are completed-work observations rather than continuous CPU residency. The
-50–56-degree gate describes preboot conditioning only. No Linux performance
-parity or statistically guaranteed speedup follows from three observed pairs.
+50–56-degree gate describes preboot conditioning only. Three observed pairs
+cannot establish performance parity or a statistically guaranteed speedup.

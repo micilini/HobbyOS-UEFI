@@ -23,6 +23,25 @@ import validation_candidates as candidates
 from memory_table_proof import STATIC_NAMES
 
 
+def acpi_capture_targets(ranges):
+    """Only retained table bytes, never HPET or ECAM device windows."""
+    fixed = {'APIC', 'FACP', 'DSDT', 'HPET', 'MCFG', 'WAET', 'RSDP', 'XSDT', 'RSDT'}
+    targets = []
+    for row in ranges:
+        name = row['name']
+        if name not in fixed:
+            match = re.fullmatch(r'(?:ACPI|APIC|FACP|HPET|MCFG|WAET)_(0|[1-9][0-9]{0,2})', name)
+            if not match: continue
+            E.require(int(match[1]) < 256 and row['origin'] == 'acpi_retained_table.header_length',
+                      'invalid indexed ACPI target')
+        length, address = int(row['bytes']), int(row['base'], 16)
+        E.require(0 <= length <= 1048576 and 0 <= address <= (1 << 64) - 1 - length,
+                  'ACPI capture extent')
+        targets.append(dict(name=name, base=address, bytes=length))
+    E.require(len(targets) <= 256 + len(fixed), 'ACPI capture count')
+    return targets
+
+
 def sha(path):
     h = hashlib.sha256()
     with Path(path).open('rb') as stream:
@@ -542,14 +561,12 @@ def main():
                         E.require(parts[2]=='16','adapted font ELF extent');matches.append(int(parts[1],16))
                 E.require(len(matches)==1,'adapted font ELF local identity')
                 symbols['g_font']=matches[0]
-            acpi_names = {'APIC', 'FACP', 'DSDT', 'HPET', 'MCFG', 'WAET', 'RSDP', 'XSDT', 'RSDT'}
             ranges = [fields(l) for l in serial_lines if l.startswith('[MEMORY_MAP][RANGE] ')]
             cfg = {'output': str(evidence), 'symbols': symbols, 'static_names': STATIC_NAMES,
                 'reachable': int(tables['reachable']), 'physical_bits': int(control['physical_bits']),
                 'page1g': control['page1g_supported'] == '1', 'candidate_id': candidate_id, 'vm_id': vm_id,
                 'control_readback': True, 'cpu_identity': cpu_identity,
-                'acpi_targets': [{'name': r['name'], 'base': int(r['base'], 16), 'bytes': int(r['bytes'])}
-                                 for r in ranges if r['name'] in acpi_names]}
+                'acpi_targets': acpi_capture_targets(ranges)}
             cfg['physical_readback'] = physical_proof
             if stack_proof:cfg['stack_layout']=json.loads((evidence/'stack-layout.stdout.log').read_text())
             if direct_map:

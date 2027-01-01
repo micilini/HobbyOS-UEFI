@@ -75,7 +75,7 @@ def verify_host(directory,kind):
         for p,digest in result['source'].items():E.require(E.sha(E.ROOT/p)==digest,'LOCAL_HOST_SOURCE')
     else:
         E.require(result['source_sha256']==E.sha(E.ROOT/'kernel/src/smp/cpu_local.c') and
-            result['test_sha256']==E.sha(E.ROOT/'scripts/tests/cpu_local_binding_test.c') and
+            result['test_sha256']==E.sha(E.ROOT/'scripts/cpu_local_binding_test.c') and
             result['build_inputs']==E.manifest() and
             result['producer_sha256']==E.sha(E.ROOT/'scripts/per-cpu-binding-host.py'),'LOCAL_HOST_SOURCE')
     for row in result['commands']:

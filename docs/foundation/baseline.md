@@ -1,5 +1,8 @@
 # Baseline de build e boot
 
+> Os caminhos sob `artifacts/` identificam registros locais da coleta original.
+> Os arquivos gerados ficam fora do repositório.
+
 ## Estado da coleta
 
 ```text
@@ -61,10 +64,10 @@ O ZIP foi lido sem extração sobre o checkout; não contém histórico Git,
 `kernel.elf` nem `hobbyos.img`. O HEAD foi obtido do Git real.
 
 Evidências sob `artifacts/build/foundation-baseline/20260904-220652-0300/`
-(abreviado **E**): [confronto com o ZIP](../../artifacts/build/foundation-baseline/20260904-220652-0300/source-zip-comparison.json),
-[manifesto inicial](../../artifacts/build/foundation-baseline/20260904-220652-0300/source-before.json),
-[manifesto após coleta](../../artifacts/build/foundation-baseline/20260904-220652-0300/source-after-collection.json) e
-[comparação de integridade](../../artifacts/build/foundation-baseline/20260904-220652-0300/integrity-after-collection.json).
+(abreviado **E**): confronto com o ZIP (`artifacts/build/foundation-baseline/20260904-220652-0300/source-zip-comparison.json`),
+manifesto inicial (`artifacts/build/foundation-baseline/20260904-220652-0300/source-before.json`),
+manifesto após coleta (`artifacts/build/foundation-baseline/20260904-220652-0300/source-after-collection.json`) e
+comparação de integridade (`artifacts/build/foundation-baseline/20260904-220652-0300/integrity-after-collection.json`).
 Os 387 arquivos de entrada conservaram conteúdo, modo e identificação Git.
 A única inclusão versionada é este relatório. Identidade do commit entregue,
 parent, tree, bundle e ZIP pertencem ao recibo externo pós-commit.
@@ -72,8 +75,8 @@ parent, tree, bundle e ZIP pertencem ao recibo externo pós-commit.
 A integração textual da captura física tem identificador
 `20260905-003339-0300`, obtido do relógio local, e base documental
 `ae3539d765f7185b130ecb265177a0394917dca6`. Seus
-[registros de entrada](../../artifacts/build/foundation-baseline/20260905-003339-0300/baremetal/run-01/preflight.json)
-e [manifesto de fontes](../../artifacts/build/foundation-baseline/20260905-003339-0300/baremetal/run-01/sources-before.json)
+registros de entrada (`artifacts/build/foundation-baseline/20260905-003339-0300/baremetal/run-01/preflight.json`)
+e manifesto de fontes (`artifacts/build/foundation-baseline/20260905-003339-0300/baremetal/run-01/sources-before.json`)
 identificam 388 arquivos versionados correspondentes à base e worktree/index
 limpos. Somente este relatório recebe atualização documental; as medições
 de build, warnings, seções e QEMU abaixo permanecem as da coleta original.
@@ -82,16 +85,16 @@ de build, warnings, seções e QEMU abaixo permanecem as da coleta original.
 
 | Componente | Ambiente efetivamente usado |
 |---|---|
-| Host | Linux x86_64; Intel(R) Core(TM) 7 150U |
+| Host | x86_64, Intel(R) Core(TM) 7 150U |
 | CPUs schedulable | 12, afinidade 0–11; sem alteração de afinidade |
 | Memória do host | 33.320.792.064 bytes totais; 29.005.336.576 disponíveis no inventário |
-| GCC efetivo | 13.3.0, Ubuntu 13.3.0-6ubuntu2~24.04.1, `/usr/bin/gcc` |
-| GNU binutils / Make | 2.42 (pacote 2.42-4ubuntu2.8) / 4.3 |
+| GCC efetivo | 13.3.0, `/usr/bin/gcc` |
+| GNU binutils / Make | 2.42 / 4.3 |
 | Python | 3.12.3 |
-| QEMU | 8.2.2; pacote 1:8.2.2+ds-0ubuntu1.16 |
+| QEMU | 8.2.2 |
 | GNU-EFI | 3.0.15-1build1; headers `/usr/include/efi`, bibliotecas `/usr/lib` |
 | mtools | 4.0.43-1build1 |
-| Firmware | `/usr/share/ovmf/OVMF.fd`; pacote OVMF 2024.02-2ubuntu0.7 |
+| Firmware | `/usr/share/ovmf/OVMF.fd`; pacote OVMF 2024.02 |
 | SHA-256 do firmware | `603ce35bac668391d946fd0a0cb2e255ea5569db9d35530252e468bbbb8563c3` |
 | KVM | `/dev/kvm` acessível para leitura/escrita; KVM efetivamente lançado |
 | Perfil QEMU | `MACHINE=q35 SMP=4 MEM=2G ACCEL=kvm`; CPU `host`; 1 socket, 4 cores, 1 thread/core |
@@ -119,25 +122,25 @@ As 12 CPUs disponíveis excedem as quatro vCPUs, sem oversubscription por
 contagem. Isso não certifica cadência LAPIC ou guest de 24 vCPUs.
 O teste de taxa LAPIC não foi executado; seu threshold 700 permaneceu intacto.
 
-Inventários: [pacotes](../../artifacts/build/foundation-baseline/20260904-220652-0300/commands/package-versions.log),
-[CPU](../../artifacts/build/foundation-baseline/20260904-220652-0300/commands/host-cpu.log), [memória](../../artifacts/build/foundation-baseline/20260904-220652-0300/commands/host-memory.log),
-[host e perfil](../../artifacts/build/foundation-baseline/20260904-220652-0300/host.json). Os `capture.json` guardam argv real
+Inventários: pacotes (`artifacts/build/foundation-baseline/20260904-220652-0300/commands/package-versions.log`),
+CPU (`artifacts/build/foundation-baseline/20260904-220652-0300/commands/host-cpu.log`), memória (`artifacts/build/foundation-baseline/20260904-220652-0300/commands/host-memory.log`),
+host e perfil (`artifacts/build/foundation-baseline/20260904-220652-0300/host.json`). Os `capture.json` guardam argv real
 de QEMU, afinidade, carga do host, PID de ownership e identidade do candidato.
-O Linux efetivo está em `E/commands/host-kernel.log`.
+A versão do kernel da máquina de compilação está em `E/commands/host-kernel.log`.
 
 ## Gates e cobertura
 
 | Comando | Bruto | Exit code | Classificação | Cobertura executada | Evidência |
 |---|---|---:|---|---|---|
-| `make kernel-check` | PASS | 0 | PASS | Clean build; 90 C + 4 assembly | [bruto](../../artifacts/build/foundation-baseline/20260904-220652-0300/commands/kernel-check.log) / [registro](../../artifacts/build/foundation-baseline/20260904-220652-0300/commands/kernel-check.json) |
-| `make stack-check` | PASS | 0 | PASS | Clean build com -fstack-usage; limite 2048 bytes | [bruto](../../artifacts/build/foundation-baseline/20260904-220652-0300/commands/stack-check.log) / [registro](../../artifacts/build/foundation-baseline/20260904-220652-0300/commands/stack-check.json) |
-| `scripts/test-interrupt-bringup.sh all` | FAIL | 1 | HARNESS_BASELINE_MISMATCH | PREFLIGHT_ONLY; runtime NOT_EXECUTED | [bruto](../../artifacts/build/foundation-baseline/20260904-220652-0300/commands/interrupt-all.log) / [registro](../../artifacts/build/foundation-baseline/20260904-220652-0300/commands/interrupt-all.json) |
-| `scripts/test-timer-clockevent.sh all` | FAIL | 1 | HARNESS_BASELINE_MISMATCH | PREFLIGHT_ONLY; runtime NOT_EXECUTED | [bruto](../../artifacts/build/foundation-baseline/20260904-220652-0300/commands/timer-all.log) / [registro](../../artifacts/build/foundation-baseline/20260904-220652-0300/commands/timer-all.json) |
+| `make kernel-check` | PASS | 0 | PASS | Clean build; 90 C + 4 assembly | bruto (`artifacts/build/foundation-baseline/20260904-220652-0300/commands/kernel-check.log`) / registro (`artifacts/build/foundation-baseline/20260904-220652-0300/commands/kernel-check.json`) |
+| `make stack-check` | PASS | 0 | PASS | Clean build com -fstack-usage; limite 2048 bytes | bruto (`artifacts/build/foundation-baseline/20260904-220652-0300/commands/stack-check.log`) / registro (`artifacts/build/foundation-baseline/20260904-220652-0300/commands/stack-check.json`) |
+| `scripts/test-interrupt-bringup.sh all` | FAIL | 1 | HARNESS_BASELINE_MISMATCH | PREFLIGHT_ONLY; runtime NOT_EXECUTED | bruto (`artifacts/build/foundation-baseline/20260904-220652-0300/commands/interrupt-all.log`) / registro (`artifacts/build/foundation-baseline/20260904-220652-0300/commands/interrupt-all.json`) |
+| `scripts/test-timer-clockevent.sh all` | FAIL | 1 | HARNESS_BASELINE_MISMATCH | PREFLIGHT_ONLY; runtime NOT_EXECUTED | bruto (`artifacts/build/foundation-baseline/20260904-220652-0300/commands/timer-all.log`) / registro (`artifacts/build/foundation-baseline/20260904-220652-0300/commands/timer-all.json`) |
 
 `make deps-check`: PASS, exit 0, escopo `all`, com toolchain, imagem e
-QEMU disponíveis ([log](../../artifacts/build/foundation-baseline/20260904-220652-0300/commands/deps-check.log)).
+QEMU disponíveis (`artifacts/build/foundation-baseline/20260904-220652-0300/commands/deps-check.log`).
 `make production-image`: PASS, exit 0
-([log](../../artifacts/build/foundation-baseline/20260904-220652-0300/commands/production-image.log)), incluindo:
+(`artifacts/build/foundation-baseline/20260904-220652-0300/commands/production-image.log`), incluindo:
 
 ```text
 [BOOT][PRODUCTION_TEST_POLICY] PASS autorun=0 tasktest=0 manual_diagnostics=1 breadcrumbs=5
@@ -183,8 +186,8 @@ mostrou a primeira condição rejeitada:
 
 Âncoras locais: `scripts/test-interrupt-bringup.sh:344` e
 `scripts/test-timer-clockevent.sh:792`.
-[Trace de interrupt](../../artifacts/build/foundation-baseline/20260904-220652-0300/commands/interrupt-trace.log) e
-[trace de timer](../../artifacts/build/foundation-baseline/20260904-220652-0300/commands/timer-trace.log) preservam a falha.
+Trace de interrupt (`artifacts/build/foundation-baseline/20260904-220652-0300/commands/interrupt-trace.log`) e
+trace de timer (`artifacts/build/foundation-baseline/20260904-220652-0300/commands/timer-trace.log`) preservam a falha.
 
 A leitura confirmou HEADs incompatíveis entre si:
 `602532db881f5e328a78efdb52b0c012f35b4065` para interrupt e
@@ -212,8 +215,8 @@ make kernel-check KERNEL_EXTRA_CFLAGS="-Wextra -Wshadow -Wundef -Wmissing-protot
 
 PASS, exit 0, clean build confirmado: 90 compilações C com todas as seis
 opções acrescentadas e quatro compilações assembly. Cobertura concluída, sem
-erro fatal. [Bruto](../../artifacts/build/foundation-baseline/20260904-220652-0300/commands/warnings.log) e
-[inventário por diagnóstico e comando GCC](../../artifacts/build/foundation-baseline/20260904-220652-0300/warnings.json).
+erro fatal. Bruto (`artifacts/build/foundation-baseline/20260904-220652-0300/commands/warnings.log`) e
+inventário por diagnóstico e comando GCC (`artifacts/build/foundation-baseline/20260904-220652-0300/warnings.json`).
 
 | Categoria emitida pelo compilador | Ocorrências | Locais únicos |
 |---|---:|---:|
@@ -272,10 +275,10 @@ A soma de seções é 15.845.897 bytes; o ELF tem 15.977.048 bytes.
 `.bss` é NOBITS e representa 15.142.628 bytes de memória, sem payload de
 arquivo próprio. Offsets, alinhamentos, lacunas e tabelas do ELF impedem
 tratar a soma como tamanho do arquivo. Nenhuma seção foi omitida.
-Capturas completas: [stat](../../artifacts/build/foundation-baseline/20260904-220652-0300/commands/elf-stat.log),
-[size -A](../../artifacts/build/foundation-baseline/20260904-220652-0300/commands/elf-size.log),
-[objdump -h](../../artifacts/build/foundation-baseline/20260904-220652-0300/commands/elf-objdump.log),
-[readelf -SW](../../artifacts/build/foundation-baseline/20260904-220652-0300/commands/elf-readelf.log).
+Capturas completas: stat (`artifacts/build/foundation-baseline/20260904-220652-0300/commands/elf-stat.log`),
+size -A (`artifacts/build/foundation-baseline/20260904-220652-0300/commands/elf-size.log`),
+objdump -h (`artifacts/build/foundation-baseline/20260904-220652-0300/commands/elf-objdump.log`),
+readelf -SW (`artifacts/build/foundation-baseline/20260904-220652-0300/commands/elf-readelf.log`).
 
 Os cinco payloads foram extraídos por `mcopy` e comparados com `cmp`
 antes do primeiro boot:
@@ -288,7 +291,7 @@ antes do primeiro boot:
 | `/EFI/images/logo.bmp` | 1080054 | `a89522f57573bc4fb3e7ff9ab25fa2a8e2f7c3b2ec157350389133df5480707a` | MATCH |
 | `/startup.nsh` | 279 | `3b6565db1dc01469b24c077a77f3c28a5ce596556d0585bf017069252cff5e35` | MATCH |
 
-[Manifesto de referência](../../artifacts/build/foundation-baseline/20260904-220652-0300/reference.json). O kernel extraído
+Manifesto de referência (`artifacts/build/foundation-baseline/20260904-220652-0300/reference.json`). O kernel extraído
 corresponde ao ELF declarado; essa prova não depende só de `launch.env`.
 
 O primeiro boot usou a imagem da raiz. Durante os boots apareceu `NvVars`
@@ -311,15 +314,15 @@ participa do cálculo.
 
 | Ambiente | Tentativa | CPU_RELEASE (ms) | CORE_COMPLETE (ms) | Delta (ms) | Validade | Evidência |
 |---|---|---:|---:|---:|---|---|
-| Q35/KVM, 4 vCPUs | run-01 | 222 | 403 | 181 | VALID | [serial](../../artifacts/build/foundation-baseline/20260904-220652-0300/qemu/run-01/qemu-serial.log) |
-| Q35/KVM, 4 vCPUs | run-02 | 228 | 414 | 186 | VALID | [serial](../../artifacts/build/foundation-baseline/20260904-220652-0300/qemu/run-02/qemu-serial.log) |
-| Q35/KVM, 4 vCPUs | run-03 | 273 | 473 | 200 | VALID | [serial](../../artifacts/build/foundation-baseline/20260904-220652-0300/qemu/run-03/qemu-serial.log) |
-| Físico, i9-12900K reportado, 24 slots | run-01 recebido | 3412 | 6679 | 3267 | TIMESTAMP_VALID; vínculo ao candidato pendente | [serial transcrito](../../artifacts/build/foundation-baseline/20260905-003339-0300/baremetal/run-01/serial-transcript.txt) |
+| Q35/KVM, 4 vCPUs | run-01 | 222 | 403 | 181 | VALID | serial (`artifacts/build/foundation-baseline/20260904-220652-0300/qemu/run-01/qemu-serial.log`) |
+| Q35/KVM, 4 vCPUs | run-02 | 228 | 414 | 186 | VALID | serial (`artifacts/build/foundation-baseline/20260904-220652-0300/qemu/run-02/qemu-serial.log`) |
+| Q35/KVM, 4 vCPUs | run-03 | 273 | 473 | 200 | VALID | serial (`artifacts/build/foundation-baseline/20260904-220652-0300/qemu/run-03/qemu-serial.log`) |
+| Físico, i9-12900K reportado, 24 slots | run-01 recebido | 3412 | 6679 | 3267 | TIMESTAMP_VALID; vínculo ao candidato pendente | serial transcrito (`artifacts/build/foundation-baseline/20260905-003339-0300/baremetal/run-01/serial-transcript.txt`) |
 
 Em cada serial QEMU os dois markers são únicos, completos, numéricos e ordenados,
 nas linhas 257 e 341, offsets 13825 e 18112 bytes. Não houve regressão dos
 timestamps de progresso. Valores originais e validação:
-[boot-summary.json](../../artifacts/build/foundation-baseline/20260904-220652-0300/boot-summary.json) e
+`artifacts/build/foundation-baseline/20260904-220652-0300/boot-summary.json` e
 `E/qemu/run-*/boot-markers.txt`.
 
 Durações ordenadas: 181, 186, 200 ms. Mediana QEMU: **186 ms**, com três
@@ -366,7 +369,7 @@ O serial físico tem 45818 bytes, 990 linhas por `splitlines()`, UTF-8/LF,
 SHA-256 `6bfa2fb96d998ac4cf7d1874e3781f024481a67eed2780914a9d7bafd0c3dceb`.
 Há um início UEFI e uma entrada de kernel. As duas ocorrências de `PCI_BEGIN`
 e de `PCI_SCAN_COMPLETE` pertencem ao mesmo boot e não criam amostras.
-O [sumário físico](../../artifacts/build/foundation-baseline/20260905-003339-0300/baremetal/run-01/boot-summary.json)
+O sumário físico (`artifacts/build/foundation-baseline/20260905-003339-0300/baremetal/run-01/boot-summary.json`)
 preserva valores, linhas completas e offsets de linha/marker, inclusive
 progresso precedido por fragmentos intercalados.
 
@@ -392,9 +395,9 @@ alterado por `NvVars`; a seguinte tentou HMP com caminho relativo que o
 QEMU não abriu. O transporte retornou 0 apesar do erro textual; o coletor
 detectou a ausência do dump, retornou 1 e encerrou a VM. `mem` e `cpu`
 não foram executados em `run-01`. O intervalo de boot já estava completo
-e é válido. Evidências: [eventos do coletor](../../artifacts/build/foundation-baseline/20260904-220652-0300/collector-events.json),
-[correção do observador](../../artifacts/build/foundation-baseline/20260904-220652-0300/observer-correction.json),
-[erro HMP original](../../artifacts/build/foundation-baseline/20260904-220652-0300/commands/run-01-ready-state.log).
+e é válido. Evidências: eventos do coletor (`artifacts/build/foundation-baseline/20260904-220652-0300/collector-events.json`),
+correção do observador (`artifacts/build/foundation-baseline/20260904-220652-0300/observer-correction.json`),
+erro HMP original (`artifacts/build/foundation-baseline/20260904-220652-0300/commands/run-01-ready-state.log`).
 Os horários exatos de uma recuperação não foram capturados; essa lacuna
 está declarada no registro, sem timestamps estimados.
 
@@ -421,8 +424,8 @@ A shell interativa descarta o retorno do handler; nenhum status estruturado
 de kernel foi inferido do retorno HMP. Conteúdo e conclusão foram observados.
 
 Saída integral representativa de `mem`, QEMU `run-02`
-([texto](../../artifacts/build/foundation-baseline/20260904-220652-0300/qemu/run-02/mem-output.txt),
-[console capturado](../../artifacts/build/foundation-baseline/20260904-220652-0300/qemu/run-02/mem-1.png)):
+(texto (`artifacts/build/foundation-baseline/20260904-220652-0300/qemu/run-02/mem-output.txt`),
+console capturado (`artifacts/build/foundation-baseline/20260904-220652-0300/qemu/run-02/mem-1.png`)):
 
 ```text
 Memory Statistics
@@ -441,8 +444,8 @@ Memory Statistics
 ```
 
 Saída integral representativa de `cpu`, QEMU `run-02`
-([texto](../../artifacts/build/foundation-baseline/20260904-220652-0300/qemu/run-02/cpu-output.txt),
-[console capturado](../../artifacts/build/foundation-baseline/20260904-220652-0300/qemu/run-02/cpu-1.png)):
+(texto (`artifacts/build/foundation-baseline/20260904-220652-0300/qemu/run-02/cpu-output.txt`),
+console capturado (`artifacts/build/foundation-baseline/20260904-220652-0300/qemu/run-02/cpu-1.png`)):
 
 ```text
 CPU / Platform
@@ -459,7 +462,7 @@ A semântica desse diagnóstico não foi corrigida nem auditada.
 
 ### Transcrição física de mem e cpu
 
-Fonte: [shell-transcription.txt](../../artifacts/build/foundation-baseline/20260905-003339-0300/baremetal/run-01/shell-transcription.txt),
+Fonte: `artifacts/build/foundation-baseline/20260905-003339-0300/baremetal/run-01/shell-transcription.txt`,
 707 bytes, SHA-256
 `218d5444fc8477f2b69730528e47df1637240931912a63336b4e81f0f4ec5099`.
 É o texto integral derivado da foto na revisão anterior, com espaçamento
@@ -529,7 +532,7 @@ O hash do serial prova igualdade dos bytes transportados, não autentica UART,
 horário físico, mídia ou ELF em execução. Não foi preservado um arquivo integral
 da instrução de sessão e nenhum hash desse documento foi atribuído.
 
-Proveniência: [capture-provenance.json](../../artifacts/build/foundation-baseline/20260905-003339-0300/baremetal/run-01/capture-provenance.json).
+Proveniência: `artifacts/build/foundation-baseline/20260905-003339-0300/baremetal/run-01/capture-provenance.json`.
 O serial é `USER_SUPPLIED_TERMINAL_TRANSCRIPT`, originalmente identificado
 como `Pasted text(20260905-030136).txt`. Seu cabeçalho informa picocom v3.1,
 `/dev/ttyUSB0`, 115200 baud, oito bits, sem paridade, um stop bit e sem
@@ -584,8 +587,8 @@ encontrou zero ocorrências neste texto; isso não é teste de ausência de faul
 
 ### Associação ao candidato
 
-O [recibo anterior de preparação da mídia](../../artifacts/build/foundation-baseline/20260904-234853-0300/media/delivery-receipt.json)
-e a [conferência após remontagem](../../artifacts/build/foundation-baseline/20260904-234853-0300/media/readback-payloads.json)
+O recibo anterior de preparação da mídia (`artifacts/build/foundation-baseline/20260904-234853-0300/media/delivery-receipt.json`)
+e a conferência após remontagem (`artifacts/build/foundation-baseline/20260904-234853-0300/media/readback-payloads.json`)
 registram o SanDisk Cruzer Blade, serial `03023316071824131756`,
 partição FAT32 `HOBBYOS`, UUID `3562-1E25`. Foi substituído somente o
 `kernel.elf`; os cinco payloads conferiram com a referência congelada.
@@ -636,7 +639,7 @@ Na coleta QEMU original, os diretórios históricos em `/tmp` foram inventariado
 dos harnesses; seus 17 arquivos mantiveram os hashes. Não havia VM ativa,
 PID ou socket anterior. As três VMs próprias foram paradas pelo alvo existente;
 processos, PID files e sockets estão ausentes. O lock dos harnesses foi
-respeitado. [Ownership final](../../artifacts/build/foundation-baseline/20260904-220652-0300/ownership-after.json).
+respeitado. Ownership final (`artifacts/build/foundation-baseline/20260904-220652-0300/ownership-after.json`).
 
 A coleta permanece parcial: há uma janela física observada, duas ainda
 ausentes e associação ao candidato pendente de confirmação. A cobertura de
@@ -647,7 +650,7 @@ auditada. Nenhum número demonstra melhora de performance sem comparação
 posterior. A portabilidade dos gates exige decisão separada; esta integração
 não concede dispensa de regressão para alterações futuras.
 
-Os [manifestos da integração](../../artifacts/build/foundation-baseline/20260905-003339-0300/baremetal/run-01/sources-precommit.json)
+Os manifestos da integração (`artifacts/build/foundation-baseline/20260905-003339-0300/baremetal/run-01/sources-precommit.json`)
 permitem conferir que apenas este relatório mudou, preservando conteúdo
 e modos dos demais 387 arquivos. Builds/gates são
 `NOT_RERUN_DOCUMENTATION_ONLY`; novos boots QEMU: 0.

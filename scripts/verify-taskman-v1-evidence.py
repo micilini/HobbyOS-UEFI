@@ -20,8 +20,8 @@ EXPECTED_HASHES = {
     "artifacts/build/cl13-soak-smp4-tcg.log": "fe5955f350b12d2b2bd0b1a6c649251a1db4691960a9f17079923ec5b073c0a8",
     "artifacts/build/cl13-soak-smp8-kvm.log": "0431d80191c769121b1d22cc7c3dd5703c66a55a2faef5603a6a39794c69ab66",
     "artifacts/build/cl13fix15-soak8-stages.tsv": "e751035b1286724a6ef431a291a40271390eee969bf590ed885e8ed13c22dff7",
-    "docs/test-reports/TMV1-CL-13-taskman-v1-certification.md": "9f8a396dce7855e9b88195fa5072e4ad76159a8fc8b8d2d7617ea6686d4b2819",
-    "docs/test-reports/TMV1-CL-13-FIX15-taskman-transaction-batching.md": "c209a5b00b8a8319d945fa9ecac391e6269f6ae57081dd5b14e169706c76e34b",
+    "docs/taskman-v1/TMV1-CL-13-taskman-v1-certification.md": "9f8a396dce7855e9b88195fa5072e4ad76159a8fc8b8d2d7617ea6686d4b2819",
+    "docs/taskman-v1/TMV1-CL-13-FIX15-taskman-transaction-batching.md": "c209a5b00b8a8319d945fa9ecac391e6269f6ae57081dd5b14e169706c76e34b",
 }
 PRODUCTION_MANIFESTS = [
     "cl13fix15-production-runtime-before.sha256",
@@ -202,10 +202,10 @@ def verify() -> dict[str, object]:
     require("stack-check: PASS" in build_log and "kernel-check: PASS" in build_log,
             "final build PASS markers missing")
 
-    report = (ROOT / "docs/test-reports/TMV1-CL-13-taskman-v1-certification.md").read_text()
+    report = (ROOT / "docs/taskman-v1/TMV1-CL-13-taskman-v1-certification.md").read_text()
     require(re.search(r"^Status:\s*APPROVED\s*$", report, re.MULTILINE) is not None,
             "consolidated CL13 report is not APPROVED")
-    fix15 = (ROOT / "docs/test-reports/TMV1-CL-13-FIX15-taskman-transaction-batching.md").read_text()
+    fix15 = (ROOT / "docs/taskman-v1/TMV1-CL-13-FIX15-taskman-transaction-batching.md").read_text()
     require(re.search(r"^Status:\s*APPROVED\s*$", fix15, re.MULTILINE) is not None,
             "FIX15 report is not APPROVED")
 

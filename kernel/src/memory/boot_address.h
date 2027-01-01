@@ -13,6 +13,7 @@ typedef struct {
 /* Called once at C entry, before reading any handoff field. The returned view
  * belongs to the kernel. Source handoff objects remain unmodified and retained. */
 bool physical_boot_adapt(uint64_t handoff, BootInfo **view);
+const char *physical_boot_error(void);
 bool physical_boot_activate(void);
 const boot_physical_objects_t *physical_boot_objects(void);
 #ifdef HOBBYOS_SELFTEST

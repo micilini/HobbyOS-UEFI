@@ -45,6 +45,8 @@ def runqueue():return __import__('runqueue_current').enabled()
 
 if runqueue():
     SUBJECTS['scheduler']=['scripts/per-cpu-runqueue-stack-host.c','kernel/src/core/task_observation_cut.c','scripts/rcu-host-runtime.c']
+    SUBJECTS['heap-owner']=['scripts/scheduler-heap-owner-host.c']
+    EXPECTED['heap-owner']='SCHEDULER_HEAP_OWNER PASS exclusions=20 task_slots=2 pending=15\n'
     if __import__('reschedule_current').enabled():
         SUBJECTS['scheduler'].append('kernel/src/core/reschedule_ipi.c')
 
@@ -89,6 +91,7 @@ def scheduler_source():
     if runqueue():
         text=path.read_text()
         functions['retirement_storage']=text[text.index('typedef struct {\n    rcu_head_t callback;'):text.index('static void scheduler_finish_retirement(')]
+        names=('scheduler_publish_pending_release','scheduler_pending_release_bytes')+names
         names=names[:-1]+('retirement_storage','scheduler_finish_retirement',names[-1])
     source='\n\n'.join(functions[name] for name in names)+'\n'
     return source,{'source_sha256':E.sha(path),'functions':{name:E.identity(functions[name])

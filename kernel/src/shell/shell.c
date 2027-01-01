@@ -1,3 +1,6 @@
+#ifdef HOBBYOS_INPUT_TIMING
+#include "../core/input_timing.h"
+#endif
 #include "shell.h"
 #include "serial_console.h"
 #include "measurement_plan.h"
@@ -29,6 +32,9 @@ static volatile uint64_t g_shell_modal_pause_drops;
 static volatile uint8_t g_shell_test_pause_hook_armed;
 static volatile uint8_t g_shell_test_pause_hook_entered;
 static volatile uint8_t g_shell_test_pause_hook_release;
+#ifdef HOBBYOS_INPUT_COST_ENABLED
+static void shell_receive_special_event(input_event_t event);
+#endif
 
 static bool shell_modal_pause_load(void)
 {
@@ -57,10 +63,22 @@ static bool shell_consume_routed_event(input_event_t ev, bool apply_to_shell)
         return false;
     }
     if (apply_to_shell) {
+#ifdef HOBBYOS_INPUT_TIMING
+        if (ev.type == INPUT_EVENT_CHAR && ev.value == '\n') input_timing_finish();
+        input_timing_begin_draw(ev);
+#endif
         if (ev.type == INPUT_EVENT_CHAR)
             (void)shell_receive_char((char)ev.value);
-        else if (ev.type == INPUT_EVENT_SPECIAL)
+        else if (ev.type == INPUT_EVENT_SPECIAL) {
+#ifdef HOBBYOS_INPUT_COST_ENABLED
+            shell_receive_special_event(ev);
+#else
             shell_receive_special(ev.value);
+#endif
+        }
+#ifdef HOBBYOS_INPUT_TIMING
+        input_timing_present(ev);
+#endif
     }
     return true;
 }
@@ -79,9 +97,7 @@ static void shell_set_limit_banner(bool on);
 const char *PROMPT = "HobbyOS> ";
 
 #define SHELL_HISTORY_MAX 32
-
-static uint32_t g_input_origin_x = 0;
-static uint32_t g_input_origin_y = 0;
+#define SHELL_HISTORY_PAGE 8
 
 static char g_history[SHELL_HISTORY_MAX][SHELL_CMD_BUFFER_SIZE];
 static int g_hist_count = 0;
@@ -100,11 +116,8 @@ static int shell_dispatch_command_line(const char *line,
                                        bool console_unknown);
 static void shell_insert_char(char c);
 static void shell_backspace();
-static void shell_move_left();
-static void shell_move_right();
 static void shell_history_push(const char *line);
 static const char *shell_history_get_by_age(int age);
-static void shell_replace_input_state(const char *src, int len, int pos);
 static void shell_status_flush_locked(void);
 static void shell_status_clear_locked(bool count_clear);
 
@@ -391,60 +404,77 @@ static void shell_reset_buffer()
     console_write(PROMPT);
     console_set_color(CONSOLE_COLOR_WHITE, CONSOLE_COLOR_HOBBYOS_BLUE);
 
-    console_get_cursor(&g_input_origin_x, &g_input_origin_y);
-
     shell_show_cursor();
 }
 
+/* The prompt may have scrolled up while typing or recalling a longer line.
+ * Move relative to the rendered cursor instead of a saved screen row. */
+static void shell_position_cursor(int from, int to)
+{
+    if (from == to)
+        return;
+    uint32_t cols = console_get_max_cols();
+    if (!cols)
+        return;
+    uint32_t x, y;
+    console_get_cursor(&x, &y);
+    uint64_t cell = (uint64_t)y * cols + x;
+    if (from > to) {
+        unsigned back = (unsigned)(from - to);
+        cell = cell < back ? 0 : cell - back;
+    } else {
+        cell += (unsigned)(to - from);
+    }
+    console_set_cursor((uint32_t)(cell % cols), (uint32_t)(cell / cols));
+}
+
+static void shell_move_to(int target)
+{
+    shell_position_cursor(g_pos, target);
+    g_pos = target;
+}
+
+/* Called with the shell lock held and its cursor hidden. Both sources are
+ * bounded, NUL-terminated shell buffers. Only erase the old line's tail. */
 static void shell_replace_input_state(const char *src, int len, int pos)
 {
-    shell_hide_cursor();
-
-    console_set_cursor(g_input_origin_x, g_input_origin_y);
-
     int old_len = g_len;
-    for (int i = 0; i < old_len; i++)
-    {
-        console_put_char(' ');
-    }
-
-    console_set_cursor(g_input_origin_x, g_input_origin_y);
-
-    memset(g_buffer, 0, SHELL_CMD_BUFFER_SIZE);
-
-    if (!src)
-    {
-        g_len = 0;
-        g_pos = 0;
-        shell_show_cursor();
-        return;
-    }
-
-    int n = len;
-    if (n < 0)
-        n = (int)strlen(src);
-    if (n > SHELL_CMD_BUFFER_SIZE - 1)
-        n = SHELL_CMD_BUFFER_SIZE - 1;
-
-    memcpy(g_buffer, src, n);
-    g_buffer[n] = 0;
-    g_len = n;
-
-    if (pos < 0)
-        pos = g_len;
-    if (pos > g_len)
-        pos = g_len;
+    shell_position_cursor(g_pos, 0);
+    memset(g_buffer, 0, sizeof(g_buffer));
+    memcpy(g_buffer, src, (size_t)len);
+    g_len = len;
     g_pos = pos;
-
     console_write(g_buffer);
+    for (int i = len; i < old_len; ++i)
+        console_put_char(' ');
+    shell_position_cursor(old_len > len ? old_len : len, pos);
+}
 
-    console_set_cursor(g_input_origin_x, g_input_origin_y);
-    for (int i = 0; i < g_pos; i++)
-    {
-        console_move_right();
+static void shell_history_move(int distance)
+{
+    int next = g_hist_nav + distance;
+    if (next >= g_hist_count)
+        next = g_hist_count - 1;
+    if (next < -1)
+        next = -1;
+    if (next == g_hist_nav)
+        return;
+
+    if (g_hist_nav == -1) {
+        g_hist_draft_len = g_len;
+        g_hist_draft_pos = g_pos;
+        shell_strncpy0(g_hist_draft, g_buffer, sizeof(g_hist_draft));
     }
-
-    shell_show_cursor();
+    if (next == -1) {
+        shell_replace_input_state(g_hist_draft, g_hist_draft_len, g_hist_draft_pos);
+    } else {
+        const char *line = shell_history_get_by_age(next);
+        if (!line)
+            return;
+        int len = (int)strlen(line);
+        shell_replace_input_state(line, len, len);
+    }
+    g_hist_nav = next;
 }
 
 static void shell_insert_char(char c)
@@ -520,28 +550,6 @@ static void shell_backspace()
             console_move_left();
     }
 
-    shell_show_cursor();
-}
-
-static void shell_move_left()
-{
-    if (g_pos == 0)
-        return;
-
-    shell_hide_cursor();
-    console_move_left();
-    g_pos--;
-    shell_show_cursor();
-}
-
-static void shell_move_right()
-{
-    if (g_pos >= g_len)
-        return;
-
-    shell_hide_cursor();
-    console_move_right();
-    g_pos++;
     shell_show_cursor();
 }
 
@@ -708,6 +716,8 @@ void shell_on_tick(void)
 __attribute__((noipa)) int shell_receive_char(char c)
 {
     int command_status = 0;
+    if ((c < 32 || c > 126) && c != '\n' && c != '\r' && c != '\b')
+        return command_status;
 
     console_begin_batch();
 
@@ -800,78 +810,49 @@ end_batch:
     return command_status;
 }
 
+#ifdef HOBBYOS_INPUT_COST_ENABLED
 void shell_receive_special(uint8_t key)
 {
-    console_begin_batch();
+    shell_receive_special_event(input_event_special(key));
+}
 
-    irq_flags_t flags = spin_lock_irqsave(&g_shell_lock);
-
-    if (!g_shell_active || shell_modal_pause_load())
-    {
-        spin_unlock_irqrestore(&g_shell_lock, flags);
-        console_end_batch();
+static void shell_receive_special_event(input_event_t event)
+{
+    uint8_t key = event.value;
+#else
+void shell_receive_special(uint8_t key)
+{
+#endif
+    if (key < KEY_SPECIAL_LEFT || key > KEY_SPECIAL_END)
         return;
-    }
-
-    shell_status_clear_locked(true);
-
-    shell_hide_cursor();
-
-    if (key == KEY_SPECIAL_LEFT)
-    {
-        shell_move_left();
-    }
-    else if (key == KEY_SPECIAL_RIGHT)
-    {
-        shell_move_right();
-    }
-    else if (key == KEY_SPECIAL_UP)
-    {
-        if (g_hist_count > 0)
-        {
-            if (g_hist_nav == -1)
-            {
-                g_hist_draft_len = g_len;
-                g_hist_draft_pos = g_pos;
-                shell_strncpy0(g_hist_draft, g_buffer, SHELL_CMD_BUFFER_SIZE);
-            }
-
-            if (g_hist_nav < g_hist_count - 1)
-            {
-                g_hist_nav++;
-                const char *cmd = shell_history_get_by_age(g_hist_nav);
-                if (cmd)
-                {
-                    shell_replace_input_state(cmd, -1, -1);
-                }
-            }
+    console_begin_batch();
+    irq_flags_t flags = spin_lock_irqsave(&g_shell_lock);
+#ifdef HOBBYOS_INPUT_COST_ENABLED
+    int previous = g_hist_nav;
+#endif
+    if (g_shell_active && !shell_modal_pause_load()) {
+        shell_status_clear_locked(true);
+        shell_hide_cursor();
+        switch (key) {
+        case KEY_SPECIAL_LEFT:  if (g_pos) shell_move_to(g_pos - 1); break;
+        case KEY_SPECIAL_RIGHT: if (g_pos < g_len) shell_move_to(g_pos + 1); break;
+        case KEY_SPECIAL_HOME:  shell_move_to(0); break;
+        case KEY_SPECIAL_END:   shell_move_to(g_len); break;
+        case KEY_SPECIAL_UP:        shell_history_move(1); break;
+        case KEY_SPECIAL_DOWN:      shell_history_move(-1); break;
+        case KEY_SPECIAL_PAGE_UP:   shell_history_move(SHELL_HISTORY_PAGE); break;
+        case KEY_SPECIAL_PAGE_DOWN: shell_history_move(-SHELL_HISTORY_PAGE); break;
         }
+        shell_show_cursor();
     }
-    else if (key == KEY_SPECIAL_DOWN)
-    {
-        if (g_hist_count > 0 && g_hist_nav != -1)
-        {
-            if (g_hist_nav > 0)
-            {
-                g_hist_nav--;
-                const char *cmd = shell_history_get_by_age(g_hist_nav);
-                if (cmd)
-                {
-                    shell_replace_input_state(cmd, -1, -1);
-                }
-            }
-            else if (g_hist_nav == 0)
-            {
-                g_hist_nav = -1;
-                shell_replace_input_state(g_hist_draft, g_hist_draft_len, g_hist_draft_pos);
-            }
-        }
-    }
-
-    shell_show_cursor();
-
+#ifdef HOBBYOS_INPUT_COST_ENABLED
+    bool changed = previous != g_hist_nav;
+#endif
     spin_unlock_irqrestore(&g_shell_lock, flags);
     console_end_batch();
+#ifdef HOBBYOS_INPUT_COST_ENABLED
+    if (changed) input_cost_finish(false, event);
+#endif
 }
 
 void shell_pause_input_for_modal_ui(void)

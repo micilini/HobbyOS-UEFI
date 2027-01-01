@@ -241,7 +241,7 @@ Shared watch identity/event fields remain under S, and the local reason is
 cleared for every handoff. IRQ/deferred event checks still cover lifecycle,
 sequence and the exact transferred lock set. Hosted operation counts distinguish
 the single exact class admission from the additional preemption observation;
-they do not claim a timing improvement or a measured Linux comparison.
+they do not claim a timing improvement or a measured comparison against another scheduler.
 
 ## Wait, wake, exit and reap transactions
 

@@ -37,7 +37,12 @@ for old, new in [(old_out, 'static inline void outb_u8(uint16_t p, uint8_t v) { 
 actual = out / 'serial.actual.c'
 actual.write_text(source)
 main = (ROOT / 'bootloader/main.c').read_text()
-assert main.index('serial_broadcast_boot_banner(&boot_info);') < main.index('get_framebuffer(&boot_info)')
+order = ['boot_info.rsdp = find_acpi_rsdp();', 'boot_info.memory_map = get_memory_map();',
+         'serial_discover_ports(&boot_info);', 'serial_broadcast_boot_banner(&boot_info);',
+         'serial_report_discovery(&boot_info);', 'get_framebuffer(&boot_info)']
+positions = [main.index(item) for item in order]
+if positions != sorted(positions) or main.count('find_acpi_rsdp()') != 1:
+    raise ValueError('unexpected early UEFI serial sequence')
 executions = []
 for mode, flags in [('normal', []), ('ubsan', ['-fsanitize=undefined', '-fno-sanitize-recover=all']),
                     ('asan', ['-fsanitize=address', '-fno-omit-frame-pointer'])]:
@@ -50,7 +55,7 @@ for mode, flags in [('normal', []), ('ubsan', ['-fsanitize=undefined', '-fno-san
                '-DBOOT_SERIAL_ACTUAL_SOURCE="' + str(actual) + '"',
                '-DBOOT_GOP_ACTUAL_SOURCE="' + str(ROOT / 'bootloader/src/gop.c') + '"',
                *flags, *(['-DEXPECT_FRAGMENT_RESET=1'] if args.expect_fragment_reset else []),
-               str(ROOT / 'scripts/boot-serial-host.c'), '-o', str(binary)]
+               str(ROOT / 'scripts/boot-serial-host.c'), str(ROOT / 'bootloader/src/acpi.c'), '-o', str(binary)]
     for phase, cmd in [('compile', command), ('execute', [str(binary)])]:
         result = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
         row = dict(mode=mode, phase=phase, command=cmd, exit=result.returncode,
@@ -62,6 +67,7 @@ for mode, flags in [('normal', []), ('ubsan', ['-fsanitize=undefined', '-fno-san
 receipt = dict(status='INCOMING_FRAGMENT_RESET_REPRODUCED' if args.expect_fragment_reset else 'PASS',
                actual_executions=3, actual_serial_source=str(source_path),
                source_sha256=hashlib.sha256(original.encode()).hexdigest(),
+               acpi_sha256=hashlib.sha256((ROOT / 'bootloader/src/acpi.c').read_bytes()).hexdigest(),
                gop_sha256=hashlib.sha256((ROOT / 'bootloader/src/gop.c').read_bytes()).hexdigest(),
                commands=executions, authority='Actual boot functions with substituted UART hardware; not electrical delivery proof')
 (out / 'receipt.json').write_text(json.dumps(receipt, indent=2) + '\n')

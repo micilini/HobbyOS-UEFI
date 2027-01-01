@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""Reduce raw concurrency records; incomplete populations never become zero cost."""
+"""Reduce raw concurrency records; incomplete populations never become zero cost.
+
+Select the KVM policy from the producer revision in the capture manifest.
+Use --kvm-reference-policy refine for the current producer, or legacy only
+for archived pre-refinement builds. The wire schema is shared. Never infer
+the policy from the absence of an outcome or retry a refusal in legacy mode.
+"""
 import argparse
 import collections
 import importlib.util
@@ -28,6 +34,8 @@ FIELDS = {
     'CLOCK':'api_regressions local_regressions clamps retry_exhaustions saturations unknown_cpu corruptions max_lag_ns',
 }
 SESSION_REFERENCE_FIELDS=FIELDS['SESSION'].replace('events dropped','events references dropped')+' reference_capacity'
+KVM_REFERENCE_POLICIES=('refine','legacy')
+KVM_ENDPOINT_BUDGET_NS=5_000_000  # Half the 10,000 ppm margin over one second.
 
 
 def arithmetic_checksum(index,batches):
@@ -264,8 +272,9 @@ def reference_resume(previous,current):
               current['ns']-previous['ns']<=maximum,'resumed reference exceeds qualified local-counter bound')
 
 
-def reference_observations(rows,session,cpus):
+def reference_observations(rows,session,cpus,*,kvm_reference_policy='refine'):
     """Every admitted acquisition drains as a complete per-CPU attempt group."""
+    E.require(kvm_reference_policy in KVM_REFERENCE_POLICIES,'unknown KVM reference policy')
     if session['source']==4:
         import tsc_current as scope
         import tsc_evidence as native
@@ -287,10 +296,11 @@ def reference_observations(rows,session,cpus):
         E.require(not headers,'KVM reference recorded in HPET domain')
         return {'status':'NOT_APPLICABLE','samples':0,'reason':'HPET provider has no KVM periodic reference acquisition.'}
     pending={};accepted={};groups=collections.Counter();uncertain=collections.Counter();result=[];resumed=0
+    refined=collections.Counter()
     facts=lambda p:{k:v for k,v in p.items() if k not in ('sequence','side')}
     for r in headers:
         cpu=r['cpu'];attempt=r['attempt'];outcome=r['outcome']
-        E.require(0<=cpu<cpus and 1<=attempt<=4 and outcome in (1,2,5),
+        E.require(0<=cpu<cpus and 1<=attempt<=4 and outcome in (1,2,5,6),
                   'failed reference hidden in successful session or invalid CPU/attempt')
         previous,current=points[2*r['sequence']:2*r['sequence']+2]
         interval=reference_interval(previous,current)
@@ -305,22 +315,31 @@ def reference_observations(rows,session,cpus):
             E.require(attempt==1,'reference acquisition lacks its first attempt')
             if cpu in accepted:
                 E.require(facts(previous)==facts(accepted[cpu]),'unobserved reference transition within session')
+        width=current['ns1']-current['ns0']
         if outcome==5:
             reference_resume(previous,current);resumed+=1
         else:
-            E.require(current['stopped0']==current['stopped1']==0 and outcome==interval['classification'],
-                      'reference outcome disagrees with unchanged rate predicate')
-        if outcome==2:
+            # Refinement defers a valid comparison, never a mismatch.
+            # On the fourth attempt the original rate verdict is final.
+            expected=interval['classification']
+            if (kvm_reference_policy=='refine' and expected==1 and
+                    attempt<4 and width>KVM_ENDPOINT_BUDGET_NS):
+                expected=6
+            E.require(current['stopped0']==current['stopped1']==0 and outcome==expected,
+                      'reference refinement disagrees with acquisition policy' if 6 in (outcome,expected)
+                      else 'reference outcome disagrees with unchanged rate predicate')
+        if outcome in (2,6):
             E.require(attempt<4,'exhausted uncertain reference hidden by session success')
-            uncertain[cpu]+=1;pending[cpu]={'attempt':attempt,'previous':previous,'current':current}
+            if outcome==2:uncertain[cpu]+=1
+            else:refined[cpu]+=1
+            pending[cpu]={'attempt':attempt,'previous':previous,'current':current}
         else:
             pending.pop(cpu,None);accepted[cpu]=current;groups[cpu]+=1
-        result.append(dict(r,interval=interval,previous=previous,current=current,
-                           current_bracket_ns=current['ns1']-current['ns0']))
+        result.append(dict(r,interval=interval,previous=previous,current=current,current_bracket_ns=width))
     E.require(not pending,'reference writer did not finish its admitted acquisition before export')
     if session['end_ns']-session['begin_ns']>=2000000000:
         E.require(set(groups)==set(range(cpus)),'missing periodic reference CPU coverage during sustained observation')
-    return {'status':'VERIFIED','samples':len(headers),'completed_groups':sum(groups.values()),
+    report={'status':'VERIFIED','samples':len(headers),'completed_groups':sum(groups.values()),
             'uncertain_rejected_acquisitions':sum(uncertain.values()),'resumed_groups':resumed,
             'per_cpu':[{'cpu':cpu,'completed_groups':groups[cpu],'uncertain_rejected':uncertain[cpu]} for cpu in range(cpus)],
             'rows':result,'maximum_attempts':4,'tolerance_ppm':10000,
@@ -332,6 +351,13 @@ def reference_observations(rows,session,cpus):
             'population':'Periodic KVM reference groups admitted while the recorder is open; admitted writers drain after close.',
             'exclusions':'Bootstrap and notified-resume acquisitions outside the periodic path are separate populations. Internal snapshot retries are retained as endpoint counters, not individual periodic attempts.',
             'timing_correction_applied':False}
+    # Keep receipts identical for recordings without a refinement attempt.
+    if refined:
+        report.update(refined_acquisitions=sum(refined.values()),endpoint_budget_ns=KVM_ENDPOINT_BUDGET_NS,
+                      refined_brackets=distribution([r['current_bracket_ns'] for r in result if r['outcome']==6]))
+        for row in report['per_cpu']:
+            row['refined']=refined[row['cpu']]
+    return report
 
 
 def verify_recording_storage(session, *, measurement_plan=False, workload_event_capacity=32768):
@@ -349,7 +375,7 @@ def verify_recording_storage(session, *, measurement_plan=False, workload_event_
 
 
 def reduce_workload(lines, name, cpus, recorder, wake_batches=1, *, measurement_plan=False,
-                    workload_event_capacity=32768):
+                    workload_event_capacity=32768,kvm_reference_policy='refine'):
     E.require(wake_batches in (1,32), 'unsupported wake geometry')
     rows = records(lines)
     E.require(name in NAMES and 1 <= cpus <= 32, 'unsupported workload topology')
@@ -405,7 +431,7 @@ def reduce_workload(lines, name, cpus, recorder, wake_batches=1, *, measurement_
               'unqualified session clock/domain')
     verify_recording_storage(s, measurement_plan=measurement_plan,
                              workload_event_capacity=workload_event_capacity)
-    clock_references=reference_observations(rows,s,cpus)
+    clock_references=reference_observations(rows,s,cpus,kvm_reference_policy=kvm_reference_policy)
     E.require([c['slot'] for c in rows['CPU']] == list(range(cpus)), 'missing or duplicated accounting CPU')
     accounts = collections.defaultdict(list)
     for sample in rows['ACCOUNT']:
@@ -514,7 +540,7 @@ def reduce_workload(lines, name, cpus, recorder, wake_batches=1, *, measurement_
     return result
 
 
-def serial_capture(path,cpus,recorder,wake_batches=1):
+def serial_capture(path,cpus,recorder,wake_batches=1,*,kvm_reference_policy='refine'):
     """Replay real serial bytes without pretending that a log authenticates hardware."""
     import clocksource_evidence as clock
     data=path.read_bytes()
@@ -535,7 +561,9 @@ def serial_capture(path,cpus,recorder,wake_batches=1):
                   'serial capture frame identity/order/status differs')
         segment=lines[begin[0]+1:end[0]]
         E.require(not any('[HARNESS]' in line for line in segment),'nested or interleaved serial frame')
-        records.append(reduce_workload(segment,name,cpus,recorder,wake_batches));cursor=end[0]+1
+        records.append(reduce_workload(segment,name,cpus,recorder,wake_batches,
+                                       kvm_reference_policy=kvm_reference_policy))
+        cursor=end[0]+1
     E.require(sum('[HARNESS][BEGIN]' in line for line in lines)==3 and
               sum('[HARNESS][END]' in line for line in lines)==3 and
               sum('[HARNESS][FRAME] ACCEPT' in line for line in lines)==3,
@@ -558,9 +586,12 @@ def main():
     parser.add_argument('--cpus',type=int,required=True)
     parser.add_argument('--control',action='store_true')
     parser.add_argument('--wake-batches',type=int,choices=(1,32),default=1)
+    parser.add_argument('--kvm-reference-policy',choices=KVM_REFERENCE_POLICIES,default='refine',
+                        help='Bind to the identified producer. Use legacy only for pre-refinement archives.')
     args = parser.parse_args()
-    result=serial_capture(args.serial,args.cpus,not args.control,args.wake_batches) if args.capture else \
-        reduce_workload(args.serial.read_text().splitlines(),args.workload,args.cpus,not args.control,args.wake_batches)
+    policy=dict(kvm_reference_policy=args.kvm_reference_policy)
+    result=serial_capture(args.serial,args.cpus,not args.control,args.wake_batches,**policy) if args.capture else \
+        reduce_workload(args.serial.read_text().splitlines(),args.workload,args.cpus,not args.control,args.wake_batches,**policy)
     print(json.dumps(result,indent=2))
 
 if __name__ == '__main__': main()

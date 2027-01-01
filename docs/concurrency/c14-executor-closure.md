@@ -4,14 +4,14 @@ Em 28/12/2026, a C14 concluiu a alocação física com preferência por memória
 local, alternativas por distância e preservação da origem das páginas.
 O ciclo anterior permanece aceito em 13/13. A extensão tem **2/4 implementadas**;
 William já aceitou a C13, e o aceite da C14 é separado deste resultado.
-A próxima fase é C15, proximidade no escalonador. Linux do i9 e bare metal
+A próxima fase é C15, proximidade no escalonador. KVM no i9 e execução direta
 continuam reservados à C16. Não houve acesso à COM, escrita de mídia ou push.
 
 O runtime testado é `764b0a1f7a4aafc683f5bd84f01f5d0149aa71a2`, na branch
 `feat/smp-concurrency`. A revisão de ferramentas e documentação do pacote é
 `53d7b86bb104839f9c30121a0f3671813308e494`. Os commits posteriores de fechamento
 não representam kernels novos. Consulte [numa-allocation.md](numa-allocation.md)
-para os contratos e [a referência Linux](numa-linux-reference.md) para o contexto.
+para os contratos e [as referências de NUMA](numa-reference.md) para o contexto.
 
 ## Implementação
 
@@ -86,16 +86,16 @@ coletas, verificação de inode/hash e journal. A liberação observada foi
 é parcial. O ZIP aceito da C12, sua extração e os registros nativos continuam
 intactos. O arquivo C12 é dependência local dessa limpeza, fora do replay C14.
 
-A evidência atual fica em `backups/c12-i9-12900k/c14-001-20261228/`.
+A evidência privada foi registrada em `backups/c12-i9-12900k/c14-001-20261228/`.
 Todos os discos completos após boot, cinco payloads FAT, serial/debug/trace,
 retornos e fontes vinculadas foram conferidos. Nenhum QEMU/GDB ou diretório
 temporário da campanha permaneceu em execução.
 
-- [ZIP da C14](../../backups/c12-i9-12900k/c14-001-20261228/delivery02/HobbyOS-C14-evidencias.zip): 70.558.499 bytes.
+- ZIP da C14 (`delivery02/HobbyOS-C14-evidencias.zip`) com 70.558.499 bytes.
 - SHA-256: `29bad700044417f243fcd1d8b20595e9a74d4c0cb10cde0594dfbfefcf68e9f7`.
-- [Verificação final](../../backups/c12-i9-12900k/c14-001-20261228/delivery02/verification.json).
-- [Replay independente](../../backups/c12-i9-12900k/c14-001-20261228/delivery02/offline-replay.json).
-- [Confinamento](../../backups/c12-i9-12900k/c14-001-20261228/delivery02/confinement.json).
+- Verificação final (`delivery02/verification.json`).
+- Replay independente (`delivery02/offline-replay.json`).
+- Confinamento (`delivery02/confinement.json`).
 
 O replay bloqueou leituras do projeto original no pai e em um filho, inclusive
 pelo alias de `/proc/self/root`. O confinamento é de filesystem; não é isolamento

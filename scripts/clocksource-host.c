@@ -37,6 +37,9 @@ bool hpet_read_clock_sample(hpet_clock_sample_t *p)
     *p=(hpet_clock_sample_t){.ticks=(host_time+100000-hpet_pause_ns)/10,
         .ns=host_time+100000-hpet_pause_ns,
         .valid=hpet_ok,.mode=HPET_COUNTER_READ_SPLIT64_STABLE};
+#ifdef CLOCK_REFERENCE_WINDOW_HOST
+    if (hpet_reads>8) sample_window(p);
+#endif
     if((control==22 && hpet_reads%4==2) || (control==23 && host_cpu==1)) {
         p->ticks+=100000;p->ns+=1000000;
     }
@@ -393,6 +396,7 @@ int main(int argc,char **argv)
         }
     }
     puts("KVM clocksource actual registration/clock controller: PASS cases=42 fallback=BOOT_ONLY lifetime=RETAINED");
+    return 0;
 }
 
 #include "tsc-legacy-host.h"

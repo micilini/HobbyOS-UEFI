@@ -25,6 +25,7 @@ typedef struct {
     uint32_t capacity, head, tail, count, max_depth;
     uint64_t next_sequence, generation, pushes, pops, drains, drained_events;
     uint64_t drops, wake_wins, wake_no_match, spurious_wakes, cancelled_waits;
+    uint64_t stale_pushes, stale_pops;
     uint64_t phantom_empty_wakes;
 } input_queue_stats_t;
 
@@ -39,6 +40,7 @@ typedef struct {
     uint64_t next_sequence, generation;
     uint64_t pushes, pops, drains, drained_events, drops;
     uint64_t wake_wins, wake_no_match, spurious_wakes, cancelled_waits;
+    uint64_t stale_pushes, stale_pops;
     uint64_t phantom_empty_wakes;
     uint32_t negative_legacy_permits;
     uint8_t negative_test_queue;
@@ -52,6 +54,7 @@ typedef enum {
     INPUT_QUEUE_PUSH_OK = 0,
     INPUT_QUEUE_PUSH_FULL,
     INPUT_QUEUE_PUSH_INVALID,
+    INPUT_QUEUE_PUSH_STALE,
     INPUT_QUEUE_PUSH_FATAL
 } input_queue_push_result_t;
 

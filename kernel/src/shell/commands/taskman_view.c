@@ -113,7 +113,7 @@ uint32_t taskman_table_minimum_width(taskman_layout_mode_t mode)
 static taskman_boundary_kind_t boundary_kind_after(
     task_format_column_id_t id)
 {
-    if (id == TASK_FORMAT_COL_USER || id == TASK_FORMAT_COL_AFF ||
+    if (id == TASK_FORMAT_COL_KIND || id == TASK_FORMAT_COL_AFF ||
         id == TASK_FORMAT_COL_QUANTUM ||
         id == TASK_FORMAT_COL_CPU_PERCENT ||
         id == TASK_FORMAT_COL_MEMORY)
@@ -331,6 +331,7 @@ bool taskman_view_build_header_text(const taskman_table_schema_t *schema,
             task_format_column_spec((task_format_column_id_t)i);
         const char *header = schema->mode == TASKMAN_LAYOUT_WIDE ?
                              spec->long_header : spec->compact_header;
+        if (i == TASK_FORMAT_COL_MEMORY) header = "LIVE";
         canvas_field(out, &schema->columns[i], header, false, diag);
     }
     diag_finish(schema, out, diag);
@@ -344,7 +345,7 @@ static const char *field_value(const task_format_fields_t *fields,
 {
     switch (id) {
     case TASK_FORMAT_COL_PID: return fields->pid;
-    case TASK_FORMAT_COL_USER: return fields->user;
+    case TASK_FORMAT_COL_KIND: return fields->kind;
     case TASK_FORMAT_COL_CPU: return fields->cpu;
     case TASK_FORMAT_COL_LCPU: return fields->last_cpu;
     case TASK_FORMAT_COL_AFF: return fields->affinity;
@@ -360,6 +361,108 @@ static const char *field_value(const task_format_fields_t *fields,
     }
 }
 
+/* Binary units also fit the six-cell compact table. Keep integer values
+ * exact when possible. Selected details have room for finer precision. */
+static void memory_size(view_builder_t *b, uint64_t bytes, unsigned width)
+{
+    static const char *const unit[] = {"B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"};
+    unsigned u = 0;
+    uint64_t div = 1;
+    while (bytes / div >= 1024 && u < 6) { div *= 1024; ++u; }
+    uint64_t value = bytes / div;
+    unsigned digits = 1 + (value >= 10) + (value >= 100) + (value >= 1000);
+    vb_u64(b, value);
+    if (bytes % div && digits + 5 <= width) {
+        vb_char(b, '.');
+        vb_u64(b, (bytes % div) * 10u / div);
+    }
+    if (digits + 3 > width && u) vb_char(b, unit[u][0]);
+    else vb_text(b, unit[u]);
+}
+
+static bool memory_summary(const taskman_model_t *m, uint32_t width, char *out,
+                           bool compact)
+{
+    view_builder_t b;
+    vb_init(&b, out, width + 1);
+    unsigned w = compact ? 6 : 9;
+    vb_text(&b, compact ? "RAM " : "RAM used ");
+    if (m->ram_valid) {
+        memory_size(&b, m->ram.used_bytes, w);
+        vb_text(&b, compact ? " free " : " | Free ");
+        memory_size(&b, m->ram.free_bytes, w);
+        vb_text(&b, compact ? " res " : " | Reserved ");
+        memory_size(&b, m->ram.reserved_bytes, w);
+        if (!compact && width >= 142) {
+            vb_text(&b, " | Cached ");
+            memory_size(&b, m->ram.cached_bytes, w);
+            vb_text(&b, " | DMA ");
+            memory_size(&b, m->ram.dma_bytes, w);
+        }
+    } else vb_text(&b, "?");
+    vb_text(&b, compact ? " heap " : " | Heap live/reserved ");
+    if (m->heap_valid) {
+        memory_size(&b, m->heap.live_bytes, w);
+        vb_char(&b, '/');
+        memory_size(&b, m->heap.reserved_bytes, w);
+    } else vb_text(&b, "?");
+    vb_text(&b, compact ? " wait " : " | Reap pending ");
+    memory_size(&b, m->pending_bytes, w);
+    return !b.failed;
+}
+
+static bool memory_detail(const taskman_model_t *m, uint32_t selected, uint32_t width,
+                          char *out, bool compact)
+{
+    view_builder_t b;
+    vb_init(&b, out, width + 1);
+    const task_cpu_sample_t *s = selected < m->count ? &m->samples[selected] : NULL;
+    unsigned w = compact ? 6 : 9;
+    vb_text(&b, compact ? "Fix " : "Fixed ");
+    if (s) memory_size(&b, m->tasks[selected].kernel_mem_est_bytes, w);
+    else vb_char(&b, '?');
+    vb_text(&b, compact ? " live " : " | Live ");
+    if (s && s->memory_valid) memory_size(&b, s->live_bytes, w);
+    else vb_char(&b, '?');
+    vb_text(&b, compact ? " d " : " | Delta ");
+    if (s && s->delta_valid) {
+        uint64_t magnitude = (uint64_t)s->delta_bytes;
+        if (s->delta_bytes < 0) { vb_char(&b, '-'); magnitude = 0 - magnitude; }
+        else if (s->delta_bytes > 0) vb_char(&b, '+');
+        memory_size(&b, magnitude, w);
+    } else vb_char(&b, '-');
+    vb_text(&b, compact ? " peak " : " | Peak ");
+    if (s && s->memory_valid) memory_size(&b, s->peak_bytes, w);
+    else vb_char(&b, '?');
+    if (m->interval_ns) {
+        vb_text(&b, compact ? " t " : " | Interval ");
+        vb_u64(&b, m->interval_ns / 1000000);
+        vb_text(&b, compact ? "ms" : " ms");
+    }
+    if (m->capture_stale) vb_text(&b, " STALE");
+    else if (m->memory_partial || m->truncated || !m->heap_valid || !m->ram_valid)
+        vb_text(&b, " PARTIAL");
+    return !b.failed;
+}
+
+bool taskman_memory_lines(const taskman_model_t *m, uint32_t selected, uint32_t width,
+                          char lines[][CONSOLE_MAX_COLS_STORAGE + 1])
+{
+    if (!m || !lines || width < TASKMAN_COMPACT_MINIMUM || width > CONSOLE_MAX_COLS_STORAGE)
+        return false;
+    for (unsigned i = 0; i < 2; ++i) {
+        bool ok = false;
+        for (unsigned compact = 0; compact < 2 && !ok; ++compact)
+            ok = i ? memory_detail(m, selected, width, lines[i], compact) :
+                     memory_summary(m, width, lines[i], compact);
+        if (!ok) return false;
+        size_t n = text_length(lines[i]);
+        memset(lines[i] + n, ' ', width - n);
+        lines[i][width] = 0;
+    }
+    return true;
+}
+
 bool taskman_view_build_row_text(const taskman_table_schema_t *schema,
                                  const task_snapshot_t *task,
                                  const task_cpu_sample_t *sample,
@@ -373,6 +476,12 @@ bool taskman_view_build_row_text(const taskman_table_schema_t *schema,
                                 TASK_FORMAT_LONG : TASK_FORMAT_COMPACT;
     if (!task_format_snapshot_fields(task, sample, style, &fields))
         return false;
+    view_builder_t bytes;
+    vb_init(&bytes, fields.memory, sizeof(fields.memory));
+    if (sample && sample->memory_valid)
+        memory_size(&bytes, sample->live_bytes, schema->columns[TASK_FORMAT_COL_MEMORY].content_width);
+    else vb_char(&bytes, '?');
+    if (bytes.failed) return false;
     out[0] = selected ? '>' : ' ';
     for (uint32_t i = 0; i < TASK_FORMAT_COL_COUNT; i++) {
         bool name = i == TASK_FORMAT_COL_NAME;
@@ -509,7 +618,7 @@ bool taskman_view_build_title_text(const taskman_layout_t *layout,
     view_builder_t l;
     view_builder_t r;
     vb_init(&l, left, left_capacity);
-    vb_text(&l, "HobbyOS TASKMAN");
+    vb_text(&l, "HobbyOS TASKMAN V2");
     vb_init(&r, right, right_capacity);
     if (layout->mode == TASKMAN_LAYOUT_COMPACT) {
         vb_text(&r, "C | ");

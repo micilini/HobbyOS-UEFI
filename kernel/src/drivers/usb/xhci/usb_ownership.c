@@ -35,6 +35,10 @@ bool usb_ep0_claim(usb_ep0_owner_t *o, uint8_t slot, uint64_t lifecycle)
 {
     if (!o || o->phase != USB_EP0_IDLE || !slot || slot >= 64 || !lifecycle || o->generation == UINT64_MAX) return false;
     ++o->generation; o->slot = slot; o->lifecycle = lifecycle;
+    o->hub_status = false;
+    o->short_data = false;
+    o->matched_stage = 0;
+    o->event_length = 0;
     o->count = 0; o->result = 0; o->phase = USB_EP0_PREPARING; return true;
 }
 bool usb_ep0_publish(usb_ep0_owner_t *o, const uint64_t *trb, uint8_t count)
@@ -55,9 +59,14 @@ bool usb_ep0_event(usb_ep0_owner_t *o, uint8_t slot, uint8_t endpoint,
     for (unsigned i = 0; i < o->count; ++i) if (trb == o->trb[i]) {
         if (cc == 1 && i + 1 != o->count) return false;
         /* A data-stage short packet is not retirement of the status stage. */
-        if (cc == 13 && i + 1 != o->count) return false;
+        if (cc == 13 && i + 1 != o->count) {
+            if (o->hub_status && i == 1 && o->count == 3) o->short_data = true;
+            return false;
+        }
+        o->matched_stage = i;
         o->result = cc;
         o->phase = cc == 1 ? USB_EP0_OBSERVED : USB_EP0_QUARANTINED;
+        if (o->hub_status && cc == 4 && o->count == 3) o->phase = USB_EP0_OBSERVED;
         return true;
     }
     return false;
@@ -71,20 +80,24 @@ void usb_ep0_event_retired(usb_ep0_owner_t *o)
 {
     /* The event consumer has advanced ERDP under its existing serialization.
      * A successful terminal TD and its consumed event may now release the lane. */
-    if (o && o->phase == USB_EP0_OBSERVED) o->phase = USB_EP0_COMPLETE;
+    if (o && o->phase == USB_EP0_OBSERVED)
+        o->phase = o->result == 1 ? USB_EP0_COMPLETE : USB_EP0_REJECTED;
 }
 void usb_ep0_timeout(usb_ep0_owner_t *o)
 {
     if (o && (o->phase == USB_EP0_ACTIVE || o->phase == USB_EP0_PREPARING ||
-              o->phase == USB_EP0_OBSERVED)) o->phase = USB_EP0_QUARANTINED;
+              o->phase == USB_EP0_OBSERVED || o->phase == USB_EP0_REJECTED))
+        o->phase = USB_EP0_QUARANTINED;
 }
 bool usb_translator(uint8_t speed, uint8_t parent_speed, uint8_t parent_slot,
                     uint8_t port, uint8_t upstream_slot, uint8_t upstream_port,
                     uint8_t *slot, uint8_t *tt_port)
 {
     if (!slot || !tt_port || speed < 1 || speed > 5 || parent_speed < 1 || parent_speed > 5 ||
-        !parent_slot || parent_slot >= 64 || !port || port > 15 ||
-        upstream_slot >= 64 || (!!upstream_slot != !!upstream_port) || upstream_port > 15) return false;
+        !parent_slot || parent_slot >= 64 || !port ||
+        port > (parent_speed >= 4 ? USB_SS_HUB_MAX_PORTS : USB_HUB_MAX_PORTS) ||
+        upstream_slot >= 64 || (!!upstream_slot != !!upstream_port) ||
+        upstream_port > USB_HUB_MAX_PORTS) return false;
     uint8_t selected = 0, selected_port = 0;
     if (speed == 1 || speed == 2) {
         if (parent_speed == 3) { selected = parent_slot; selected_port = port; }

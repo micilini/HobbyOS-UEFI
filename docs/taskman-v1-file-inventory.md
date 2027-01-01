@@ -2,7 +2,7 @@
 
 Status: COMPLETE
 
-This inventory is derived from `git diff --name-status 4e700a9b38653fb57ecb0f107a18f87508db0736..HEAD` plus the CL-14 release tree. Generated artifacts under `artifacts/`, QEMU state, binaries, objects, and the untracked roadmap are intentionally excluded.
+Only documents retained in this tree are listed. This inventory is derived from `git diff --name-status 4e700a9b38653fb57ecb0f107a18f87508db0736..HEAD` plus the CL-14 release tree. Generated artifacts under `artifacts/`, QEMU state, binaries, objects, and the untracked roadmap are intentionally excluded.
 
 ## scheduler/lifecycle
 
@@ -130,19 +130,11 @@ This inventory is derived from `git diff --name-status 4e700a9b38653fb57ecb0f107
 | `A docs/taskman-v1-test-plan.md` | added |
 | `A docs/taskman-v1-user-guide.md` | added |
 | `A docs/taskman-v2-entry-criteria.md` | added |
-| `A docs/test-reports/TMV1-CL-13-FIX1-boundary-harness.md` | added |
-| `A docs/test-reports/TMV1-CL-13-FIX12-soak-status-oracle.md` | added |
-| `A docs/test-reports/TMV1-CL-13-FIX14-modal-ownership-vs-global-heap.md` | added |
-| `A docs/test-reports/TMV1-CL-13-FIX15-taskman-transaction-batching.md` | added |
-| `A docs/test-reports/TMV1-CL-13-FIX2-taskman-anchor.md` | added |
-| `A docs/test-reports/TMV1-CL-13-FIX3-transactional-transport.md` | added |
-| `A docs/test-reports/TMV1-CL-13-FIX4-fixture-257.md` | added |
-| `A docs/test-reports/TMV1-CL-13-FIX5-async-command-contract.md` | added |
-| `A docs/test-reports/TMV1-CL-13-FIX6-selftest-record-framing.md` | added |
-| `A docs/test-reports/TMV1-CL-13-FIX7-selftest-line-boundary.md` | added |
-| `A docs/test-reports/TMV1-CL-13-FIX8-runtime-ready-harness-records.md` | added |
-| `A docs/test-reports/TMV1-CL-13-taskman-v1-certification.md` | added |
-| `A docs/test-reports/TMV1-CL-13-visual-checklist.md` | added |
+| `A docs/taskman-v1/TMV1-CL-13-FIX12-soak-status-oracle.md` | added |
+| `A docs/taskman-v1/TMV1-CL-13-FIX14-modal-ownership-vs-global-heap.md` | added |
+| `A docs/taskman-v1/TMV1-CL-13-FIX15-taskman-transaction-batching.md` | added |
+| `A docs/taskman-v1/TMV1-CL-13-taskman-v1-certification.md` | added |
+| `A docs/taskman-v1/TMV1-CL-13-visual-checklist.md` | added |
 | `M README.md` | modified |
 
 The CL-14 staged-tree checker compares this list with the committed CL-13 diff and the candidate CL-14 files before commit.

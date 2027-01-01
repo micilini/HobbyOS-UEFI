@@ -128,18 +128,34 @@ def main():
     def reframe(data):
         return b''.join(line(l.rsplit(b' crc=',1)[0].decode()) if l.startswith(b'[PHYSICAL_LATENCY]') else l+b'\n'
                         for l in data.splitlines())
-    reference=reference.replace(b'boot_ready=1',b'boot_ready=1 budget_role=REFERENCE_ONLY policy=linux-comparative-v1')
+    current_policy='policy=reference-comparative-v1'
+    legacy_policy='policy='+E.LEGACY_REFERENCE_POLICY
+    reference=reference.replace(b'boot_ready=1',b'boot_ready=1 budget_role=REFERENCE_ONLY '+current_policy.encode())
     reference=reference.replace(b'finish=1',b'finish=0').replace(b'measurement=REJECTED',
-        b'measurement=QUALIFIED policy=linux-comparative-v1 reference=EXCEEDED')
+        b'measurement=QUALIFIED '+current_policy.encode()+b' reference=EXCEEDED')
     reference=reframe(reference)
     assert E.transport(reference,ident,5)[0]['summary']['reference']=='EXCEEDED'
+    legacy=reframe(reference.replace(current_policy.encode(),legacy_policy.encode()))
+    assert E.transport(legacy,ident,5)[:2]==E.transport(reference,ident,5)[:2]
+    for data,policy in ((reference,E.REFERENCE_POLICY),(legacy,E.LEGACY_REFERENCE_POLICY)):
+        assert E._transport(data,ident,5,control_requests=None)[3]==policy
+        E.verify_reference_policy(data,policy)
+    bad_candidates=[(legacy,E.REFERENCE_POLICY),(reference,E.LEGACY_REFERENCE_POLICY),
+                    (legacy+reference,E.REFERENCE_POLICY),(b'',E.REFERENCE_POLICY)]
+    for binary,policy in bad_candidates:
+        try:E.verify_reference_policy(binary,policy)
+        except ValueError:pass
+        else:raise AssertionError('wrong candidate policy accepted')
     unqualified=change_footer(reference,'measurement=QUALIFIED','measurement=UNQUALIFIED')
     unqualified=change_footer(unqualified,'unqualified=0','unqualified=11')
     unqualified=change_footer(unqualified,'reference=EXCEEDED','reference=UNAVAILABLE')
     assert E.transport(unqualified,ident,5)[0]['summary']['measurement']=='UNQUALIFIED'
     new_bad=[(reference,4),(latest,5),
         (change_footer(reference,'reference=EXCEEDED','reference=BELOW'),5),
-        (change_footer(reference,'policy=linux-comparative-v1','policy=unknown'),5),
+        (change_footer(reference,current_policy,'policy=unknown'),5),
+        (change_footer(reference,current_policy,legacy_policy),5),
+        (change_footer(legacy,legacy_policy,current_policy),5),
+        (reframe(reference.replace(current_policy.encode(),b'policy=unknown')),5),
         (change_footer(reference,'unqualified=0','unqualified=11'),5),
         (change_footer(reference,'missing=0','missing=1'),5),
         (change_footer(reference,'invalid=0','invalid=1'),5),
@@ -150,5 +166,5 @@ def main():
         try:E.transport(data,ident,version)
         except (ValueError,KeyError):pass
         else:raise AssertionError('reference policy bypass')
-    print(json.dumps(dict(status='PASS',synthetic_controls=10,expected_rejections=len(mutations)+len(more)+len(extra)+20+len(new_bad))))
+    print(json.dumps(dict(status='PASS',synthetic_controls=13,expected_rejections=len(mutations)+len(more)+len(extra)+20+len(new_bad)+len(bad_candidates))))
 if __name__=='__main__':main()

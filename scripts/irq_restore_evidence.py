@@ -14,7 +14,7 @@ SOURCES = ('kernel/src/core/preempt.c', 'kernel/src/core/idt.c',
            'kernel/src/core/lock_validator.h', 'kernel/src/core/lock_classes.h',
            'kernel/src/core/interrupt_context.h', 'kernel/src/core/interrupts.h',
            'kernel/src/core/scheduler.h', 'kernel/src/smp/cpu_local.h',
-           'scripts/tests/irq_restore_boundary_test.c', 'scripts/irq_restore_evidence.py',
+           'scripts/irq_restore_boundary_test.c', 'scripts/irq_restore_evidence.py',
            'scripts/tlb_current.py')
 
 
@@ -41,12 +41,17 @@ def hosted(preempt, idt):
 
 
 def mutations():
+    # Move only the preemption check across POPFQ. Preserve the timing hook.
+    check = '    preempt_irq_restore_before(flags);'
+    restore = ('#ifdef HOBBYOS_INPUT_TIMING\n'
+               '    input_intervals_restore(flags);\n'
+               '#endif\n'
+               '    __asm__ volatile("pushq %0; popfq" :: "r"(flags) : "memory", "cc");')
     return [
-        ('missing-restore-check', 'idt', '    preempt_irq_restore_before(flags);', '',
+        ('missing-restore-check', 'idt', check, '',
          'reschedule check delayed until after IF restoration'),
         ('late-restore-check', 'idt',
-         '    preempt_irq_restore_before(flags);\n    __asm__ volatile("pushq %0; popfq" :: "r"(flags) : "memory", "cc");',
-         '    __asm__ volatile("pushq %0; popfq" :: "r"(flags) : "memory", "cc");\n    preempt_irq_restore_before(flags);',
+         check + '\n' + restore, restore + '\n' + check,
          'reschedule check delayed until after IF restoration'),
         ('missing-enable-check', 'idt', '    preempt_irq_restore_before(512u);', '',
          'host_if&&checks==1&&!area.need_resched&&!area.preempt_count'),
@@ -96,7 +101,7 @@ def run(output):
                     '-fno-pie', '-no-pie', '-DHOBBYOS_IRQ_LATENCY=0',
                     '-I'+str(E.ROOT/'kernel/src'), '-I'+str(directory),
                     '-iquote', str(E.ROOT/'kernel/src/core'), *flags,
-                    str(E.ROOT/'scripts/tests/irq_restore_boundary_test.c'),
+                    str(E.ROOT/'scripts/irq_restore_boundary_test.c'),
                     str(directory/'preempt.c'), '-o', str(binary)]
             for kind, args in [('compile', argv), ('execute', [str(binary)])]:
                 result = subprocess.run(args, cwd=E.ROOT, capture_output=True, text=True, timeout=90)

@@ -114,17 +114,17 @@ if cfg.get('device_layout'):
 if cfg.get('physical_readback'):
     objects_raw = read(symbols['g_objects'], 17 * 8)
     objects = struct.unpack('<17Q', objects_raw)
-    sizes = {'g_view':304, 'g_map':32, 'g_framebuffer':32,
+    sizes = {'g_view':656, 'g_map':32, 'g_framebuffer':32,
              'g_font':16, 'g_font_header':4, 'g_logo':24}
     retained = {name:read(symbols[name], size).hex() for name,size in sizes.items()}
-    originals = {'handoff':ram(objects[0],304).hex(),
+    originals = {'handoff':ram(objects[0],sizes['g_view']).hex(),
         'framebuffer':ram(objects[1],32).hex(), 'map':ram(objects[4],32).hex(),
         'rsdp':ram(objects[15],objects[16],firmware=True).hex()}
     if objects[8]:
         originals['font'] = ram(objects[8],16).hex()
         originals['font_header'] = ram(objects[9],4).hex()
     if objects[12]: originals['logo'] = ram(objects[12],24).hex()
-    proof = dict(schema=1,candidate_id=cfg['candidate_id'],vm_id=cfg['vm_id'],
+    proof = dict(schema=3,candidate_id=cfg['candidate_id'],vm_id=cfg['vm_id'],
         root_physical=integer('g_kernel_root_physical'), root_pointer=integer('g_kernel_pml4'),
         cr3=meta['cr3'], objects_hex=objects_raw.hex(), retained=retained, originals=originals,
         symbols={name:symbols[name] for name in sizes},

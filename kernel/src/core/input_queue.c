@@ -1,11 +1,28 @@
+#ifdef HOBBYOS_INPUT_TIMING
+#include "input_timing.h"
+#endif
 #include "input_queue.h"
 #include "scheduler.h"
+#include "interrupt_vectors.h"
+#include "../drivers/keyboard.h"
 #include "panic.h"
 #include "../libc/memory.h"
 
 bool input_event_is_valid(input_event_t event)
 {
-    return event.type == INPUT_EVENT_CHAR || event.type == INPUT_EVENT_SPECIAL;
+    if ((event.type != INPUT_EVENT_CHAR && event.type != INPUT_EVENT_SPECIAL) || event.repeated > 1)
+        return false;
+    switch (event.source) {
+    case INPUT_SOURCE_SYNTHETIC:
+        return !event.controller && !event.slot && !event.generation &&
+               !event.modifiers && !event.usage && !event.repeated;
+    case INPUT_SOURCE_PS2:
+        return !event.controller && !event.slot && event.generation == 1;
+    case INPUT_SOURCE_USB:
+        return event.controller < XHCI_CONTROLLER_LIMIT && event.slot && event.slot < 64 && event.generation;
+    default:
+        return false;
+    }
 }
 
 bool input_queue_init(input_queue_t *queue, input_queue_entry_t *storage,
@@ -36,6 +53,11 @@ input_queue_push_result_t input_queue_push(input_queue_t *queue,
     bool fatal = false;
     input_queue_entry_t entry;
     irq_flags_t flags = spin_lock_irqsave(&queue->lock);
+    if (!keyboard_source_current(event)) {
+        queue->stale_pushes++;
+        spin_unlock_irqrestore(&queue->lock, flags);
+        return INPUT_QUEUE_PUSH_STALE;
+    }
     if (queue->count == queue->capacity) {
         queue->drops++;
         spin_unlock_irqrestore(&queue->lock, flags);
@@ -63,9 +85,15 @@ input_queue_push_result_t input_queue_push(input_queue_t *queue,
 #endif
     if (queue->count > queue->max_depth)
         queue->max_depth = queue->count;
+#ifdef HOBBYOS_INPUT_TIMING
+    input_timing_queue(event, destination, INPUT_ADMIT, entry.queue_sequence, false);
+#endif
     scheduler_wake_status_t wake = scheduler_wake_one_waiter(
         &queue->waiters, TASK_WAIT_INPUT_QUEUE, (uintptr_t)queue,
         TASK_WAKE_SIGNAL);
+#ifdef HOBBYOS_INPUT_TIMING
+    input_timing_queue(event, destination, INPUT_WAKE, entry.queue_sequence, wake == SCHED_WAKE_WON);
+#endif
     if (wake == SCHED_WAKE_WON)
         queue->wake_wins++;
     else if (wake == SCHED_WAKE_NO_MATCH)
@@ -83,17 +111,26 @@ input_queue_push_result_t input_queue_push(input_queue_t *queue,
 static input_queue_pop_result_t pop_entry_locked(input_queue_t *queue,
                                                   input_queue_entry_t *out)
 {
-    if (!queue->count)
-        return INPUT_QUEUE_POP_EMPTY;
-    input_queue_entry_t entry = queue->storage[queue->tail];
-    if (!entry.queue_sequence || !input_event_is_valid(entry.event))
-        return INPUT_QUEUE_POP_ERROR;
-    queue->tail = (queue->tail + 1) % queue->capacity;
-    queue->count--;
-    queue->pops++;
-    if (out)
-        *out = entry;
-    return INPUT_QUEUE_POP_OK;
+    /* The queue lock bounds this scan to the original depth. A stale
+     * wake alone must return to the wait protocol, never yield a key. */
+    while (queue->count) {
+        input_queue_entry_t entry = queue->storage[queue->tail];
+        if (!entry.queue_sequence || !input_event_is_valid(entry.event))
+            return INPUT_QUEUE_POP_ERROR;
+        queue->tail = (queue->tail + 1) % queue->capacity;
+        queue->count--;
+        if (!keyboard_source_current(entry.event)) {
+            queue->stale_pops++;
+            continue;
+        }
+        queue->pops++;
+#ifdef HOBBYOS_INPUT_TIMING
+        input_timing_queue(entry.event, entry.destination, INPUT_TAKE, entry.queue_sequence, false);
+#endif
+        if (out) *out = entry;
+        return INPUT_QUEUE_POP_OK;
+    }
+    return INPUT_QUEUE_POP_EMPTY;
 }
 
 input_queue_pop_result_t input_queue_try_pop_entry(input_queue_t *queue,
@@ -221,6 +258,7 @@ bool input_queue_snapshot(input_queue_t *queue, input_queue_stats_t *out)
         .tail = queue->tail, .count = queue->count,
         .max_depth = queue->max_depth, .next_sequence = queue->next_sequence,
         .generation = queue->generation, .pushes = queue->pushes,
+        .stale_pushes = queue->stale_pushes, .stale_pops = queue->stale_pops,
         .pops = queue->pops, .drains = queue->drains,
         .drained_events = queue->drained_events, .drops = queue->drops,
         .wake_wins = queue->wake_wins, .wake_no_match = queue->wake_no_match,
@@ -249,7 +287,7 @@ bool input_queue_validate(input_queue_t *queue,
     if ((queue->count == 0 || queue->count == queue->capacity) &&
         queue->head != queue->tail)
         violations++;
-    if (queue->pushes != queue->pops + queue->drained_events + queue->count)
+    if (queue->pushes != queue->pops + queue->stale_pops + queue->drained_events + queue->count)
         violations++;
     if (queue->max_depth > queue->capacity || !queue->next_sequence ||
         !queue->generation)

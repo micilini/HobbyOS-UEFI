@@ -568,8 +568,9 @@ def semantic_errors(result, transcript, state):
                     "halt action marker is missing")
     elif action in ("restart", "shutdown"):
         action_pattern = (
-            r"^\[PANIC\]\[ACTION\] requested=restart attempt=cf9 "
-            r"budget=[1-9][0-9]*$" if action == "restart" else
+            r"^\[PANIC\]\[ACTION\] requested=restart (?:attempt=cf9 budget=[1-9][0-9]*|"
+            r"skipped=cf9 reason=unavailable\n\[PANIC\]\[ACTION\] requested=restart "
+            r"attempt=8042 budget=300000)$" if action == "restart" else
             r"^\[PANIC\]\[ACTION\] requested=shutdown attempt=acpi-s5 "
             r"pm1a=0x[0-9A-Fa-f]+ pm1b=0x[0-9A-Fa-f]+$")
         action_lines = re.findall(action_pattern, transcript, re.MULTILINE)
@@ -656,7 +657,7 @@ def refresh_fixture_artifacts(run_dir, result):
         json.dumps(result, indent=2, sort_keys=True) + "\n")
 
 
-def build_qmp_fixture(run_dir):
+def build_qmp_fixture(run_dir, restart_route="attempt=cf9 budget=200000"):
     run_dir.mkdir(parents=True)
     transcript = "\n".join([
         "[BOOT][RUNTIME_READY] PASS cpus=4/4",
@@ -670,7 +671,7 @@ def build_qmp_fixture(run_dir):
         "cpu_id=0 cpu_valid=0 cpu_slot=0 slot_valid=0",
         "[PANIC][DUMP_END] status=complete",
         "[PANIC][COUNTDOWN] state=completed",
-        "[PANIC][ACTION] requested=restart attempt=cf9 budget=200000", "",
+        "[PANIC][ACTION] requested=restart " + restart_route, "",
     ])
     (run_dir / "serial-transcript.log").write_text(transcript)
     entries = [
@@ -814,6 +815,18 @@ def fixture_selftest(output_dir=None):
                   "; ".join(control_errors), file=sys.stderr)
             return 1
         print("fixture=valid-restart-full result=ACCEPTED")
+        no_cf9 = temporary / "without-cf9"
+        build_qmp_fixture(no_cf9, "skipped=cf9 reason=unavailable\n"
+                          "[PANIC][ACTION] requested=restart attempt=8042 budget=300000")
+        if verify_run(no_cf9):
+            print("fallback control rejected", file=sys.stderr)
+            return 1
+        skip_only = temporary / "skip-only"
+        build_qmp_fixture(skip_only, "skipped=cf9 reason=unavailable")
+        if not any("structured terminal attempt" in e for e in verify_run(skip_only)):
+            print("skip without an attempt accepted", file=sys.stderr)
+            return 1
+        print("fixture=cf9-fallback result=ACCEPTED skip-only=REJECTED")
         full_fixtures = {}
         for name in ("qmp-before-trigger", "qmp-metadata-only",
                      "restart-without-action", "cleanup-host-shutdown",

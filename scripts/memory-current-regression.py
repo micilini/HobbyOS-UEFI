@@ -345,7 +345,7 @@ def modal_current(campaign):
     return {'status': 'PASS', 'contract': 'current-modal-ownership-and-resource-checkpoint',
             'source_family': selected['formatting'], 'family_receipt_sha256': E.sha(attempt / 'result.json'),
             'consumer_result_sha256': E.sha(root / result['consumer_result']), 'profiles': expected,
-            'invariant_authority': 'docs/test-reports/TMV1-CL-13-FIX14-modal-ownership-vs-global-heap.md',
+            'invariant_authority': 'docs/taskman-v1/TMV1-CL-13-FIX14-modal-ownership-vs-global-heap.md',
             'legacy_classification': 'NOT_REPLAYED_DEPENDENCY_UNAVAILABLE',
             'legacy_mode': 'scripts/test-cl13-modal-heap-focused.sh all',
             'legacy_capture': 'artifacts/build/cl13fix12-soak8-kvm-failed.log'}
@@ -710,7 +710,7 @@ def family_commands(key, directory, campaign):
     if key == 'taskman-visual': env['MEMORY_CURRENT_CANDIDATE'] = str(candidate)
     if key == 'modal-heap': env['MEMORY_CURRENT_CAMPAIGN'] = str(campaign)
     if key in ('interrupts', 'clockevent'):
-        # Unix socket paths have a small fixed limit independent of the evidence
+        # local socket paths have a small fixed limit independent of the evidence
         # path length. Each immutable attempt gets its own compact runtime.
         env['HOBBYOS_TEST_RUNTIME' if key == 'interrupts' else 'HOBBYOS_TIMER_RUNTIME'] = '/tmp/memory-' + directory.parent.name
     if key == 'foundation':

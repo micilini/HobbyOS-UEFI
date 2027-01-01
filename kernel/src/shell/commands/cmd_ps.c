@@ -63,7 +63,7 @@ static void print_task_row(const task_snapshot_t *task,
         return;
     }
     print_field(fields.pid);
-    print_field(fields.user);
+    print_field(fields.kind);
     print_field(fields.cpu);
     print_field(fields.last_cpu);
     print_field(fields.affinity);
@@ -251,7 +251,7 @@ int cmd_ps(int argc, char **argv)
     }
     else
         console_write("CPU window: initial sample; %CPU is --\n");
-    console_write("PID USER CPU LCPU AFF STATE CLASS Q TIME+ %CPU KILL MEM~ NAME\n");
+    console_write("PID KIND CPU LCPU AFF STATE CLASS Q TIME+ %CPU KILL MEM~ NAME\n");
 
     for (uint32_t index = 0; index < snapshot.written; index++)
     {

@@ -16,14 +16,14 @@ observer allowances, a functional retry with fewer CPUs, or unbounded samples.
 
 ## Prepared configuration
 
-The current host is Ubuntu 7.0.0-28-generic, source package
-linux-hwe-7.0 7.0.0-28.28~24.04.1. Its configuration enables NO_HZ_FULL,
+The host ran kernel `7.0.0-28-generic`, built from source package version
+`7.0.0-28.28~24.04.1`. Its configuration enables NO_HZ_FULL,
 CPU_ISOLATION and RCU_NOCB_CPU, but the current boot has empty `nohz_full` and
 `isolated` masks. The exact source parses `nohz_full=` through an `__init`
 housekeeping path and initializes the full-tick mask during boot. A runtime
 cpuset partition does not activate that path.
 
-The optional GRUB entry retains the existing Ubuntu kernel, initrd, root UUID
+The optional GRUB entry retains the existing host kernel, initrd, root UUID
 and ordinary arguments, adding only:
 
 ```text
@@ -49,7 +49,7 @@ verify, arm once, cancel that owned pending selection, or remove only the
 unchanged owned entry. It never invokes reboot. It refuses conflicting pending
 entries and dependency changes. The installed GRUB header clears `next_entry`
 before booting; the underlying environment is a plain ext filesystem without
-LVM or diskfilter. Normal Ubuntu remains entry zero. Actual bootloader execution
+LVM or diskfilter. The ordinary boot entry remains first. Actual bootloader execution
 and the new host masks still require live verification after restart.
 
 ## Authority and remaining work
@@ -113,7 +113,6 @@ No candidate, previous ZIP or original outcome was deleted or relabeled.
 The 39 storage batches are zero new boots. About 4.9 GB was available afterward;
 the collection admission must still check available space at launch time.
 
-References: [Linux adaptive ticks](https://docs.kernel.org/timers/no_hz.html)
-and [kernel parameters](https://docs.kernel.org/admin-guide/kernel-parameters.html).
-The delivery contains the version-specific source used here; current web
-documentation is not treated as proof that this host has already applied it.
+The review covered adaptive ticks and boot parameters. The delivery contains
+the source for the installed version. Only live checks after restart can
+confirm which parameters the host applied.

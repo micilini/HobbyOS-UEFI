@@ -1,4 +1,7 @@
 #include "cmd_tasktest.h"
+#ifdef HOBBYOS_SELFTEST
+#include "../../core/task_monitor_test.h"
+#endif
 
 #include "../../core/selftest.h"
 #include "../../core/runtime_ready.h"
@@ -724,6 +727,8 @@ int cmd_tasktest(int argc, char **argv)
     tasktest_both("tasktest: selftest build is disabled\n");
     return 69;
 #else
+    if (argc == 2 && !strcmp(argv[1], "monitor"))
+        return task_monitor_test_run();
     if (argc >= 2 && !strcmp(argv[1], "exec"))
         return tasktest_transport_exec(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "ps-loop"))

@@ -2,6 +2,18 @@
 
 static EFI_GUID LoadedImageProtocolGuid = LOADED_IMAGE_PROTOCOL;
 static EFI_GUID FileSystemProtocolGuid = SIMPLE_FILE_SYSTEM_PROTOCOL;
+static BootFailure failure;
+
+BootFailure file_failure(void)
+{
+    return failure;
+}
+
+static EFI_FILE *unavailable(const char *operation, EFI_STATUS status)
+{
+    failure = (BootFailure){operation, status == EFI_SUCCESS ? EFI_PROTOCOL_ERROR : status};
+    return NULL;
+}
 
 #ifdef HOBBYOS_BOOT_MENU
 /* A GRUB chainload must keep each kernel with its own EFI/font/logo set.
@@ -67,33 +79,33 @@ static int menu_directory(const EFI_DEVICE_PATH *device_path, CHAR16 path[96])
 
 EFI_FILE *open_root_volume(EFI_HANDLE ImageHandle)
 {
-    EFI_LOADED_IMAGE *loaded_image;
+    EFI_LOADED_IMAGE *loaded_image = NULL;
     EFI_STATUS status;
 
     status = uefi_call_wrapper(BS->HandleProtocol, 3, ImageHandle, &LoadedImageProtocolGuid, (void **)&loaded_image);
 
-    if (EFI_ERROR(status))
+    if (status != EFI_SUCCESS || !loaded_image || !loaded_image->DeviceHandle)
     {
         Print(L"[-] Error: Could not get LoadedImageProtocol (Status: %r)\n", status);
-        return NULL;
+        return unavailable("loaded-image", status);
     }
 
-    EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *FileSystem;
+    EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *FileSystem = NULL;
     status = uefi_call_wrapper(BS->HandleProtocol, 3, loaded_image->DeviceHandle, &FileSystemProtocolGuid, (void **)&FileSystem);
 
-    if (EFI_ERROR(status))
+    if (status != EFI_SUCCESS || !FileSystem || !FileSystem->OpenVolume)
     {
         Print(L"[-] Error: Could not get FileSystemProtocol (Status: %r)\n", status);
-        return NULL;
+        return unavailable("filesystem", status);
     }
 
-    EFI_FILE *Root;
+    EFI_FILE *Root = NULL;
     status = uefi_call_wrapper(FileSystem->OpenVolume, 2, FileSystem, &Root);
 
-    if (EFI_ERROR(status))
+    if (status != EFI_SUCCESS || !Root || !Root->Open || !Root->Close)
     {
         Print(L"[-] Error: Could not open Root Volume (Status: %r)\n", status);
-        return NULL;
+        return unavailable("open-volume", status);
     }
 
 #ifdef HOBBYOS_BOOT_MENU
@@ -102,16 +114,16 @@ EFI_FILE *open_root_volume(EFI_HANDLE ImageHandle)
     if (menu < 0) {
         uefi_call_wrapper(Root->Close, 1, Root);
         Print(L"[-] Invalid image path for menu boot.\n");
-        return NULL;
+        return unavailable("menu-path", EFI_INVALID_PARAMETER);
     }
     if (menu) {
         EFI_FILE *selected = NULL;
         status = uefi_call_wrapper(Root->Open, 5, Root, &selected, directory,
                                   EFI_FILE_MODE_READ, 0ULL);
         uefi_call_wrapper(Root->Close, 1, Root);
-        if (EFI_ERROR(status)) {
+        if (status != EFI_SUCCESS || !selected || !selected->Open) {
             Print(L"[-] Menu directory unavailable (Status: %r)\n", status);
-            return NULL;
+            return unavailable("menu-directory", status);
         }
         return selected;
     }
@@ -121,14 +133,16 @@ EFI_FILE *open_root_volume(EFI_HANDLE ImageHandle)
 
 EFI_FILE *load_file(EFI_FILE *Directory, CHAR16 *Path)
 {
-    EFI_FILE *file;
+    EFI_FILE *file = NULL;
+    if (!Directory || !Directory->Open || !Path)
+        return unavailable("file-open", EFI_INVALID_PARAMETER);
 
     EFI_STATUS status = uefi_call_wrapper(Directory->Open, 5, Directory, &file, Path, EFI_FILE_MODE_READ, 0ULL);
 
-    if (EFI_ERROR(status))
+    if (status != EFI_SUCCESS || !file)
     {
         Print(L"[-] Error: Could not open file %s (Status: %r)\n", Path, status);
-        return NULL;
+        return unavailable(status == EFI_NOT_FOUND ? "file-not-found" : "file-open", status);
     }
     return file;
 }

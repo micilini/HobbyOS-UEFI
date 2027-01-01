@@ -7,21 +7,14 @@ durante o boot e usa o mapa de memória do firmware. Uma máquina com 512 MiB
 pode executar o kernel x86-64. A quantidade de RAM necessária depende também
 do número de CPUs e das reservas de firmware e dispositivos.
 
-## Referência no Linux
+## Capacidade configurada e recursos disponíveis
 
-No Linux v6.17, [Kconfig para x86](https://github.com/torvalds/linux/blob/v6.17/arch/x86/Kconfig#L918-L972)
-define `NR_CPUS` e usa limites dependentes da configuração. O caso x86-64
-com `CPUMASK_OFFSTACK` pode chegar a 8192. A
-[enumeração da topologia](https://github.com/torvalds/linux/blob/v6.17/arch/x86/kernel/cpu/topology.c#L440-L490)
-estabelece a população possível no boot. As
-[máscaras](https://github.com/torvalds/linux/blob/v6.17/include/linux/cpumask.h)
-usam índices lógicos. A [alocação por CPU](https://github.com/torvalds/linux/blob/v6.17/mm/percpu.c)
-organiza o armazenamento de acordo com as CPUs possíveis. O
-[mapa de memória x86](https://github.com/torvalds/linux/blob/v6.17/arch/x86/kernel/e820.c)
-e o [memblock](https://docs.kernel.org/core-api/boot-time-mm.html) distinguem
-regiões disponíveis e reservadas desde o boot. Esses mecanismos orientaram o
-desenho do HobbyOS. A implementação local mantém os contratos do projeto
-para UEFI, IRQ, escalonamento e duração das referências.
+O limite de compilação define quantas posições o kernel pode usar. A cada
+partida, o HobbyOS identifica os processadores habilitados e atribui
+índices lógicos às CPUs admitidas. Esses índices permitem construir as
+máscaras e organizar as estruturas por CPU mesmo quando os IDs físicos têm
+lacunas. O mapa fornecido pela UEFI distingue as regiões que podem entrar
+no alocador das que precisam permanecer reservadas.
 
 ## Admissão de processadores
 

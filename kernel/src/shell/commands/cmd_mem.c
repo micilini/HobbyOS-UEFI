@@ -5,7 +5,110 @@
 #include "../../libc/string.h"
 #include "../../memory/pmem.h"
 #include "../../memory/heap.h"
+#include "../../memory/physical_internal.h"
 #include "../../acpi/numa_topology.h"
+
+/* Two lines per descriptor keep full-width addresses and attributes visible
+ * even on a 75-column console. No byte from a described range is read. */
+enum { REGIONS_PER_PAGE = 8 };
+
+static const char *const region_types[] = {
+    [EFI_RESERVED_MEMORY_TYPE] = "Reserved",
+    [EFI_LOADER_CODE] = "LoaderCode",
+    [EFI_LOADER_DATA] = "LoaderData",
+    [EFI_BOOT_SERVICES_CODE] = "BootServicesCode",
+    [EFI_BOOT_SERVICES_DATA] = "BootServicesData",
+    [EFI_RUNTIME_SERVICES_CODE] = "RuntimeServicesCode",
+    [EFI_RUNTIME_SERVICES_DATA] = "RuntimeServicesData",
+    [EFI_CONVENTIONAL_MEMORY] = "ConventionalMemory",
+    [EFI_UNUSABLE_MEMORY] = "UnusableMemory",
+    [EFI_ACPI_RECLAIM_MEMORY] = "ACPIReclaimMemory",
+    [EFI_ACPI_MEMORY_NVS] = "ACPIMemoryNVS",
+    [EFI_MEMORY_MAPPED_IO] = "MemoryMappedIO",
+    [EFI_MEMORY_MAPPED_IO_PORT_SPACE] = "MemoryMappedIOPortSpace",
+    [EFI_PAL_CODE] = "PalCode",
+    [EFI_PERSISTENT_MEMORY] = "PersistentMemory",
+    [EFI_UNACCEPTED_MEMORY_TYPE] = "UnacceptedMemory",
+};
+
+static bool region_line(const char *format, ...) __attribute__((format(printf, 1, 2)));
+static bool region_line(const char *format, ...)
+{
+    char line[96];
+    va_list args;
+    va_start(args, format);
+    int n = kvsnprintf(line, sizeof(line), format, args);
+    va_end(args);
+    if (n < 0 || (size_t)n >= sizeof(line)) return false;
+    console_write(line);
+#ifndef HOBBYOS_SERIAL_CONSOLE
+    /* Interactive serial sessions already capture console_write. */
+    serial_write_all(line);
+#endif
+    return true;
+}
+
+static unsigned region_page(const char *number, unsigned pages)
+{
+    unsigned page = 0;
+    if (!number) return 0;
+    for (; *number; ++number)
+    {
+        if (*number < '0' || *number > '9') return 0;
+        page = page * 10 + (unsigned)(*number - '0');
+        if (page > pages) return 0;
+    }
+    return page;
+}
+
+static int print_regions(int argc, char **argv)
+{
+    const physical_contract_t *map = &g_physical_contract;
+    if (!map->ready || !map->count || map->count > PHYSICAL_DESCRIPTOR_CAPACITY)
+    {
+        region_line("Physical memory map unavailable.\n");
+        return 1;
+    }
+    unsigned pages = (map->count + REGIONS_PER_PAGE - 1) / REGIONS_PER_PAGE;
+    unsigned page = argc == 2 ? 1 : (argc == 3 ? region_page(argv[2], pages) : 0);
+    if (!page)
+    {
+        region_line("Usage  mem regions [page]   Page range 1-%u\n", pages);
+        return 1;
+    }
+    if (!region_line("UEFI boot map   %u regions   Page %u/%u   [start,end) in hex\n",
+                     map->count, page, pages) ||
+        !region_line("Firmware attributes can differ from active kernel permissions.\n") ||
+        !region_line("RP read protected | RO read only | XP execute protected | RT runtime\n"))
+        return 1;
+
+    unsigned first = (page - 1) * REGIONS_PER_PAGE;
+    for (unsigned i = first; i < first + REGIONS_PER_PAGE && i < map->count; ++i)
+    {
+        const physical_region_t *r = &map->regions[i];
+        char unknown[32];
+        const char *type;
+        if (r->type < sizeof(region_types) / sizeof(region_types[0]))
+            type = region_types[r->type];
+        else
+        {
+            int n = ksnprintf(unknown, sizeof(unknown), "Unknown (%u)", r->type);
+            if (n < 0 || (size_t)n >= sizeof(unknown)) return 1;
+            type = unknown;
+        }
+        uint64_t flags = r->attributes;
+        if (!region_line("%4u  [%016llx,%016llx)  %s\n", i + 1,
+                         (unsigned long long)r->first, (unsigned long long)r->end, type) ||
+            !region_line("      Attributes 0x%016llx   %s %s %s %s\n",
+                         (unsigned long long)flags, flags & 0x2000u ? "RP" : "--",
+                         flags & 0x20000u ? "RO" : "--", flags & 0x4000u ? "XP" : "--",
+                         flags & (UINT64_C(1) << 63) ? "RT" : "--"))
+            return 1;
+    }
+    if (page < pages && !region_line("Next page   mem regions %u\n", page + 1))
+        return 1;
+    return 0;
+}
 
 static void print_bytes_mib(uint64_t bytes)
 {
@@ -40,8 +143,8 @@ static void print_pages_from_bytes(uint64_t bytes)
 
 int cmd_mem(int argc, char **argv)
 {
-    (void)argc;
-    (void)argv;
+    if (argc > 1 && argv && argv[1] && !strcmp(argv[1], "regions"))
+        return print_regions(argc, argv);
 
     console_set_color(CONSOLE_COLOR_GREEN, CONSOLE_COLOR_HOBBYOS_BLUE);
     console_write("Memory Statistics\n");

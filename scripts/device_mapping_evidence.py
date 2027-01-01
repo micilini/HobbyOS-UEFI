@@ -203,28 +203,31 @@ def verify_mapping(raw,serial,root,topology,reference=False,*,usb_controller=Tru
     roots={}
     for r in data.get('ROOT',[]):
         port,slot=number(r,'port'),number(r,'slot')
-        E.require(0<port<=16 and port not in roots and 0<slot<64 and
+        E.require(0<port<=255 and port not in roots and 0<slot<64 and
             number(r,'generation')>0 and number(r,'phase')==3,'root configured ownership')
         roots[port]=r
     hubs={}
     for h in data.get('HUB',[]):
         slot=number(h,'slot');port=number(h,'root')
+        E.require(0<slot<64 and 0<number(h,'ports')<=(15 if number(h,'speed')>=4 else 31),
+            'invalid external hub capacity')
         E.require(slot not in hubs and port in roots and number(h,'generation')==number(roots[port],'generation') and
             1<=number(h,'speed')<=5 and number(h,'lifecycle')>0,'hub root/lifecycle identity');hubs[slot]=h
-    children=set()
+    children=set();attachments=set()
     for child in data.get('CHILD',[]):
         parent=number(child,'parent');slot=number(child,'slot');port=number(child,'port')
         route=number(hubs[parent],'route') if parent in hubs else 0
         shift=0
         while shift<20 and (route>>shift)&15:shift+=4
-        E.require(parent in hubs and slot not in children and slot!=parent and 0<slot<64 and
+        E.require(parent in hubs and (parent,port) not in attachments and slot not in children and slot!=parent and 0<slot<64 and
             0<port<=number(hubs[parent],'ports') and number(child,'retiring')==0 and
-            shift<20 and route>>shift==0 and number(child,'route')==route|(port<<shift),
+            shift<20 and route>>shift==0 and number(child,'route')==route|(min(port,15)<<shift),
             'child topology/ownership')
         speed=number(child,'speed');hub=hubs[parent]
         tt=(parent,port) if speed in (1,2) and number(hub,'speed')==3 else (
             (number(hub,'tt_slot'),number(hub,'tt_port')) if speed in (1,2) and number(hub,'speed') in (1,2) else (0,0))
-        E.require((number(child,'tt_slot'),number(child,'tt_port'))==tt,'translator ancestry mismatch');children.add(slot)
+        E.require((number(child,'tt_slot'),number(child,'tt_port'))==tt,'translator ancestry mismatch')
+        children.add(slot);attachments.add((parent,port))
     probes=[fields(l,'[MAPPING][UNMAP] ') for l in serial if l.startswith('[MAPPING][UNMAP]')]
     E.require(len(probes)==8,'unmap cycle coverage')
     handles=set();views_seen=set();released=0

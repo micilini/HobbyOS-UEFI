@@ -53,7 +53,9 @@ typedef enum {
     PVCLOCK_REFERENCE_UNCERTAIN,
     PVCLOCK_REFERENCE_MISMATCH,
     PVCLOCK_REFERENCE_INVALID,
-    PVCLOCK_REFERENCE_RESUMED
+    PVCLOCK_REFERENCE_RESUMED,
+    /* Rate verified. Acquire a tighter endpoint before committing it. */
+    PVCLOCK_REFERENCE_REFINE
 } pvclock_reference_status_t;
 
 _Static_assert(sizeof(pvclock_page_t) == 32, "KVM system-time ABI size");
